@@ -36,7 +36,12 @@ export default function SplashScreen() {
   }, []);
 
   return (
-    <div id="ei-splash" aria-hidden="true" className="ei-splash">
+    // suppressHydrationWarning: el script de abajo corre durante el parseo del
+    // HTML y le escribe `style="display:none"` a este mismo div, así que React
+    // encuentra al hidratar un atributo que él no renderizó. La diferencia es
+    // deliberada — es justamente lo que evita el flash de cortina al visitante
+    // recurrente — y sin esto React la reporta como error de hidratación.
+    <div id="ei-splash" aria-hidden="true" className="ei-splash" suppressHydrationWarning>
       <script
         // Visitante recurrente de la sesión: esconder antes del primer paint.
         dangerouslySetInnerHTML={{
