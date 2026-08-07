@@ -1,6 +1,6 @@
 import type { Prisma, PrismaClient } from "@/generated/prisma/client";
 import { registrarAudit } from "@/lib/audit";
-import { ordenarParaReserva } from "@/lib/stock";
+import { expandirRenglonesDePedido } from "@/lib/tienda/kits";
 
 /**
  * Liberación de reservas VENCIDAS — el barrido que evita que un checkout
@@ -104,7 +104,11 @@ export async function liberarReservasVencidas(
       let devueltas = 0;
       let inconsistencias = 0;
 
-      for (const item of ordenarParaReserva(pedido.items)) {
+      // Kits explotados en sus componentes: lo que este pedido tiene apartado
+      // son las partes (ver src/lib/tienda/kits.ts). Liberar por el kit no
+      // bajaría ningún contador y la mercadería quedaría congelada aunque el
+      // pedido figure cancelado.
+      for (const item of await expandirRenglonesDePedido(tx, pedido.items)) {
         // Claim atómico sobre el contador: `stock_reservado >= cantidad` impide
         // dejarlo en negativo. Las RESERVAS no son movimientos del depósito, así
         // que esto NO escribe kardex — `stock` no cambia, sólo vuelve a estar

@@ -89,10 +89,18 @@ export async function contarPendientesAdmin(): Promise<PendientesAdmin> {
         -- pendiente, es una decisión comercial ya tomada. Es el mismo criterio
         -- del filtro "Solo con faltante" de /admin/productos, para que el badge
         -- y la pantalla no digan números distintos.
+        -- Los KITS quedan afuera: no tienen stock propio (es 0 por invariante),
+        -- así que las dos condiciones les darían true SIEMPRE y el badge
+        -- contaría un pendiente que nadie puede resolver — un kit no se repone,
+        -- se reponen sus partes, que ya cuentan por su cuenta. Es la misma
+        -- salida temprana que hace nivelStock para los virtuales.
         -- OJO: nada de backticks en estos comentarios — cierran el template.
-        (SELECT count(*) FROM productos
-          WHERE activo = true
-            AND (stock - stock_reservado <= 0 OR stock <= stock_minimo))::int AS stock_bajo,
+        (SELECT count(*) FROM productos p
+          WHERE p.activo = true
+            AND NOT EXISTS (
+              SELECT 1 FROM producto_componentes pc WHERE pc.kit_id = p.id
+            )
+            AND (p.stock - p.stock_reservado <= 0 OR p.stock <= p.stock_minimo))::int AS stock_bajo,
         -- Pedidos de la tienda que esperan una acción del negocio: los ya
         -- cobrados que todavía no se prepararon ni se entregaron. Los
         -- PENDIENTE_PAGO quedan afuera a propósito — ahí la pelota la tiene el

@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { PackageSearch, Wrench } from "lucide-react";
+import { Package, PackageSearch, Wrench } from "lucide-react";
 import { requireSesion } from "@/lib/auth/session";
 import { estadoFinancieroTitular, MENSAJE_CHECKOUT_BLOQUEADO } from "@/lib/billing-titular";
 import { cargarCuentasElegibles, cargarVitrina, type ProductoVitrina } from "@/lib/tienda/vitrina";
@@ -203,6 +203,19 @@ function TarjetaProducto({ producto }: { producto: ProductoVitrina }) {
               {producto.disponible} disponible{producto.disponible === 1 ? "" : "s"}
             </span>
           </div>
+
+          {/*
+            Un kit se arma con varios productos: decirlo acá (y cuántos trae)
+            invita a abrir la ficha, que es donde está el detalle. Sin esto, el
+            combo se ve igual que un SKU suelto y el precio no se entiende.
+          */}
+          {producto.componentes.length > 0 && (
+            <p className="flex items-center gap-1.5 text-xs text-slate-300">
+              <Package className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              Kit con {producto.componentes.length} producto
+              {producto.componentes.length === 1 ? "" : "s"}
+            </p>
+          )}
 
           {producto.requiereInstalacion && (
             <p className="flex items-center gap-1.5 text-xs text-sky-300">

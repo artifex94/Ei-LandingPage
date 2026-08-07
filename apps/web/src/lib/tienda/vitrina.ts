@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/prisma/client";
-import { disponible } from "@/lib/stock";
+import { disponible, esVirtual } from "@/lib/stock";
+import { SELECT_COMPONENTES_STOCK } from "@/lib/tienda/kits";
 
 /**
  * Lo que la tienda le ofrece al cliente.
@@ -12,6 +13,12 @@ import { disponible } from "@/lib/stock";
  * todo lo demás.
  */
 
+/** Una parte de un kit, tal como se le muestra al cliente. */
+export interface ParteDeKit {
+  nombre: string;
+  cantidad: number;
+}
+
 /** Producto tal como lo ve el cliente. `Decimal` ya proyectado a `number`. */
 export interface ProductoVitrina {
   id: string;
@@ -20,10 +27,16 @@ export interface ProductoVitrina {
   descripcion: string | null;
   categoria: string;
   precio: number;
-  /** Unidades que se pueden comprar hoy (`stock - stock_reservado`). */
+  /**
+   * Unidades que se pueden comprar hoy. En un producto físico es
+   * `stock - stock_reservado`; en un KIT, cuántos se pueden armar con lo que
+   * hay de sus partes (ver src/lib/stock.ts).
+   */
   disponible: number;
   requiereInstalacion: boolean;
   imagenUrl: string | null;
+  /** Qué trae el kit. Vacío en los productos que se venden sueltos. */
+  componentes: ParteDeKit[];
 }
 
 /** Instalación del titular, para elegir dónde se entrega o se instala. */
@@ -39,6 +52,11 @@ export interface CuentaElegible {
  * columnas entre sí sin `$queryRaw`; el catálogo de este negocio son decenas de
  * SKU, así que el costo es nulo y la regla queda expresada con la MISMA función
  * (`disponible`) que usa el depósito, el badge del menú y la acreditación.
+ *
+ * Con los kits eso importa todavía más: un kit no tiene stock propio y su
+ * disponibilidad depende de las partes. Traer los componentes acá y dejar que
+ * `disponible` decida por qué rama va es lo que hace que la vitrina, el
+ * depósito y la reserva contesten los tres el mismo número.
  */
 export async function cargarVitrina(): Promise<ProductoVitrina[]> {
   const productos = await prisma.producto.findMany({
@@ -55,6 +73,7 @@ export async function cargarVitrina(): Promise<ProductoVitrina[]> {
       stock_reservado: true,
       requiere_instalacion: true,
       imagen_url: true,
+      componentes: SELECT_COMPONENTES_STOCK,
     },
   });
 
@@ -72,6 +91,11 @@ export async function cargarVitrina(): Promise<ProductoVitrina[]> {
       disponible: disponible(p),
       requiereInstalacion: p.requiere_instalacion,
       imagenUrl: p.imagen_url,
+      // Sólo el nombre y la cantidad: el stock de cada parte es información del
+      // depósito y el cliente no tiene nada que hacer con ella.
+      componentes: esVirtual(p)
+        ? p.componentes.map((c) => ({ nombre: c.componente.nombre, cantidad: c.cantidad }))
+        : [],
     }));
 }
 

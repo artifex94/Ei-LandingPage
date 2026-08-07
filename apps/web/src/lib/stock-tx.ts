@@ -48,6 +48,10 @@ import {
  *  6. Los CHECK de la tabla (`stock >= 0`, `stock_reservado >= 0`,
  *     `stock_reservado <= stock`) son la última red: cubren lo que entre por
  *     SQL a mano o por un script.
+ *  7. Un KIT VIRTUAL (producto con componentes cargados) NO tiene stock propio:
+ *     acá se rechaza cualquier movimiento sobre él. Es el único lugar donde esa
+ *     regla se puede sostener de verdad, porque es el único por el que pasan
+ *     TODAS las escrituras del stock físico.
  */
 
 /** Cliente de transacción Prisma (mismo criterio que `registrarAuditTx`). */
@@ -166,9 +170,28 @@ export async function moverStockEnTx(
 
   const producto = await tx.producto.findUnique({
     where: { id: productoId },
-    select: { id: true, sku: true, nombre: true, stock: true, stock_reservado: true },
+    select: {
+      id: true,
+      sku: true,
+      nombre: true,
+      stock: true,
+      stock_reservado: true,
+      // `take: 1`: sólo interesa SI tiene receta, no cuál. Traer la lista entera
+      // por cada movimiento sería pagar un join grande para responder un sí/no.
+      componentes: { select: { id: true }, take: 1 },
+    },
   });
   if (!producto) return { error: "El producto ya no existe." };
+
+  // Un kit virtual se arma al vender: sus unidades salen de los componentes y
+  // el kit nunca tiene existencias propias. Un movimiento acá dejaría al
+  // producto con stock Y con receta, o sea la misma mercadería contada dos
+  // veces (ver la cabecera de src/lib/stock.ts).
+  if (producto.componentes.length > 0) {
+    return {
+      error: `${producto.nombre} es un kit que se arma con sus componentes: no tiene stock propio. Movéles el stock a las partes.`,
+    };
+  }
 
   // El delta nació de una cuenta hecha contra otro número: si el stock cambió
   // desde entonces, ese delta ya no significa lo que significaba.
