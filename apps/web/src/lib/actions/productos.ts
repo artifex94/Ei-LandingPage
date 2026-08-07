@@ -7,7 +7,12 @@ import { registrarAudit, registrarAuditTx } from "@/lib/audit";
 import { accionAdmin } from "@/lib/auth/guard";
 import { requireCapacidad } from "@/lib/auth/session";
 import { UUID_RE } from "@/lib/constants/validation";
-import { MAX_UNIDADES, resolverConteoStock, validarAjusteStock } from "@/lib/stock";
+import { MAX_UNIDADES, resolverConteoStock } from "@/lib/stock";
+import {
+  MENSAJE_CONFLICTO_STOCK,
+  esConflictoStock,
+  moverStockEnTx,
+} from "@/lib/stock-tx";
 import type { TipoMovimientoStock } from "@/generated/prisma/client";
 
 /**
@@ -367,41 +372,16 @@ export const actualizarProducto = accionAdmin(
 // ── Movimiento de stock físico (núcleo compartido) ──────────────────────────
 
 /**
- * ÚNICO camino por el que el stock físico se escribe desde la app.
+ * ÚNICO camino por el que el stock físico se escribe desde esta pantalla.
  *
- * Cómo se garantiza que el kardex NUNCA contradiga al stock:
- *
- *  1. Todo pasa dentro de una `$transaction`: el UPDATE del producto, el INSERT
- *     del movimiento y el audit son atómicos. O quedan los tres, o ninguno.
- *  2. El UPDATE es CONDICIONAL sobre los valores leídos
- *     (`updateMany where { id, stock, stock_reservado }`). Bajo Read Committed
- *     dos operarios pueden leer `stock = 10` a la vez y escribir `10 - 3 = 7`
- *     los dos: se pierde una salida y el movimiento dice `stock_antes 10` para
- *     una fila que ya valía 7. Con la condición, el segundo UPDATE matchea 0
- *     filas y la transacción entera se aborta en vez de escribir un movimiento
- *     mentiroso.
- *  3. `stock_antes` / `stock_despues` se derivan del MISMO valor que la
- *     condición exigió: si el UPDATE tocó una fila, ese valor era el real.
- *  4. `stock_reservado` también entra en la condición. Es más estricto de lo
- *     necesario (una reserva concurrente hace fallar un ingreso que igual sería
- *     válido), pero deja la validación de `validarAjusteStock` — que mira lo
- *     reservado — decidiendo sobre datos que no cambiaron bajo sus pies. El
- *     costo es un "reintentá" ocasional en una operación que hace una persona
- *     por vez; el beneficio es no poder prometer mercadería que no existe.
- *  5. `stockEsperado` (OPCIONAL) extiende la condición HACIA ATRÁS, hasta antes
- *     de que se abriera la transacción. Los puntos 2-4 sólo cubren la ventana
- *     entre la lectura interna y el UPDATE (microsegundos); un delta calculado
- *     afuera —el "conté 7 sobre los 10 que decía la pantalla" de `ajustarStock`—
- *     nació contra OTRO número, y sin este parámetro se aplicaría tal cual sobre
- *     lo que haya ahora. Dos conteos de 7 sobre un stock de 10 dejarían el
- *     depósito en 4, con los dos operarios viendo "listo" y un kardex encadenado
- *     que hace el error indetectable. Con `stockEsperado`, el segundo cae en el
- *     mismo camino de conflicto que el punto 2.
- *  6. Los CHECK de la tabla (`stock >= 0`, `stock_reservado <= stock`) son la
- *     última red: cubren lo que entre por SQL a mano o por un script.
+ * La mecánica atómica (UPDATE condicional + kardex + audit, todo en la misma
+ * transacción) vive en `moverStockEnTx` (src/lib/stock-tx.ts) porque la
+ * acreditación de un pedido necesita exactamente lo mismo pero DENTRO de su
+ * propia transacción — ver el comentario de cabecera de ese módulo para el
+ * contrato completo. Acá sólo queda lo propio del depósito: abrir la
+ * transacción, traducir el conflicto a un mensaje para el operario y refrescar
+ * las pantallas.
  */
-const CONFLICTO = "STOCK_CONFLICTO" as const;
-
 async function moverStockFisico(params: {
   actor: { id: string; nombre: string };
   productoId: string;
@@ -416,92 +396,25 @@ async function moverStockFisico(params: {
    */
   stockEsperado?: number;
 }): Promise<EstadoAccion> {
-  const { actor, productoId, delta, tipo, motivo, accionAudit, stockEsperado } = params;
-
-  if (!UUID_RE.test(productoId)) return { error: "Producto inválido." };
-
   try {
-    const resultado = await prisma.$transaction(async (tx) => {
-      const producto = await tx.producto.findUnique({
-        where: { id: productoId },
-        select: { id: true, sku: true, nombre: true, stock: true, stock_reservado: true },
-      });
-      if (!producto) return { error: "El producto ya no existe." } satisfies EstadoAccion;
+    const resultado = await prisma.$transaction((tx) =>
+      moverStockEnTx(tx, {
+        actor: params.actor,
+        productoId: params.productoId,
+        modo: "FISICO",
+        cantidad: params.delta,
+        tipo: params.tipo,
+        motivo: params.motivo,
+        accionAudit: params.accionAudit,
+        stockEsperado: params.stockEsperado,
+      }),
+    );
 
-      // Punto 5: el delta viene de una cuenta hecha contra otro número.
-      if (stockEsperado !== undefined && producto.stock !== stockEsperado) {
-        throw new Error(CONFLICTO);
-      }
-
-      const validacion = validarAjusteStock(producto, delta);
-      if (!validacion.ok) return { error: validacion.error } satisfies EstadoAccion;
-
-      const stockAntes = producto.stock;
-      const stockDespues = stockAntes + delta;
-
-      const claim = await tx.producto.updateMany({
-        where: {
-          id: producto.id,
-          stock: stockAntes,
-          stock_reservado: producto.stock_reservado,
-        },
-        data: { stock: stockDespues },
-      });
-      // Alguien movió el stock (o reservó) entre la lectura y la escritura.
-      // Abortar es la única salida honesta: reescribir con los números viejos
-      // dejaría el kardex diciendo una cosa y el producto otra.
-      if (claim.count === 0) throw new Error(CONFLICTO);
-
-      await tx.movimientoStock.create({
-        data: {
-          producto_id: producto.id,
-          tipo,
-          cantidad: delta,
-          stock_antes: stockAntes,
-          stock_despues: stockDespues,
-          motivo,
-          registrado_por: actor.id,
-        },
-      });
-
-      await registrarAuditTx(tx, {
-        admin_id: actor.id,
-        admin_nombre: actor.nombre,
-        accion: accionAudit,
-        entidad: "producto",
-        entidad_id: producto.id,
-        detalle: {
-          sku: producto.sku,
-          nombre: producto.nombre,
-          tipo,
-          cantidad: delta,
-          motivo,
-          reservado: producto.stock_reservado,
-        },
-        state_transition: {
-          prior_state: `stock ${stockAntes}`,
-          new_state: `stock ${stockDespues}`,
-        },
-      });
-
-      return {
-        ok: true,
-        mensaje:
-          delta > 0
-            ? `Entraron ${delta} unidad(es) de ${producto.nombre}. Quedan ${stockDespues} en el depósito.`
-            : `Salieron ${Math.abs(delta)} unidad(es) de ${producto.nombre}. Quedan ${stockDespues} en el depósito.`,
-      } satisfies EstadoAccion;
-    });
-
-    if (resultado.ok) revalidarTienda();
-    return resultado;
+    if (!resultado.ok) return { error: resultado.error };
+    revalidarTienda();
+    return { ok: true, mensaje: resultado.mensaje };
   } catch (error) {
-    if (error instanceof Error && error.message === CONFLICTO) {
-      return {
-        error:
-          "El stock de este producto cambió desde el número que tenías a la vista: alguien registró un movimiento en el medio. Cerrá, mirá el stock actualizado y volvé a cargarlo.",
-      };
-    }
+    if (esConflictoStock(error)) return { error: MENSAJE_CONFLICTO_STOCK };
     throw error;
   }
 }
