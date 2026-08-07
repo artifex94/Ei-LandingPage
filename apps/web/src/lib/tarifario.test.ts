@@ -626,6 +626,37 @@ describe("validarContratacion", () => {
     expect(r).toEqual({ ok: true });
   });
 
+  it("prerequisito: SP_FULL en OTRA instalación del titular no habilita la expansión", () => {
+    // Los dos son de ámbito TITULAR, así que `vigentes` trae las contrataciones
+    // de todas las cuentas del cliente y el prerequisito "está". Pero el cobro
+    // se resuelve cuenta por cuenta: registrada en "local", la expansión no
+    // vería a SP_FULL en `conceptosDeCuenta` y no se cobraría nunca.
+    const r = validarContratacion(
+      contratacion({
+        servicio_codigo: "SP_EXP_15",
+        cuenta_id: "local",
+        vigente_desde: new Date("2026-09-01"),
+      }),
+      [contratacion({ servicio_codigo: "SP_FULL", cuenta_id: "casa" })],
+      CATALOGO,
+    );
+    expect(r.ok).toBe(false);
+    expect(r.ok === false && r.error).toContain("misma instalación");
+  });
+
+  it("prerequisito: SP_FULL en la MISMA instalación habilita la expansión", () => {
+    const r = validarContratacion(
+      contratacion({
+        servicio_codigo: "SP_EXP_15",
+        cuenta_id: "casa",
+        vigente_desde: new Date("2026-09-01"),
+      }),
+      [contratacion({ servicio_codigo: "SP_FULL", cuenta_id: "casa" })],
+      CATALOGO,
+    );
+    expect(r).toEqual({ ok: true });
+  });
+
   it("prerequisito: un SP_FULL que arranca DESPUÉS de la nueva no habilita la expansión", () => {
     const r = validarContratacion(
       contratacion({ servicio_codigo: "SP_EXP_15", vigente_desde: new Date("2026-09-01") }),

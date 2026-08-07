@@ -128,6 +128,7 @@ type FilaContratacion = {
 
 function aContratacion(row: FilaContratacion): ContratacionVigente {
   return {
+    cuenta_id: row.cuenta_id,
     servicio_codigo: row.servicio.codigo,
     cantidad: row.cantidad,
     precio_pactado: row.precio_pactado === null ? null : Number(row.precio_pactado),

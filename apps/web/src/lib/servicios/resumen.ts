@@ -21,6 +21,7 @@
 
 import {
   conceptosDeCuenta,
+  contratacionAplica,
   importeMensual,
   precioVigente,
   validarContratacion,
@@ -171,6 +172,13 @@ export interface ParametrosOpciones {
   al: Date;
   /** true = sólo los que el cliente puede pedir por su cuenta desde el portal. */
   soloOnline?: boolean;
+  /**
+   * Cuenta PORTADORA sobre la que se evalúa el alta. Sin ella no se puede
+   * decidir si el prerequisito de una expansión está en la instalación correcta
+   * (ver `validarContratacion`) y la lista ofrecería algo que después no se
+   * cobra.
+   */
+  cuentaId?: string;
 }
 
 /**
@@ -190,6 +198,7 @@ export function opcionesContratables({
   vigentes,
   al,
   soloOnline = false,
+  cuentaId,
 }: ParametrosOpciones): OpcionContratable[] {
   const opciones: OpcionContratable[] = [];
 
@@ -199,6 +208,7 @@ export function opcionesContratables({
 
     const resultado = validarContratacion(
       {
+        cuenta_id: cuentaId,
         servicio_codigo: servicio.codigo,
         cantidad: 1,
         precio_pactado: null,
@@ -219,6 +229,41 @@ export function opcionesContratables({
   }
 
   return opciones;
+}
+
+/**
+ * En qué instalación hay que registrar un servicio de ámbito TITULAR.
+ *
+ * Da igual cuál sea mientras sea del titular y esté viva… salvo que el servicio
+ * tenga prerequisito: una expansión tiene que cobrarse en la MISMA cuenta que
+ * el servicio que amplía, porque `conceptosDeCuenta` resuelve el prerequisito
+ * dentro de la cuenta que factura (ver `validarContratacion`). El cliente no
+ * elige cuenta desde el portal, así que esta decisión la toma el servidor.
+ *
+ * Devuelve `porDefecto` cuando no hay prerequisito o cuando el prerequisito no
+ * está vigente: en ese segundo caso el alta la va a rechazar
+ * `validarContratacion` con el motivo correcto, no ésta.
+ */
+export function cuentaPortadoraSugerida({
+  servicio,
+  vigentes,
+  porDefecto,
+  al,
+}: {
+  servicio: ServicioCatalogo;
+  /** Contrataciones de TODAS las cuentas vivas del titular. */
+  vigentes: ContratacionVigente[];
+  porDefecto: string | undefined;
+  al: Date;
+}): string | undefined {
+  if (!servicio.requiere_codigo) return porDefecto;
+  const soporte = vigentes.find(
+    (c) =>
+      c.servicio_codigo === servicio.requiere_codigo &&
+      c.cuenta_id !== undefined &&
+      contratacionAplica(c, al),
+  );
+  return soporte?.cuenta_id ?? porDefecto;
 }
 
 /**

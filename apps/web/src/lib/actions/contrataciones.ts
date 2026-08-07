@@ -12,6 +12,7 @@ import {
   contratacionesDelTitular,
   contratacionesVigentes,
 } from "@/lib/servicios/catalogo";
+import { cuentaPortadoraSugerida } from "@/lib/servicios/resumen";
 import { parsearFechaISO, proximoInicioDeMes } from "@/lib/constants/servicios";
 
 /**
@@ -106,6 +107,7 @@ async function cargarContextoAlta(
   servicioCodigo: string,
   vigenteDesde: Date,
   catalogoPrecargado?: Awaited<ReturnType<typeof cargarCatalogo>>,
+  vigentesPrecargadas?: ContratacionVigente[],
 ): Promise<ContextoAlta> {
   const [cuenta, catalogo] = await Promise.all([
     prisma.cuenta.findUnique({
@@ -127,9 +129,10 @@ async function cargarContextoAlta(
   // ésta. Es la diferencia que hace que SmartPanics no se pueda contratar dos
   // veces (una por instalación) y que el abono base sí sea uno por instalación.
   const vigentes =
-    servicio.ambito === "TITULAR"
+    vigentesPrecargadas ??
+    (servicio.ambito === "TITULAR"
       ? await contratacionesDelTitular(cuenta.perfil_id, vigenteDesde)
-      : (await contratacionesVigentes([cuenta.id], vigenteDesde)).get(cuenta.id) ?? [];
+      : (await contratacionesVigentes([cuenta.id], vigenteDesde)).get(cuenta.id) ?? []);
 
   return {
     ok: true,
@@ -186,6 +189,7 @@ export const contratarServicio = accionAdmin(
     if (!contexto.ok) return { error: contexto.error };
 
     const nueva: ContratacionVigente = {
+      cuenta_id: contexto.cuenta.id,
       servicio_codigo: contexto.servicio.codigo,
       cantidad: input.data.cantidad,
       precio_pactado: input.data.precio_pactado,
@@ -298,10 +302,32 @@ export async function solicitarContratacion(
   const servicioPedido = catalogo.get(input.data.servicio_codigo.toUpperCase());
   if (!servicioPedido) return { error: "Ese servicio no está disponible." };
 
-  const cuentaId =
-    servicioPedido.ambito === "TITULAR" ? cuentas[0].id : pedida?.id ?? cuentas[0].id;
+  // Para lo de ámbito TITULAR la portadora la elige el servidor: cualquiera de
+  // sus instalaciones sirve, EXCEPTO cuando el servicio tiene prerequisito
+  // (SP_EXP_15 → SP_FULL), que tiene que cobrarse donde ya está el que amplía.
+  // Ver `cuentaPortadoraSugerida`.
+  const vigentesTitular =
+    servicioPedido.ambito === "TITULAR"
+      ? await contratacionesDelTitular(userId, vigenteDesde)
+      : undefined;
 
-  const contexto = await cargarContextoAlta(cuentaId, servicioPedido.codigo, vigenteDesde, catalogo);
+  const cuentaId =
+    servicioPedido.ambito === "TITULAR"
+      ? cuentaPortadoraSugerida({
+          servicio: servicioPedido,
+          vigentes: vigentesTitular ?? [],
+          porDefecto: cuentas[0].id,
+          al: vigenteDesde,
+        }) ?? cuentas[0].id
+      : pedida?.id ?? cuentas[0].id;
+
+  const contexto = await cargarContextoAlta(
+    cuentaId,
+    servicioPedido.codigo,
+    vigenteDesde,
+    catalogo,
+    vigentesTitular,
+  );
   if (!contexto.ok) return { error: contexto.error };
 
   // `contratable_online` no es parte de `validarContratacion` (el back office
@@ -311,6 +337,7 @@ export async function solicitarContratacion(
   }
 
   const nueva: ContratacionVigente = {
+    cuenta_id: contexto.cuenta.id,
     servicio_codigo: contexto.servicio.codigo,
     cantidad: input.data.cantidad,
     precio_pactado: null,

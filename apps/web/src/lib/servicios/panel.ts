@@ -3,6 +3,7 @@ import "server-only";
 import { prisma } from "@/lib/prisma/client";
 import { cargarCatalogo, tarifaEstandarVigente } from "@/lib/servicios/catalogo";
 import {
+  cuentaPortadoraSugerida,
   dependientesDe,
   opcionesContratables,
   resumirServiciosDelTitular,
@@ -76,6 +77,11 @@ export interface PanelServicios {
   resumen: ResumenTitular;
   /** Ofrecibles por cuenta portadora: las de ámbito CUENTA dependen de cuál sea. */
   opcionesPorCuenta: Record<string, OpcionPanel[]>;
+  /**
+   * Ofrecibles de ámbito TITULAR para el PORTAL, ya resueltas contra la cuenta
+   * portadora que elegiría el servidor. El cliente no elige instalación.
+   */
+  opcionesTitular: OpcionPanel[];
   tarifaEstandar: number;
 }
 
@@ -93,6 +99,7 @@ type FilaPanel = {
 
 function aVigente(fila: FilaPanel): ContratacionVigente {
   return {
+    cuenta_id: fila.cuenta_id,
     servicio_codigo: fila.servicio.codigo,
     cantidad: fila.cantidad,
     precio_pactado: fila.precio_pactado === null ? null : Number(fila.precio_pactado),
@@ -209,17 +216,27 @@ export async function cargarPanelServicios(
   // de ámbito CUENTA, sólo contra la cuenta portadora. Por eso hay dos llamadas
   // y no una: pasar el universo equivocado ofrecería un servicio que la base va
   // a rechazar, o esconder uno que sí se puede contratar.
-  const deTitular = opcionesContratables({ catalogo, vigentes: vigentesTitular, al }).filter(
-    (o) => o.servicio.ambito === "TITULAR",
-  );
-
+  //
+  // Las dos se evalúan CUENTA POR CUENTA aunque el universo de las de titular
+  // sea el mismo: una expansión sólo se puede contratar en la instalación donde
+  // está su prerequisito (ver `validarContratacion`), así que la respuesta
+  // cambia según la portadora. El catálogo tiene una decena de filas: recorrerlo
+  // una vez por instalación no mueve la aguja.
   const opcionesPorCuenta: Record<string, OpcionPanel[]> = {};
   for (const cuenta of cuentas) {
     const deCuenta = opcionesContratables({
       catalogo,
       vigentes: vigentesPorCuenta.get(cuenta.id) ?? [],
       al,
+      cuentaId: cuenta.id,
     }).filter((o) => o.servicio.ambito === "CUENTA");
+
+    const deTitular = opcionesContratables({
+      catalogo,
+      vigentes: vigentesTitular,
+      al,
+      cuentaId: cuenta.id,
+    }).filter((o) => o.servicio.ambito === "TITULAR");
 
     opcionesPorCuenta[cuenta.id] = [...deCuenta, ...deTitular].map((o) => ({
       codigo: o.servicio.codigo,
@@ -235,11 +252,33 @@ export async function cargarPanelServicios(
     }));
   }
 
+  // Lo que ve el PORTAL: el cliente no elige instalación, así que cada servicio
+  // del titular se evalúa contra la cuenta portadora que el servidor elegiría
+  // para él (la misma regla que `solicitarContratacion`). Sin esto, un titular
+  // con SmartPanics full en su segunda instalación leería "contratalo ahí" sin
+  // tener dónde apretar.
+  const portadoraPorDefecto = cuentas[0]?.id;
+  const opcionesTitular: OpcionPanel[] = [];
+  for (const servicio of catalogo.values()) {
+    if (servicio.ambito !== "TITULAR" || !servicio.activo) continue;
+    const portadora = cuentaPortadoraSugerida({
+      servicio,
+      vigentes: vigentesTitular,
+      porDefecto: portadoraPorDefecto,
+      al,
+    });
+    const opcion = (portadora ? opcionesPorCuenta[portadora] ?? [] : []).find(
+      (o) => o.codigo === servicio.codigo,
+    );
+    if (opcion) opcionesTitular.push(opcion);
+  }
+
   return {
     cuentas: cuentas.map((c) => ({ id: c.id, descripcion: c.descripcion })),
     contrataciones,
     resumen,
     opcionesPorCuenta,
+    opcionesTitular,
     tarifaEstandar,
   };
 }

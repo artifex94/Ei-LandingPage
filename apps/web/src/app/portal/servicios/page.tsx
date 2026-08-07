@@ -36,12 +36,10 @@ export default async function ServiciosPortalPage() {
 
   const desde = fechaCorta(proximoInicioDeMes());
 
-  // Todas las opciones de ámbito TITULAR son iguales mire uno la cuenta que
-  // mire (se validan contra todas las instalaciones del cliente), así que
-  // alcanza con las de la primera cuenta.
-  const primeraCuenta = panel.cuentas[0];
-  const opciones = primeraCuenta ? panel.opcionesPorCuenta[primeraCuenta.id] ?? [] : [];
-  const opcionesTitular = opciones.filter((o) => o.ambito === "TITULAR" && o.contratableOnline);
+  // El cliente no elige instalación: `panel.opcionesTitular` ya viene evaluado
+  // contra la cuenta portadora que el servidor usaría para cada servicio (la
+  // misma que elige `solicitarContratacion`).
+  const opcionesTitular = panel.opcionesTitular.filter((o) => o.contratableOnline);
 
   const contratacionesVivas = panel.contrataciones.filter(
     (c) => c.estado !== "CANCELADA" && c.vigenteHasta === null,

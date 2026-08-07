@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   resumirServiciosDelTitular,
   opcionesContratables,
+  cuentaPortadoraSugerida,
   dependientesDe,
   type CuentaParaResumen,
 } from "./resumen";
@@ -346,6 +347,30 @@ describe("opcionesContratables", () => {
     expect(conFull?.motivo).toBeNull();
   });
 
+  it("no ofrece la expansión en una instalación distinta a la de su prerequisito", () => {
+    // SP_FULL vive en la cuenta "casa"; el panel de "local" no puede ofrecer la
+    // expansión, porque ahí `conceptosDeCuenta` no vería el prerequisito y no la
+    // cobraría nunca.
+    const vigentes = [contratacion({ servicio_codigo: "SP_FULL", cuenta_id: "casa" })];
+
+    const enLocal = opcionesContratables({
+      catalogo: CATALOGO,
+      vigentes,
+      al: AL,
+      cuentaId: "local",
+    }).find((o) => o.servicio.codigo === "SP_EXP_15");
+    expect(enLocal?.disponible).toBe(false);
+    expect(enLocal?.motivo).toContain("misma instalación");
+
+    const enCasa = opcionesContratables({
+      catalogo: CATALOGO,
+      vigentes,
+      al: AL,
+      cuentaId: "casa",
+    }).find((o) => o.servicio.codigo === "SP_EXP_15");
+    expect(enCasa?.disponible).toBe(true);
+  });
+
   it("una solicitud pendiente ya ocupa el lugar", () => {
     const opciones = opcionesContratables({
       catalogo: CATALOGO,
@@ -418,5 +443,48 @@ describe("dependientesDe", () => {
       contratacion({ servicio_codigo: "SP_EXP_15", estado: "CANCELADA" }),
     ];
     expect(dependientesDe("SP_FULL", canceladas, CATALOGO)).toHaveLength(0);
+  });
+});
+
+// ── cuentaPortadoraSugerida ─────────────────────────────────────────────────
+
+describe("cuentaPortadoraSugerida", () => {
+  it("manda la expansión a la instalación donde ya está su prerequisito", () => {
+    const portadora = cuentaPortadoraSugerida({
+      servicio: SP_EXP_15,
+      vigentes: [contratacion({ servicio_codigo: "SP_FULL", cuenta_id: "local" })],
+      porDefecto: "casa",
+      al: AL,
+    });
+
+    expect(portadora).toBe("local");
+  });
+
+  it("usa la instalación por defecto cuando el servicio no tiene prerequisito", () => {
+    const portadora = cuentaPortadoraSugerida({
+      servicio: SP_FULL,
+      vigentes: [contratacion({ servicio_codigo: "SP_BASE", cuenta_id: "local" })],
+      porDefecto: "casa",
+      al: AL,
+    });
+
+    expect(portadora).toBe("casa");
+  });
+
+  it("no se cuelga de un prerequisito que todavía no rige o ya se cerró", () => {
+    const futuro = cuentaPortadoraSugerida({
+      servicio: SP_EXP_15,
+      vigentes: [
+        contratacion({
+          servicio_codigo: "SP_FULL",
+          cuenta_id: "local",
+          vigente_desde: new Date("2026-12-01"),
+        }),
+      ],
+      porDefecto: "casa",
+      al: AL,
+    });
+
+    expect(futuro).toBe("casa");
   });
 });
