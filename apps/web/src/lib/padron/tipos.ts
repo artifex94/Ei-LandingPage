@@ -1,0 +1,68 @@
+/**
+ * Tipos compartidos de la auditoría del padrón (Treinta ↔ portal).
+ *
+ * Viven en un archivo aparte a propósito: un archivo `"use server"` no puede
+ * re-exportar tipos (`export type { X }` compila con tsc y eslint pero rompe
+ * `next build` con Turbopack), así que la pantalla de decisiones va a importar
+ * los tipos DESDE ACÁ y las acciones desde su propio módulo.
+ *
+ * SIN `import "server-only"`: lo importa `scripts/auditar-padron.ts` bajo tsx.
+ */
+
+/** Por qué se propuso un titular. Ordenadas de más a menos confiable. */
+export type SenalMatch = "codigo_abonado" | "nombre_exacto" | "acronimo" | "tokens";
+
+/**
+ * Qué tan seguro es el vínculo propuesto.
+ * - ALTA: se puede aplicar sin preguntar (código de abonado o nombre idéntico).
+ * - MEDIA_CONFIRMADA: parecido fuerte Y la cantidad de cuentas coincide.
+ * - MEDIA / BAJA: hay candidatos, decide un humano.
+ * - SIN_CANDIDATO: no se parece a nadie del padrón del portal.
+ */
+export type ConfianzaMatch = "ALTA" | "MEDIA_CONFIRMADA" | "MEDIA" | "BAJA" | "SIN_CANDIDATO";
+
+/** Un contacto tal como lo factura Treinta, ya agrupado por período. */
+export interface ContactoExterno {
+  contacto: string;
+  cuentas: number;
+  importe: number;
+  /** Números de fila en la planilla, para poder rastrear el origen. */
+  filas: number[];
+}
+
+/** Un titular del portal con lo mínimo para poder matchearlo. */
+export interface TitularBase {
+  perfil_id: string;
+  nombre: string;
+  telefono: string | null;
+  /** `softguard_ref` de sus cuentas no dadas de baja (ej. "ESI-0147"). */
+  refs: string[];
+  cuentas: number;
+}
+
+/** Un titular propuesto para un contacto, con el porqué. */
+export interface CandidatoTitular {
+  perfil_id: string;
+  nombre: string;
+  cuentas_en_base: number;
+  score: number;
+  senal: SenalMatch;
+  detalle: string;
+}
+
+/** La propuesta completa para un contacto de Treinta. */
+export interface PropuestaVinculo {
+  contacto: string;
+  contacto_norm: string;
+  cuentas_en_excel: number;
+  importe_en_excel: number;
+  confianza: ConfianzaMatch;
+  /** Sólo se completa en ALTA y MEDIA_CONFIRMADA; en el resto decide un humano. */
+  elegido: CandidatoTitular | null;
+  /** Top candidatos por score descendente (vacío si no hay ninguno). */
+  candidatos: CandidatoTitular[];
+  /** `cuentas_en_excel - cuentas_en_base` del elegido; null si no hay elegido. */
+  discrepancia: number | null;
+  /** Los códigos del contacto resuelven a titulares DISTINTOS: hallazgo de auditoría. */
+  conflicto_titular: boolean;
+}
