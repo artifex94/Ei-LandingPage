@@ -40,6 +40,13 @@ export interface ContratacionDetalle {
   /** `YYYY-MM-DD`. */
   vigenteDesde: string;
   vigenteHasta: string | null;
+  /**
+   * true = confirmada pero todavía no rige (arranca el 1° del mes que viene).
+   * La UI NO puede mostrarla como "Activo": el importe no la incluye hasta esa
+   * fecha —`conceptosDeCuenta` exige `vigente_desde <= al`— y el cliente vería
+   * un servicio activo que no aparece en su total.
+   */
+  comienzaEnElFuturo: boolean;
   cuentaId: string;
   cuentaDescripcion: string;
   /** Ficha comercial (JSON de `Servicio.metadata`) para mostrar qué incluye. */
@@ -172,6 +179,7 @@ export async function cargarPanelServicios(
       origen: fila.origen,
       vigenteDesde: iso(fila.vigente_desde),
       vigenteHasta: fila.vigente_hasta ? iso(fila.vigente_hasta) : null,
+      comienzaEnElFuturo: fila.vigente_desde.getTime() > al.getTime(),
       cuentaId: fila.cuenta_id,
       cuentaDescripcion: descripcionPorCuenta.get(fila.cuenta_id) ?? "—",
       metadata: servicio?.metadata ?? null,

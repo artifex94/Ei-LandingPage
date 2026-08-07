@@ -186,6 +186,7 @@ function FilaContratacion({
 }) {
   const estado = estadoContratacion(contratacion.estado);
   const cerrada = contratacion.vigenteHasta !== null;
+  const programada = !cerrada && contratacion.comienzaEnElFuturo && contratacion.estado === "ACTIVA";
   const precio = contratacion.precioPactado ?? contratacion.precioLista;
 
   return (
@@ -196,9 +197,16 @@ function FilaContratacion({
           {contratacion.cantidad > 1 && (
             <span className="text-sm text-slate-400">× {contratacion.cantidad}</span>
           )}
-          <Badge variant={cerrada ? "neutral" : estado.variant} className="gap-1">
-            <span aria-hidden="true">{cerrada ? "×" : estado.icono}</span>
-            {cerrada ? "Cerrado" : estado.etiqueta}
+          <Badge
+            variant={cerrada ? "neutral" : programada ? "info" : estado.variant}
+            className="gap-1"
+          >
+            <span aria-hidden="true">{cerrada ? "×" : programada ? "→" : estado.icono}</span>
+            {cerrada
+              ? "Cerrado"
+              : programada
+                ? `Empieza el ${fechaCorta(contratacion.vigenteDesde)}`
+                : estado.etiqueta}
           </Badge>
         </div>
         <p className="mt-1 text-xs text-slate-400">

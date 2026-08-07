@@ -201,6 +201,9 @@ export default async function ServiciosPortalPage() {
 
 function TarjetaContratada({ contratacion }: { contratacion: ContratacionDetalle }) {
   const estado = estadoContratacion(contratacion.estado);
+  // Confirmado pero todavía no vigente: no se cobra ni entra en el total hasta
+  // esa fecha, así que decir "Activo" sería mentirle al cliente.
+  const programada = contratacion.comienzaEnElFuturo && contratacion.estado === "ACTIVA";
   const precio = contratacion.precioPactado ?? contratacion.precioLista;
 
   return (
@@ -218,9 +221,9 @@ function TarjetaContratada({ contratacion }: { contratacion: ContratacionDetalle
           </p>
         </div>
         <div className="flex flex-col items-end gap-1.5">
-          <Badge variant={estado.variant} className="gap-1">
-            <span aria-hidden="true">{estado.icono}</span>
-            {estado.etiqueta}
+          <Badge variant={programada ? "info" : estado.variant} className="gap-1">
+            <span aria-hidden="true">{programada ? "→" : estado.icono}</span>
+            {programada ? `Empieza el ${fechaCorta(contratacion.vigenteDesde)}` : estado.etiqueta}
           </Badge>
           <span className="font-mono text-sm tabular-nums text-slate-300">
             {precio === null ? <span className="text-amber-300">{TEXTO_A_COTIZAR}</span> : `${pesos(precio)} / mes`}
@@ -231,6 +234,12 @@ function TarjetaContratada({ contratacion }: { contratacion: ContratacionDetalle
 
       {contratacion.estado === "SOLICITADA" && (
         <p className="mt-2 text-xs text-amber-300">{estado.ayuda}</p>
+      )}
+      {programada && (
+        <p className="mt-2 text-xs text-sky-300">
+          Ya está confirmado. Se suma a tu abono a partir del{" "}
+          {fechaCorta(contratacion.vigenteDesde)}.
+        </p>
       )}
     </div>
   );
