@@ -9,6 +9,8 @@
  * parametriza el reloj.
  */
 
+import { resumenDeudaCuentas, type PagoParaDeuda } from "./billing-deuda";
+
 const ESTADOS_IMPAGOS = new Set(["PENDIENTE", "VENCIDO", "PROCESANDO"]);
 
 export interface PagoParaLiquidez {
@@ -215,4 +217,108 @@ export function calcularAging(
   }
 
   return aging;
+}
+
+// ── Ranking de deudores ───────────────────────────────────────────────────────
+
+/** Cuenta de un titular, con sus pagos ya proyectados a números. */
+export interface CuentaParaRanking {
+  pagos: PagoParaDeuda[];
+}
+
+/** Titular con sus cuentas — insumo de `rankingDeudores`. */
+export interface PerfilParaRanking {
+  id: string;
+  nombre: string;
+  telefono: string | null;
+  cuentas: CuentaParaRanking[];
+}
+
+export interface FilaDeudor {
+  perfil_id: string;
+  nombre: string;
+  telefono: string | null;
+  /** Suma de la deuda de TODAS las cuentas del titular. */
+  deudaTotal: number;
+  /** Períodos DISTINTOS adeudados: si dos cuentas deben el mismo mes, cuenta una vez. */
+  mesesAdeudados: number;
+  /** Días de atraso del período impago más antiguo (regla de `calcDPD`). */
+  dpd: number;
+  /** Cuántas de sus cuentas tienen deuda. */
+  cuentas: number;
+}
+
+export interface RankingDeudores {
+  /** Titulares del universo recibido que no adeudan nada. */
+  alDia: number;
+  /** Deudores ordenados por deuda desc, truncados a `limite`. */
+  deudores: FilaDeudor[];
+  /** Deuda de TODOS los deudores, no solo de los que entran en `limite`. */
+  totalAdeudado: number;
+}
+
+/**
+ * Separa un universo de titulares en "al día" vs "adeudan" y arma el ranking de
+ * los que más deben — función PURA (sin React ni Prisma).
+ *
+ * No reimplementa la regla de mora: delega en `resumenDeudaCuentas`
+ * (`billing-deuda.ts`), que a su vez usa `calcDPD` (`billing-state.ts`). Por lo
+ * tanto el criterio de "adeuda" acá es el de billing-deuda —
+ * **PENDIENTE/VENCIDO, sin PROCESANDO** — y NO el `ESTADOS_IMPAGOS` local de
+ * este módulo (que sí incluye PROCESANDO para la liquidez). Es deliberado: un
+ * pago en verificación no es una deuda que se reclame por WhatsApp, pero sí es
+ * plata que todavía no entró y por eso pesa en `pendienteMes`.
+ *
+ * Qué pagos entran es decisión del caller: la vista pasa solo los períodos ya
+ * vencidos (mismo filtro que la página de morosidad), así el contador "al día"
+ * de este panel y el listado de morosidad no pueden desincronizarse.
+ *
+ * Orden: deuda desc → DPD desc → nombre asc (el último desempate mantiene el
+ * resultado estable ante dos deudores idénticos en monto y atraso).
+ */
+export function rankingDeudores(
+  perfiles: PerfilParaRanking[],
+  limite = 10
+): RankingDeudores {
+  let alDia = 0;
+  const deudores: FilaDeudor[] = [];
+
+  for (const perfil of perfiles) {
+    const resumen = resumenDeudaCuentas(perfil.cuentas.flatMap((c) => c.pagos));
+
+    if (resumen.deudaTotal <= 0) {
+      alDia += 1;
+      continue;
+    }
+
+    const periodos = new Set(resumen.mesesAdeudados.map((m) => `${m.anio}-${m.mes}`));
+    const cuentasConDeuda = perfil.cuentas.filter(
+      (c) => resumenDeudaCuentas(c.pagos).deudaTotal > 0
+    ).length;
+
+    deudores.push({
+      perfil_id: perfil.id,
+      nombre: perfil.nombre,
+      telefono: perfil.telefono,
+      deudaTotal: resumen.deudaTotal,
+      mesesAdeudados: periodos.size,
+      dpd: resumen.diasMora,
+      cuentas: cuentasConDeuda,
+    });
+  }
+
+  const totalAdeudado = deudores.reduce((s, d) => s + d.deudaTotal, 0);
+
+  deudores.sort(
+    (a, b) =>
+      b.deudaTotal - a.deudaTotal ||
+      b.dpd - a.dpd ||
+      a.nombre.localeCompare(b.nombre)
+  );
+
+  return {
+    alDia,
+    deudores: limite >= 0 ? deudores.slice(0, limite) : deudores,
+    totalAdeudado,
+  };
 }

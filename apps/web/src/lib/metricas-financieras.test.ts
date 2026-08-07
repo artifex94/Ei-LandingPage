@@ -3,8 +3,10 @@ import {
   calcularLiquidez,
   calcularAging,
   calcularTasaCobranza,
+  rankingDeudores,
   type PagoParaLiquidez,
   type PagoImpagoParaAging,
+  type PerfilParaRanking,
 } from "./metricas-financieras";
 
 describe("calcularTasaCobranza", () => {
@@ -168,5 +170,117 @@ describe("calcularAging", () => {
       de61a90: { monto: 0, cantidad: 0 },
       mas90: { monto: 0, cantidad: 0 },
     });
+  });
+});
+
+describe("rankingDeudores", () => {
+  // `calcDPD` (vía resumenDeudaCuentas) lee `new Date()` internamente, así que
+  // los períodos del test se construyen RELATIVOS a hoy: `mesesAtras(2)` es un
+  // período cerrado hace 2 meses y siempre está vencido, corra cuando corra.
+  function mesesAtras(n: number): { mes: number; anio: number } {
+    const hoy = new Date();
+    const d = new Date(hoy.getFullYear(), hoy.getMonth() - n, 1);
+    return { mes: d.getMonth() + 1, anio: d.getFullYear() };
+  }
+
+  function pago(n: number, importe: number, estado = "VENCIDO") {
+    return { ...mesesAtras(n), importe, estado };
+  }
+
+  const alDia: PerfilParaRanking = {
+    id: "p-aldia",
+    nombre: "Ana Al Día",
+    telefono: "3434000001",
+    cuentas: [{ pagos: [{ ...mesesAtras(1), importe: 15000, estado: "PAGADO" }] }],
+  };
+
+  it("separa titulares al día de los que adeudan", () => {
+    const r = rankingDeudores([
+      alDia,
+      { id: "p-1", nombre: "Beto Debe", telefono: null, cuentas: [{ pagos: [pago(2, 15000)] }] },
+    ]);
+
+    expect(r.alDia).toBe(1);
+    expect(r.deudores.map((d) => d.perfil_id)).toEqual(["p-1"]);
+    expect(r.totalAdeudado).toBe(15000);
+  });
+
+  it("un titular sin cuentas ni pagos cuenta como al día", () => {
+    const r = rankingDeudores([{ id: "p-0", nombre: "Sin Cuentas", telefono: null, cuentas: [] }]);
+    expect(r.alDia).toBe(1);
+    expect(r.deudores).toEqual([]);
+    expect(r.totalAdeudado).toBe(0);
+  });
+
+  it("consolida la deuda de todas las cuentas del titular y cuenta las que deben", () => {
+    const r = rankingDeudores([
+      {
+        id: "p-multi",
+        nombre: "Carla Multi",
+        telefono: "3434000002",
+        cuentas: [
+          { pagos: [pago(2, 15000), pago(1, 15000)] },
+          { pagos: [pago(1, 20000)] },
+          { pagos: [{ ...mesesAtras(1), importe: 9000, estado: "PAGADO" }] }, // al día → no suma
+        ],
+      },
+    ]);
+
+    const [d] = r.deudores;
+    expect(d.deudaTotal).toBe(50000);
+    expect(d.cuentas).toBe(2);
+    // Dos cuentas deben el mismo período: cuenta UNA vez (períodos distintos).
+    expect(d.mesesAdeudados).toBe(2);
+    expect(d.dpd).toBeGreaterThan(0);
+  });
+
+  it("ignora PROCESANDO y PAGADO — mismo criterio que resumenDeudaCuentas", () => {
+    const r = rankingDeudores([
+      {
+        id: "p-proc",
+        nombre: "Diego Procesando",
+        telefono: null,
+        cuentas: [{ pagos: [pago(1, 15000, "PROCESANDO")] }],
+      },
+    ]);
+    expect(r.alDia).toBe(1);
+    expect(r.deudores).toEqual([]);
+  });
+
+  it("ordena por deuda desc y desempata por DPD desc", () => {
+    const r = rankingDeudores([
+      { id: "chico", nombre: "Chico", telefono: null, cuentas: [{ pagos: [pago(1, 10000)] }] },
+      { id: "grande", nombre: "Grande", telefono: null, cuentas: [{ pagos: [pago(1, 90000)] }] },
+      // Misma deuda que "chico" pero más viejo → va antes.
+      { id: "viejo", nombre: "Viejo", telefono: null, cuentas: [{ pagos: [pago(4, 10000)] }] },
+    ]);
+
+    expect(r.deudores.map((d) => d.perfil_id)).toEqual(["grande", "viejo", "chico"]);
+  });
+
+  it("desempata por nombre cuando deuda y DPD son idénticos (orden estable)", () => {
+    const r = rankingDeudores([
+      { id: "z", nombre: "Zulema", telefono: null, cuentas: [{ pagos: [pago(1, 10000)] }] },
+      { id: "a", nombre: "Abel", telefono: null, cuentas: [{ pagos: [pago(1, 10000)] }] },
+    ]);
+    expect(r.deudores.map((d) => d.nombre)).toEqual(["Abel", "Zulema"]);
+  });
+
+  it("trunca a `limite` pero totalAdeudado suma TODOS los deudores", () => {
+    const perfiles: PerfilParaRanking[] = [1, 2, 3, 4].map((i) => ({
+      id: `p-${i}`,
+      nombre: `Deudor ${i}`,
+      telefono: null,
+      cuentas: [{ pagos: [pago(1, i * 1000)] }],
+    }));
+
+    const r = rankingDeudores(perfiles, 2);
+    expect(r.deudores).toHaveLength(2);
+    expect(r.deudores.map((d) => d.deudaTotal)).toEqual([4000, 3000]);
+    expect(r.totalAdeudado).toBe(10000);
+  });
+
+  it("universo vacío → todo en cero, sin romper", () => {
+    expect(rankingDeudores([])).toEqual({ alDia: 0, deudores: [], totalAdeudado: 0 });
   });
 });
