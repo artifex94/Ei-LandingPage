@@ -7,12 +7,14 @@ import { registrarAudit, registrarAuditTx } from "@/lib/audit";
 import { accionAdmin } from "@/lib/auth/guard";
 import { requireCapacidad } from "@/lib/auth/session";
 import { UUID_RE } from "@/lib/constants/validation";
-import { MAX_UNIDADES, resolverConteoStock } from "@/lib/stock";
+import { MAX_UNIDADES, resolverConteoStock, validarComponenteKit } from "@/lib/stock";
 import {
   MENSAJE_CONFLICTO_STOCK,
   esConflictoStock,
   moverStockEnTx,
 } from "@/lib/stock-tx";
+import { ACCION_FALTANTE_OT_CONCILIADO } from "@/lib/ot-consumo-stock";
+import { ESTADOS_CON_STOCK_EN_JUEGO } from "@/lib/pedidos/estado";
 import type { TipoMovimientoStock } from "@/generated/prisma/client";
 
 /**
@@ -587,4 +589,326 @@ export async function getKardexProducto(
       creadoEl: m.created_at.toISOString(),
     })),
   };
+}
+
+// ── Componentes de un kit ───────────────────────────────────────────────────
+
+/**
+ * Receta de un kit: qué productos lo componen y en qué cantidad.
+ *
+ * Un producto con componentes es VIRTUAL — no tiene existencias propias y su
+ * disponibilidad sale de las partes (ver src/lib/stock.ts). Estas tres acciones
+ * son el único modo de escribir esa receta desde la app, y las tres validan con
+ * la MISMA función pura (`validarComponenteKit`) para que no se separen.
+ */
+
+/**
+ * ¿Hay pedidos en juego que dependan de la receta de este kit?
+ *
+ * Lo que un pedido reservó (o sacó del depósito) son los COMPONENTES, calculados
+ * con la receta del momento. Liberarlos o devolverlos vuelve a expandir con la
+ * receta VIGENTE: si cambió en el medio, se devolverían cantidades distintas de
+ * las que se apartaron y el contador de reservado quedaría desbalanceado para
+ * siempre.
+ *
+ * Por eso la receta se CONGELA mientras haya pedidos que todavía puedan mover
+ * stock. No es una limitación molesta: son horas (la reserva dura una hora) o
+ * hasta que se entregue lo que ya se cobró.
+ */
+async function pedidosQueCongelanLaReceta(tx: TxProductos, kitId: string): Promise<number> {
+  return tx.pedido.count({
+    where: {
+      estado: { in: [...ESTADOS_CON_STOCK_EN_JUEGO] },
+      items: { some: { producto_id: kitId } },
+    },
+  });
+}
+
+const MENSAJE_RECETA_CONGELADA =
+  "Hay pedidos en curso que incluyen este kit y ya tienen mercadería apartada o entregada según la receta actual. Cambiarla ahora dejaría el stock reservado descuadrado. Esperá a que se entreguen o cancelalos primero.";
+
+/** Cliente de transacción, para los helpers que corren dentro de una. */
+type TxProductos = Parameters<typeof registrarAuditTx>[0];
+
+/** Componentes del kit, para el diálogo de composición. */
+export async function getComponentesKit(kitId: string): Promise<{
+  error?: string;
+  componentes?: {
+    id: string;
+    componenteId: string;
+    sku: string;
+    nombre: string;
+    cantidad: number;
+    /** Unidades libres del componente: es lo que limita cuántos kits se arman. */
+    disponibleComponente: number;
+    /** Kits que se pueden armar mirando SÓLO este componente. */
+    alcanzaPara: number;
+  }[];
+  /** Productos físicos que se pueden sumar como componentes. */
+  candidatos?: { id: string; sku: string; nombre: string }[];
+}> {
+  await requireCapacidad("puede_instalar");
+  if (!UUID_RE.test(kitId)) return { error: "Producto inválido." };
+
+  const [componentes, candidatos] = await Promise.all([
+    prisma.productoComponente.findMany({
+      where: { kit_id: kitId },
+      orderBy: { componente: { nombre: "asc" } },
+      select: {
+        id: true,
+        cantidad: true,
+        componente: {
+          select: { id: true, sku: true, nombre: true, stock: true, stock_reservado: true },
+        },
+      },
+    }),
+    // Candidatos: productos FÍSICOS distintos del kit. Se excluye a los que ya
+    // tienen receta propia (no se anidan kits) — el resto de las reglas las
+    // valida la acción, porque dependen del estado en el momento de guardar.
+    prisma.producto.findMany({
+      where: { id: { not: kitId }, componentes: { none: {} } },
+      orderBy: [{ activo: "desc" }, { nombre: "asc" }],
+      select: { id: true, sku: true, nombre: true },
+    }),
+  ]);
+
+  return {
+    componentes: componentes.map((c) => {
+      const disponibleComponente = Math.max(
+        0,
+        c.componente.stock - c.componente.stock_reservado,
+      );
+      return {
+        id: c.id,
+        componenteId: c.componente.id,
+        sku: c.componente.sku,
+        nombre: c.componente.nombre,
+        cantidad: c.cantidad,
+        disponibleComponente,
+        alcanzaPara: c.cantidad > 0 ? Math.floor(disponibleComponente / c.cantidad) : 0,
+      };
+    }),
+    candidatos,
+  };
+}
+
+/**
+ * Agrega un componente al kit, o le cambia la cantidad si ya estaba.
+ *
+ * Es un upsert y no un alta a secas porque `@@unique([kit_id, componente_id])`
+ * hace que "agregar dos sensores" y "eran dos, ahora son tres" sean la misma
+ * operación desde la pantalla: quien la usa piensa en la receta final, no en si
+ * la fila existía.
+ */
+export const guardarComponenteKit = accionAdmin(
+  async (
+    ctx,
+    params: { kitId: string; componenteId: string; cantidad: number },
+  ): Promise<EstadoAccion> => {
+    if (!UUID_RE.test(params.kitId) || !UUID_RE.test(params.componenteId)) {
+      return { error: "Producto inválido." };
+    }
+
+    const cantidad = Number(params.cantidad);
+
+    try {
+      const resultado = await prisma.$transaction(async (tx) => {
+        const [kit, componente] = await Promise.all([
+          tx.producto.findUnique({
+            where: { id: params.kitId },
+            select: {
+              id: true,
+              nombre: true,
+              stock: true,
+              stock_reservado: true,
+              _count: { select: { integra_kits: true } },
+            },
+          }),
+          tx.producto.findUnique({
+            where: { id: params.componenteId },
+            select: {
+              id: true,
+              sku: true,
+              nombre: true,
+              _count: { select: { componentes: true } },
+            },
+          }),
+        ]);
+
+        if (!kit) return { error: "El producto ya no existe." };
+        if (!componente) return { error: "El componente ya no existe." };
+
+        if ((await pedidosQueCongelanLaReceta(tx, kit.id)) > 0) {
+          return { error: MENSAJE_RECETA_CONGELADA };
+        }
+
+        const validacion = validarComponenteKit({
+          kit: {
+            id: kit.id,
+            stock: kit.stock,
+            stock_reservado: kit.stock_reservado,
+            integraKits: kit._count.integra_kits,
+          },
+          componente: { id: componente.id, tieneComponentes: componente._count.componentes > 0 },
+          cantidad,
+        });
+        if (!validacion.ok) return { error: validacion.error };
+
+        const anterior = await tx.productoComponente.findUnique({
+          where: { kit_id_componente_id: { kit_id: kit.id, componente_id: componente.id } },
+          select: { cantidad: true },
+        });
+
+        await tx.productoComponente.upsert({
+          where: { kit_id_componente_id: { kit_id: kit.id, componente_id: componente.id } },
+          create: { kit_id: kit.id, componente_id: componente.id, cantidad },
+          update: { cantidad },
+        });
+
+        await registrarAuditTx(tx, {
+          admin_id: ctx.id,
+          admin_nombre: ctx.nombre,
+          accion: anterior ? "KIT_COMPONENTE_ACTUALIZADO" : "KIT_COMPONENTE_AGREGADO",
+          entidad: "producto",
+          entidad_id: kit.id,
+          detalle: {
+            kit: kit.nombre,
+            componente_id: componente.id,
+            componente_sku: componente.sku,
+            componente_nombre: componente.nombre,
+            cantidad,
+            cantidad_anterior: anterior?.cantidad ?? null,
+          },
+          state_transition: {
+            prior_state: anterior ? `${anterior.cantidad} × ${componente.sku}` : "sin el componente",
+            new_state: `${cantidad} × ${componente.sku}`,
+          },
+        });
+
+        return {
+          ok: true as const,
+          mensaje: anterior
+            ? `${kit.nombre} lleva ahora ${cantidad} × ${componente.nombre}.`
+            : `Se agregó ${cantidad} × ${componente.nombre} a ${kit.nombre}.`,
+        };
+      });
+
+      if ("error" in resultado) return resultado;
+      revalidarTienda();
+      return resultado;
+    } catch (error) {
+      console.error("[tienda] error al guardar el componente del kit:", error);
+      return { error: "No se pudo guardar el componente. Intentá de nuevo." };
+    }
+  },
+);
+
+/**
+ * Saca un componente de la receta.
+ *
+ * Sacar el ÚLTIMO devuelve el producto a la condición de físico: deja de ser
+ * virtual y vuelve a poder tener stock propio (con 0 unidades, porque nunca las
+ * tuvo mientras fue kit). Se avisa en el mensaje, porque desde la pantalla
+ * parece sólo "una fila menos" y en realidad cambia lo que el producto ES.
+ */
+export const quitarComponenteKit = accionAdmin(
+  async (ctx, componenteKitId: string): Promise<EstadoAccion> => {
+    if (!UUID_RE.test(componenteKitId)) return { error: "Componente inválido." };
+
+    const resultado = await prisma.$transaction(async (tx) => {
+      const fila = await tx.productoComponente.findUnique({
+        where: { id: componenteKitId },
+        select: {
+          id: true,
+          cantidad: true,
+          kit: { select: { id: true, nombre: true } },
+          componente: { select: { id: true, sku: true, nombre: true } },
+        },
+      });
+      if (!fila) return { error: "Ese componente ya no está en la receta." };
+
+      if ((await pedidosQueCongelanLaReceta(tx, fila.kit.id)) > 0) {
+        return { error: MENSAJE_RECETA_CONGELADA };
+      }
+
+      await tx.productoComponente.delete({ where: { id: fila.id } });
+
+      const quedan = await tx.productoComponente.count({ where: { kit_id: fila.kit.id } });
+
+      await registrarAuditTx(tx, {
+        admin_id: ctx.id,
+        admin_nombre: ctx.nombre,
+        accion: "KIT_COMPONENTE_QUITADO",
+        entidad: "producto",
+        entidad_id: fila.kit.id,
+        detalle: {
+          kit: fila.kit.nombre,
+          componente_id: fila.componente.id,
+          componente_sku: fila.componente.sku,
+          componente_nombre: fila.componente.nombre,
+          cantidad: fila.cantidad,
+          componentes_restantes: quedan,
+        },
+        state_transition: {
+          prior_state: `${fila.cantidad} × ${fila.componente.sku}`,
+          new_state: quedan === 0 ? "sin receta (producto físico)" : "sin el componente",
+        },
+      });
+
+      return {
+        ok: true as const,
+        mensaje:
+          quedan === 0
+            ? `Se quitó ${fila.componente.nombre}. ${fila.kit.nombre} se quedó sin receta: vuelve a ser un producto con stock propio, hoy en cero.`
+            : `Se quitó ${fila.componente.nombre} de ${fila.kit.nombre}.`,
+      };
+    });
+
+    if ("error" in resultado) return resultado;
+    revalidarTienda();
+    return resultado;
+  },
+);
+
+// ── Faltantes de depósito detectados al cerrar una OT ───────────────────────
+
+/**
+ * Cierra un faltante de inventario (ver src/lib/ot-faltantes-stock.ts).
+ *
+ * No toca el stock a propósito: conciliar es decir "ya lo miré". Si además hay
+ * que corregir el número del depósito, eso se hace con un AJUSTE, que deja su
+ * propio movimiento en el kardex con su motivo. Mezclar las dos cosas escondería
+ * una corrección de inventario dentro de un "listo, revisado".
+ */
+export async function marcarFaltanteOTConciliado(
+  productoId: string,
+  nota: string,
+): Promise<EstadoAccion> {
+  const actor = await requireCapacidad("puede_instalar");
+
+  if (!UUID_RE.test(productoId)) return { error: "Producto inválido." };
+
+  const notaLimpia = (nota ?? "").trim();
+  if (notaLimpia.length < 3) return { error: "Contanos qué pasó con esas unidades." };
+  if (notaLimpia.length > 500) return { error: "La nota no puede superar los 500 caracteres." };
+
+  const producto = await prisma.producto.findUnique({
+    where: { id: productoId },
+    select: { id: true, sku: true, nombre: true, stock: true },
+  });
+  if (!producto) return { error: "El producto ya no existe." };
+
+  await registrarAudit({
+    admin_id: actor.id,
+    admin_nombre: actor.nombre,
+    accion: ACCION_FALTANTE_OT_CONCILIADO,
+    entidad: "producto",
+    entidad_id: producto.id,
+    justification: notaLimpia,
+    state_transition: { prior_state: `stock ${producto.stock}`, new_state: `stock ${producto.stock}` },
+    detalle: { sku: producto.sku, nombre: producto.nombre },
+  });
+
+  revalidarTienda();
+  return { ok: true, mensaje: `El faltante de ${producto.nombre} queda como conciliado.` };
 }

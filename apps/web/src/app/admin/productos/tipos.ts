@@ -19,17 +19,66 @@ export interface ProductoFila {
   categoria: string;
   precioVenta: number;
   costoReferencia: number | null;
-  /** Unidades en el depósito. */
+  /** Unidades en el depósito. Siempre 0 en un kit virtual. */
   stock: number;
   /** Unidades apartadas por pedidos sin pagar. */
   stockReservado: number;
-  /** `stock - stockReservado`: lo único que se puede vender. */
+  /**
+   * Lo único que se puede vender. En un producto físico es
+   * `stock - stockReservado`; en un kit, cuántos se pueden armar con sus partes.
+   */
   disponible: number;
   stockMinimo: number;
   nivel: NivelStock;
   requiereInstalacion: boolean;
   imagenUrl: string | null;
   activo: boolean;
+  /**
+   * Es un KIT VIRTUAL: tiene receta y por lo tanto NO tiene stock propio. La
+   * pantalla lo usa para no ofrecer "Ingreso" ni "Ajustar" sobre un producto
+   * cuyo stock no se puede mover (ver src/lib/stock-tx.ts).
+   */
+  esKit: boolean;
+  /** Cuántas partes distintas trae. 0 en un producto físico. */
+  componentes: number;
+  /** Insumo de OT vinculado, si tiene. Al cerrar una OT descuenta de acá. */
+  materialNombre: string | null;
+}
+
+/** Insumo de OT del ABM de materiales. */
+export interface MaterialFila {
+  id: string;
+  nombre: string;
+  unidad: string;
+  costoReferencia: number | null;
+  activo: boolean;
+  /** Producto de la tienda vinculado (1:1), si tiene. */
+  productoId: string | null;
+  productoNombre: string | null;
+  productoSku: string | null;
+  /** Veces que se usó en una OT: un insumo con historia no conviene renombrarlo. */
+  usos: number;
+}
+
+/** Producto elegible como destino de un vínculo, para el `<Select>` del form. */
+export interface ProductoVinculable {
+  id: string;
+  sku: string;
+  nombre: string;
+}
+
+/** Componente de un kit, tal como lo devuelve `getComponentesKit`. */
+export interface ComponenteFila {
+  /** Id de la FILA de la receta (no del producto): es lo que se borra. */
+  id: string;
+  componenteId: string;
+  sku: string;
+  nombre: string;
+  cantidad: number;
+  /** Unidades libres de esa parte. */
+  disponibleComponente: number;
+  /** Kits que alcanzan mirando SÓLO esta parte. El mínimo manda. */
+  alcanzaPara: number;
 }
 
 /** Renglón del kardex, tal como lo devuelve `getKardexProducto`. */
@@ -45,4 +94,25 @@ export interface MovimientoFila {
   registradoPor: string;
   /** ISO-8601. */
   creadoEl: string;
+}
+
+/**
+ * Hueco de inventario detectado al cerrar una OT, ya proyectado para el
+ * cliente. Espejo de `FaltanteOT` (src/lib/ot-faltantes-stock.ts) con las
+ * fechas en ISO.
+ */
+export interface FaltanteFila {
+  productoId: string;
+  sku: string;
+  nombre: string;
+  faltante: number;
+  ordenes: {
+    otId: string | null;
+    otNumero: number | null;
+    material: string | null;
+    faltante: number;
+    creadoEl: string;
+  }[];
+  ultimoEl: string;
+  detectadoPor: string;
 }

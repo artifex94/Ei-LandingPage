@@ -1,14 +1,23 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { CatalogoProductos } from "./CatalogoProductos";
-import { ajustarStock, crearProducto, getKardexProducto, registrarIngresoStock } from "@/lib/actions/productos";
+import {
+  ajustarStock,
+  crearProducto,
+  getComponentesKit,
+  getKardexProducto,
+  registrarIngresoStock,
+} from "@/lib/actions/productos";
 import type { ProductoFila } from "./tipos";
 
 vi.mock("@/lib/actions/productos", () => ({
   actualizarProducto: vi.fn(),
   ajustarStock: vi.fn(),
   crearProducto: vi.fn(),
+  getComponentesKit: vi.fn(),
   getKardexProducto: vi.fn(),
+  guardarComponenteKit: vi.fn(),
+  quitarComponenteKit: vi.fn(),
   registrarIngresoStock: vi.fn(),
 }));
 
@@ -28,6 +37,27 @@ const PRODUCTO: ProductoFila = {
   requiereInstalacion: true,
   imagenUrl: null,
   activo: true,
+  esKit: false,
+  componentes: 0,
+  materialNombre: null,
+};
+
+/**
+ * El mismo producto convertido en KIT: sin stock propio y armado con dos
+ * partes. Un kit no puede mover stock (el servidor lo rechaza), así que la
+ * pantalla no le ofrece "Ingreso" ni "Ajustar".
+ */
+const KIT: ProductoFila = {
+  ...PRODUCTO,
+  id: "22222222-2222-4222-8222-222222222222",
+  sku: "KIT-CASA-01",
+  nombre: "Kit Casa Segura",
+  categoria: "KIT",
+  stock: 0,
+  stockReservado: 0,
+  disponible: 4,
+  esKit: true,
+  componentes: 2,
 };
 
 // jsdom no implementa scrollIntoView y `MensajeAccion` lo llama al mostrar un error.
@@ -161,5 +191,84 @@ describe("CatalogoProductos — alta de producto", () => {
 
     await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
     expect(Element.prototype.scrollIntoView).toHaveBeenCalled();
+  });
+});
+
+describe("CatalogoProductos — kits", () => {
+  it("un kit NO ofrece mover stock: no tiene existencias propias", () => {
+    // El servidor rechaza cualquier movimiento sobre un kit (src/lib/stock-tx.ts).
+    // Ofrecer un botón que siempre falla enseña a ignorar los errores.
+    render(<CatalogoProductos productos={[KIT]} />);
+
+    expect(screen.queryByRole("button", { name: /^Ingreso/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Ajustar/ })).not.toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /^Componentes/ }).length).toBeGreaterThan(0);
+  });
+
+  it("un producto físico sigue ofreciendo ingreso y ajuste", () => {
+    render(<CatalogoProductos productos={[PRODUCTO]} />);
+
+    expect(screen.getAllByRole("button", { name: /^Ingreso/ }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("button", { name: /^Ajustar/ }).length).toBeGreaterThan(0);
+  });
+
+  it("el depósito de un kit se muestra como “no aplica”, no como cero", () => {
+    // Un 0 se lee "se quedó sin nada" y manda a reponer algo que no se repone.
+    render(<CatalogoProductos productos={[KIT]} />);
+
+    expect(
+      screen.getAllByText(/No aplica: es un kit y se arma con sus componentes/).length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("marca en el listado que es un kit y cuántas partes trae", () => {
+    render(<CatalogoProductos productos={[KIT]} />);
+    expect(screen.getAllByText(/Kit de 2 componentes/).length).toBeGreaterThan(0);
+  });
+
+  it("el diálogo de componentes explica el cuello de botella", async () => {
+    vi.mocked(getComponentesKit).mockResolvedValue({
+      componentes: [
+        {
+          id: "fila-1",
+          componenteId: "comp-1",
+          sku: "SENS-PIR-01",
+          nombre: "Sensor PIR",
+          cantidad: 2,
+          disponibleComponente: 9,
+          alcanzaPara: 4,
+        },
+        {
+          id: "fila-2",
+          componenteId: "comp-2",
+          sku: "CAM-01",
+          nombre: "Cámara",
+          cantidad: 1,
+          disponibleComponente: 2,
+          alcanzaPara: 2,
+        },
+      ],
+      candidatos: [],
+    });
+    render(<CatalogoProductos productos={[KIT]} />);
+
+    fireEvent.click(screen.getAllByRole("button", { name: /^Componentes/ })[0]);
+
+    // El mínimo manda: 2 cámaras limitan aunque haya sensores para 4 kits.
+    await waitFor(() => expect(screen.getByText(/Se pueden armar/)).toBeInTheDocument());
+    expect(screen.getByText(/Lo limita Cámara/)).toBeInTheDocument();
+  });
+
+  it("avisa que hay que descargar el stock antes de convertir en kit", async () => {
+    // PRODUCTO tiene 10 unidades: con stock propio Y receta, las mismas
+    // unidades quedarían contadas dos veces.
+    vi.mocked(getComponentesKit).mockResolvedValue({ componentes: [], candidatos: [] });
+    render(<CatalogoProductos productos={[PRODUCTO]} />);
+
+    fireEvent.click(screen.getAllByRole("button", { name: /^Componentes/ })[0]);
+
+    await waitFor(() =>
+      expect(screen.getByText(/Para convertirlo en kit primero hay que descargarlas/)).toBeInTheDocument(),
+    );
   });
 });

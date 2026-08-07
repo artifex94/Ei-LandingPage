@@ -1,7 +1,7 @@
 "use client";
 
 import { useActionState, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CheckCircle2, CircleSlash, PackageSearch, Plus, X } from "lucide-react";
+import { Boxes, CheckCircle2, CircleSlash, PackageSearch, Plus, Trash2, Wrench, X } from "lucide-react";
 import { DataTable, type Column } from "@/components/ui/DataTable";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { Badge } from "@/components/ui/Badge";
@@ -24,11 +24,14 @@ import {
   actualizarProducto,
   ajustarStock,
   crearProducto,
+  getComponentesKit,
   getKardexProducto,
+  guardarComponenteKit,
+  quitarComponenteKit,
   registrarIngresoStock,
 } from "@/lib/actions/productos";
 import { CamposProducto, FlagCheckbox, type ValoresProducto } from "./ProductoFormFields";
-import type { MovimientoFila, ProductoFila } from "./tipos";
+import type { ComponenteFila, MovimientoFila, ProductoFila } from "./tipos";
 
 const btn =
   "inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold min-h-[44px] transition-colors";
@@ -78,6 +81,7 @@ type Dialogo =
   | { tipo: "ingreso"; producto: ProductoFila }
   | { tipo: "ajuste"; producto: ProductoFila }
   | { tipo: "kardex"; producto: ProductoFila }
+  | { tipo: "componentes"; producto: ProductoFila }
   | null;
 
 const TODAS = "TODAS";
@@ -113,6 +117,54 @@ function EstadoProducto({ activo }: { activo: boolean }) {
 
 function Numero({ valor, tono }: { valor: number; tono?: string }) {
   return <span className={cn("font-mono tabular-nums", tono ?? "text-slate-300")}>{valor}</span>;
+}
+
+/**
+ * Un kit no tiene stock propio y el número correcto para esas celdas no es 0:
+ * es "no aplica". Un cero se lee como "se quedó sin nada" y manda a reponer un
+ * producto que no se repone nunca. El texto sr-only lleva el significado, que
+ * el guion solo no transmite.
+ */
+function SinStockPropio() {
+  return (
+    <span className="font-mono text-slate-400" title="Un kit no tiene stock propio: se arma con sus componentes.">
+      <span aria-hidden="true">—</span>
+      <span className="sr-only">No aplica: es un kit y se arma con sus componentes</span>
+    </span>
+  );
+}
+
+function StockPropio({ producto }: { producto: ProductoFila }) {
+  return producto.esKit ? <SinStockPropio /> : <Numero valor={producto.stock} />;
+}
+
+/**
+ * Marcas de lo que el producto ES, más allá de su categoría comercial: si se
+ * arma con partes y si además es un insumo que consume el técnico. Las dos
+ * cambian por completo de dónde sale y a dónde va su stock, así que tienen que
+ * verse en el listado y no sólo al abrir un diálogo.
+ *
+ * Triple canal (WCAG 2.2 AA — 1.4.1): color, icono y TEXTO. El icono va
+ * `aria-hidden`; el significado lo lleva la palabra.
+ */
+function MarcasProducto({ producto }: { producto: ProductoFila }) {
+  if (!producto.esKit && !producto.materialNombre) return null;
+  return (
+    <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
+      {producto.esKit && (
+        <span className="inline-flex items-center gap-1 text-xs font-semibold text-violet-300">
+          <Boxes className="h-3.5 w-3.5 shrink-0" aria-hidden="true" strokeWidth={2.4} />
+          Kit de {producto.componentes} componente{producto.componentes === 1 ? "" : "s"}
+        </span>
+      )}
+      {producto.materialNombre && (
+        <span className="inline-flex items-center gap-1 text-xs text-sky-300">
+          <Wrench className="h-3.5 w-3.5 shrink-0" aria-hidden="true" strokeWidth={2.4} />
+          Insumo de OT: {producto.materialNombre}
+        </span>
+      )}
+    </p>
+  );
 }
 
 // ── Mensajes de formulario ──────────────────────────────────────────────────
@@ -215,21 +267,39 @@ export function CatalogoProductos({ productos }: { productos: ProductoFila[] }) 
 
   const conFaltante = productos.filter(tieneFaltante).length;
 
+  /*
+    Un KIT no ofrece "Ingreso" ni "Ajustar": no tiene stock propio y esos
+    movimientos los rechaza el servidor (ver src/lib/stock-tx.ts). Mostrar un
+    botón que siempre falla es peor que no mostrarlo — el operador aprende a
+    ignorar los errores. Lo que se le ofrece en su lugar es la receta, que es
+    donde el stock de un kit realmente se resuelve.
+  */
   const acciones = (p: ProductoFila, ancho: string) => (
     <div className={cn("flex flex-wrap gap-1.5", ancho === "fila" ? "justify-end" : "")}>
+      {!p.esKit && (
+        <>
+          <button
+            type="button"
+            onClick={() => abrir({ tipo: "ingreso", producto: p })}
+            className={cn(btn, ancho === "card" && "flex-1", "bg-emerald-900/50 text-emerald-200 hover:bg-emerald-900/80")}
+          >
+            Ingreso<span className="sr-only"> de stock de {p.nombre}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => abrir({ tipo: "ajuste", producto: p })}
+            className={cn(btn, ancho === "card" && "flex-1", "bg-amber-900/50 text-amber-200 hover:bg-amber-900/80")}
+          >
+            Ajustar<span className="sr-only"> el stock de {p.nombre}</span>
+          </button>
+        </>
+      )}
       <button
         type="button"
-        onClick={() => abrir({ tipo: "ingreso", producto: p })}
-        className={cn(btn, ancho === "card" && "flex-1", "bg-emerald-900/50 text-emerald-200 hover:bg-emerald-900/80")}
+        onClick={() => abrir({ tipo: "componentes", producto: p })}
+        className={cn(btn, ancho === "card" && "flex-1", "bg-slate-700 text-slate-200 hover:bg-slate-600")}
       >
-        Ingreso<span className="sr-only"> de stock de {p.nombre}</span>
-      </button>
-      <button
-        type="button"
-        onClick={() => abrir({ tipo: "ajuste", producto: p })}
-        className={cn(btn, ancho === "card" && "flex-1", "bg-amber-900/50 text-amber-200 hover:bg-amber-900/80")}
-      >
-        Ajustar<span className="sr-only"> el stock de {p.nombre}</span>
+        Componentes<span className="sr-only"> de {p.nombre}</span>
       </button>
       <button
         type="button"
@@ -264,6 +334,7 @@ export function CatalogoProductos({ productos }: { productos: ProductoFila[] }) 
             {CATEGORIA_PRODUCTO_LABEL[p.categoria] ?? p.categoria}
             {p.requiereInstalacion && " · con instalación"}
           </p>
+          <MarcasProducto producto={p} />
         </div>
       ),
     },
@@ -273,12 +344,17 @@ export function CatalogoProductos({ productos }: { productos: ProductoFila[] }) 
       align: "right",
       cell: (p) => <span className="font-mono tabular-nums text-white">{pesos(p.precioVenta)}</span>,
     },
-    { id: "stock", header: "Depósito", align: "right", cell: (p) => <Numero valor={p.stock} /> },
+    { id: "stock", header: "Depósito", align: "right", cell: (p) => <StockPropio producto={p} /> },
     {
       id: "reservado",
       header: "Reservado",
       align: "right",
-      cell: (p) => <Numero valor={p.stockReservado} tono={p.stockReservado > 0 ? "text-sky-300" : "text-slate-500"} />,
+      cell: (p) =>
+        p.esKit ? (
+          <SinStockPropio />
+        ) : (
+          <Numero valor={p.stockReservado} tono={p.stockReservado > 0 ? "text-sky-300" : "text-slate-500"} />
+        ),
     },
     {
       id: "disponible",
@@ -391,6 +467,7 @@ export function CatalogoProductos({ productos }: { productos: ProductoFila[] }) 
               <div className="min-w-0">
                 <p className="font-semibold text-white">{p.nombre}</p>
                 <p className="font-mono text-xs text-slate-400">{p.sku}</p>
+                <MarcasProducto producto={p} />
               </div>
               <EstadoProducto activo={p.activo} />
             </div>
@@ -406,13 +483,17 @@ export function CatalogoProductos({ productos }: { productos: ProductoFila[] }) 
               <div>
                 <dt className="text-slate-500">Depósito</dt>
                 <dd>
-                  <Numero valor={p.stock} />
+                  <StockPropio producto={p} />
                 </dd>
               </div>
               <div>
                 <dt className="text-slate-500">Reservado</dt>
                 <dd>
-                  <Numero valor={p.stockReservado} tono={p.stockReservado > 0 ? "text-sky-300" : "text-slate-500"} />
+                  {p.esKit ? (
+                    <SinStockPropio />
+                  ) : (
+                    <Numero valor={p.stockReservado} tono={p.stockReservado > 0 ? "text-sky-300" : "text-slate-500"} />
+                  )}
                 </dd>
               </div>
               <div>
@@ -459,6 +540,13 @@ export function CatalogoProductos({ productos }: { productos: ProductoFila[] }) 
       )}
       {dialogo?.tipo === "kardex" && (
         <DialogoKardex producto={dialogo.producto} onClose={() => setDialogo(null)} />
+      )}
+      {dialogo?.tipo === "componentes" && (
+        <DialogoComponentes
+          producto={dialogo.producto}
+          onClose={() => setDialogo(null)}
+          onExito={cerrarConExito}
+        />
       )}
     </div>
   );
@@ -882,5 +970,420 @@ function DialogoKardex({ producto, onClose }: { producto: ProductoFila; onClose:
         mínimo · {NIVEL_STOCK.NORMAL.label} = con margen.
       </p>
     </Modal>
+  );
+}
+
+// ── Componentes de un kit ───────────────────────────────────────────────────
+
+/**
+ * Receta del kit: qué productos lo arman y en qué cantidad.
+ *
+ * Es el diálogo que convierte un producto en kit y al revés. Por eso explica lo
+ * que está pasando en cada estado: sin componentes es un producto común con
+ * stock propio, con componentes deja de tenerlo y su disponibilidad pasa a
+ * salir de las partes. Ese cambio no se ve en la tabla de atrás hasta guardar,
+ * así que el texto tiene que decirlo acá.
+ *
+ * La lista se relee del servidor después de cada cambio (`recargar`) en vez de
+ * mantener un estado optimista: los números que importan —cuánto hay libre de
+ * cada parte, para cuántos kits alcanza— dependen de reservas de otros clientes
+ * que se mueven solas.
+ */
+function DialogoComponentes({
+  producto,
+  onClose,
+  onExito,
+}: {
+  producto: ProductoFila;
+  onClose: () => void;
+  onExito: (mensaje: string) => void;
+}) {
+  const [componentes, setComponentes] = useState<ComponenteFila[] | null>(null);
+  const [candidatos, setCandidatos] = useState<{ id: string; sku: string; nombre: string }[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [pendiente, setPendiente] = useState(false);
+  const [aviso, setAviso] = useState<string | null>(null);
+
+  const recargar = useCallback(async () => {
+    const r = await getComponentesKit(producto.id);
+    if (r.error) {
+      setError(r.error);
+      return;
+    }
+    setComponentes(r.componentes ?? []);
+    setCandidatos(r.candidatos ?? []);
+  }, [producto.id]);
+
+  useEffect(() => {
+    let vigente = true;
+    getComponentesKit(producto.id)
+      .then((r) => {
+        if (!vigente) return;
+        if (r.error) setError(r.error);
+        else {
+          setComponentes(r.componentes ?? []);
+          setCandidatos(r.candidatos ?? []);
+        }
+      })
+      .catch(() => {
+        if (vigente) setError("No se pudo leer la receta del kit. Reintentá en un momento.");
+      });
+    return () => {
+      vigente = false;
+    };
+  }, [producto.id]);
+
+  /** Corre una acción, muestra su resultado y refresca la lista. */
+  const ejecutar = async (accion: () => Promise<{ ok?: boolean; error?: string; mensaje?: string }>) => {
+    setPendiente(true);
+    setError(null);
+    try {
+      const r = await accion();
+      if (r.error) {
+        setError(r.error);
+        return;
+      }
+      setAviso(r.mensaje ?? "Listo.");
+      await recargar();
+    } catch {
+      setError("No se pudo guardar el cambio. Reintentá en un momento.");
+    } finally {
+      setPendiente(false);
+    }
+  };
+
+  const guardar = (componenteId: string, cantidad: number) =>
+    ejecutar(() => guardarComponenteKit({ kitId: producto.id, componenteId, cantidad }));
+
+  const quitar = (filaId: string) => ejecutar(() => quitarComponenteKit(filaId));
+
+  const enviarAlta = (formData: FormData) => {
+    const componenteId = String(formData.get("componente_id") ?? "");
+    const cantidad = Number(formData.get("cantidad"));
+    if (!componenteId) {
+      setError("Elegí qué producto sumar al kit.");
+      return;
+    }
+    void guardar(componenteId, cantidad);
+  };
+
+  // Los que ya están en la receta no se ofrecen de nuevo: para cambiarles la
+  // cantidad está el campo de su propia fila.
+  const yaEnLaReceta = new Set((componentes ?? []).map((c) => c.componenteId));
+  const disponiblesParaSumar = candidatos.filter((c) => !yaEnLaReceta.has(c.id));
+
+  // El componente más escaso es el que fija cuántos kits se pueden armar: es la
+  // misma cuenta que hace `disponibleDeKit` en el servidor, mostrada para que
+  // se entienda de dónde sale el número.
+  const armables =
+    componentes && componentes.length > 0
+      ? Math.min(...componentes.map((c) => c.alcanzaPara))
+      : 0;
+  const cuelloDeBotella =
+    componentes && componentes.length > 0
+      ? componentes.reduce((peor, c) => (c.alcanzaPara < peor.alcanzaPara ? c : peor))
+      : null;
+
+  const puedeSerKit = producto.stock === 0 && producto.stockReservado === 0;
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      size="lg"
+      title={`Componentes de ${producto.nombre}`}
+      description="Un producto con componentes es un KIT: no tiene stock propio, se arma con sus partes y venderlo las descuenta a ellas. Sin componentes, es un producto común que se cuenta en el estante."
+    >
+      <div className="space-y-4">
+        {error && (
+          <p
+            role="alert"
+            className="rounded-lg border border-red-800/60 bg-red-950/40 px-3 py-2 text-sm text-red-200"
+          >
+            {error}
+          </p>
+        )}
+
+        {aviso && (
+          <p
+            role="status"
+            className="rounded-lg border border-emerald-800/60 bg-emerald-950/30 px-3 py-2 text-sm text-emerald-200"
+          >
+            {aviso}
+          </p>
+        )}
+
+        {/*
+          El aviso que evita el intento fallido: mientras el producto tenga
+          unidades propias, cargarle receta está prohibido (las mismas unidades
+          se contarían dos veces). Se dice ANTES de que apriete guardar.
+        */}
+        {!puedeSerKit && componentes?.length === 0 && (
+          <p className="rounded-lg border border-amber-800/60 bg-amber-950/30 px-3 py-2 text-sm text-amber-100">
+            Este producto tiene {producto.stock} unidad(es) en el depósito
+            {producto.stockReservado > 0 && ` y ${producto.stockReservado} reservada(s)`}. Para
+            convertirlo en kit primero hay que descargarlas con un ajuste: un kit se arma con sus
+            componentes y no puede tener stock propio, si no las mismas unidades quedarían contadas
+            dos veces.
+          </p>
+        )}
+
+        {componentes && componentes.length > 0 && (
+          <div className="rounded-lg border border-slate-700 bg-slate-900/50 px-3 py-2.5">
+            <p className="text-sm text-slate-200">
+              Se pueden armar{" "}
+              <span className="font-mono font-bold tabular-nums text-white">{armables}</span> kit
+              {armables === 1 ? "" : "s"} con lo que hay hoy.
+            </p>
+            {cuelloDeBotella && (
+              <p className="mt-1 text-xs text-slate-400">
+                Lo limita {cuelloDeBotella.nombre}: quedan {cuelloDeBotella.disponibleComponente}{" "}
+                libre(s) y cada kit lleva {cuelloDeBotella.cantidad}.
+              </p>
+            )}
+          </div>
+        )}
+
+        <DataTable
+          columns={[
+            {
+              id: "producto",
+              header: "Componente",
+              cell: (c: ComponenteFila) => (
+                <div className="min-w-0">
+                  <p className="font-medium text-white">{c.nombre}</p>
+                  <p className="font-mono text-xs text-slate-400">{c.sku}</p>
+                </div>
+              ),
+            },
+            {
+              id: "cantidad",
+              header: "Por kit",
+              align: "right",
+              cell: (c: ComponenteFila) => (
+                <CantidadComponente
+                  componente={c}
+                  pendiente={pendiente}
+                  onGuardar={(cantidad) => void guardar(c.componenteId, cantidad)}
+                />
+              ),
+            },
+            {
+              id: "libre",
+              header: "Libres",
+              align: "right",
+              cell: (c: ComponenteFila) => (
+                <span className="font-mono tabular-nums text-slate-300">
+                  {c.disponibleComponente}
+                </span>
+              ),
+            },
+            {
+              id: "alcanza",
+              header: "Alcanza para",
+              align: "right",
+              cell: (c: ComponenteFila) => (
+                <span
+                  className={cn(
+                    "font-mono tabular-nums",
+                    c.alcanzaPara === 0 ? "text-red-300" : "text-white",
+                  )}
+                >
+                  {c.alcanzaPara} kit{c.alcanzaPara === 1 ? "" : "s"}
+                </span>
+              ),
+            },
+            {
+              id: "quitar",
+              header: "Quitar",
+              srOnlyHeader: true,
+              align: "right",
+              cell: (c: ComponenteFila) => (
+                <button
+                  type="button"
+                  disabled={pendiente}
+                  onClick={() => void quitar(c.id)}
+                  className={cn(
+                    btn,
+                    "bg-slate-700 text-slate-200 hover:bg-red-900/60 disabled:opacity-60",
+                  )}
+                >
+                  <Trash2 className="h-4 w-4" aria-hidden="true" />
+                  <span className="sr-only">Quitar {c.nombre} del kit</span>
+                </button>
+              ),
+            },
+          ]}
+          rows={componentes ?? []}
+          keyExtractor={(c) => c.id}
+          isLoading={componentes === null}
+          loadingRows={3}
+          caption={`Componentes de ${producto.nombre}: producto, unidades por kit, unidades libres, para cuántos kits alcanza y acción de quitar`}
+          emptyState={
+            <EmptyState
+              icon={Boxes}
+              title="Todavía no tiene componentes"
+              description="Es un producto común: se cuenta en el estante y se vende de su propio stock. Sumale componentes solo si querés que se arme al momento de venderlo."
+            />
+          }
+          renderCard={(c) => (
+            <Card className="p-3">
+              <div className="mb-2 flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="font-medium text-white">{c.nombre}</p>
+                  <p className="font-mono text-xs text-slate-400">{c.sku}</p>
+                </div>
+                <button
+                  type="button"
+                  disabled={pendiente}
+                  onClick={() => void quitar(c.id)}
+                  className={cn(
+                    "-m-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-slate-300 hover:bg-red-900/60 disabled:opacity-60",
+                  )}
+                >
+                  <Trash2 className="h-4 w-4" aria-hidden="true" />
+                  <span className="sr-only">Quitar {c.nombre} del kit</span>
+                </button>
+              </div>
+              <p className="mb-2 text-xs text-slate-400">
+                Quedan {c.disponibleComponente} libre(s) · alcanza para {c.alcanzaPara} kit
+                {c.alcanzaPara === 1 ? "" : "s"}
+              </p>
+              <CantidadComponente
+                componente={c}
+                pendiente={pendiente}
+                onGuardar={(cantidad) => void guardar(c.componenteId, cantidad)}
+              />
+            </Card>
+          )}
+        />
+
+        {/*
+          El alta va DESPUÉS de la lista: primero se ve qué hay, después se
+          agrega. Con el producto todavía con stock propio no se ofrece — el
+          aviso de arriba ya explicó qué hacer antes.
+        */}
+        {(puedeSerKit || (componentes?.length ?? 0) > 0) && disponiblesParaSumar.length > 0 && (
+          <form action={enviarAlta} className="space-y-3 border-t border-slate-700 pt-4">
+            <p className="text-sm font-medium text-slate-200">Sumar un componente</p>
+            <div className="grid gap-3 sm:grid-cols-[1fr_auto_auto] sm:items-end">
+              <FormField label="Producto">
+                {(field) => (
+                  <Select {...field} name="componente_id" required defaultValue="">
+                    <option value="" disabled>
+                      Elegí un producto…
+                    </option>
+                    {disponiblesParaSumar.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.nombre} ({c.sku})
+                      </option>
+                    ))}
+                  </Select>
+                )}
+              </FormField>
+
+              <FormField label="Unidades por kit" className="sm:w-36">
+                {(field) => (
+                  <Input
+                    {...field}
+                    name="cantidad"
+                    type="number"
+                    min={1}
+                    max={999}
+                    step={1}
+                    required
+                    defaultValue="1"
+                  />
+                )}
+              </FormField>
+
+              <button
+                type="submit"
+                disabled={pendiente}
+                className={cn(
+                  btn,
+                  "bg-orange-500 text-slate-900 hover:bg-orange-400 disabled:opacity-60",
+                )}
+              >
+                <Plus className="h-4 w-4" aria-hidden="true" />
+                Agregar
+              </button>
+            </div>
+          </form>
+        )}
+
+        {componentes !== null && disponiblesParaSumar.length === 0 && (
+          <p className="border-t border-slate-700 pt-4 text-xs text-slate-400">
+            No hay más productos para sumar. Los kits no pueden llevar otros kits: los componentes
+            son siempre productos con stock propio.
+          </p>
+        )}
+
+        <div className="flex justify-end border-t border-slate-700 pt-4">
+          <button
+            type="button"
+            onClick={() => {
+              // Si algo cambió, la tabla de atrás quedó vieja: se cierra con el
+              // aviso, que es lo que dispara la revalidación de la pantalla.
+              if (aviso) onExito(aviso);
+              else onClose();
+            }}
+            className={cn(btn, "bg-slate-700 text-slate-200 hover:bg-slate-600")}
+          >
+            Listo
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+/**
+ * Campo de cantidad de una parte, con su propio botón de guardar.
+ *
+ * Guarda al enviar y no al tipear: un `onChange` que dispara la acción
+ * escribiría una fila de auditoría por cada tecla y, peor, dejaría el kit
+ * pasando por cantidades intermedias (el 1 de "12") que cambian su
+ * disponibilidad a la vista de la tienda.
+ */
+function CantidadComponente({
+  componente,
+  pendiente,
+  onGuardar,
+}: {
+  componente: ComponenteFila;
+  pendiente: boolean;
+  onGuardar: (cantidad: number) => void;
+}) {
+  const [valor, setValor] = useState(String(componente.cantidad));
+  const cambio = Number(valor) !== componente.cantidad && valor !== "";
+
+  return (
+    <div className="flex items-center justify-end gap-1.5">
+      <label className="sr-only" htmlFor={`cantidad-${componente.id}`}>
+        Unidades de {componente.nombre} por kit
+      </label>
+      <input
+        id={`cantidad-${componente.id}`}
+        type="number"
+        min={1}
+        max={999}
+        step={1}
+        value={valor}
+        onChange={(e) => setValor(e.target.value)}
+        className="h-11 w-20 rounded-lg border border-slate-700 bg-slate-900 px-2 text-right font-mono tabular-nums text-white focus:border-orange-500 focus:outline-none"
+      />
+      {cambio && (
+        <button
+          type="button"
+          disabled={pendiente}
+          onClick={() => onGuardar(Number(valor))}
+          className={cn(btn, "bg-orange-500 text-slate-900 hover:bg-orange-400 disabled:opacity-60")}
+        >
+          Guardar
+          <span className="sr-only"> la cantidad de {componente.nombre}</span>
+        </button>
+      )}
+    </div>
   );
 }
