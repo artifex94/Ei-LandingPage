@@ -111,20 +111,83 @@ export interface MetadataServicio {
 
 const METADATA_VACIA: MetadataServicio = {};
 
+/** Tipo esperado de cada campo conocido de la ficha, para validar y normalizar. */
+const TIPO_DE_CAMPO = {
+  dispositivos: "numero",
+  funciones: "lista",
+  incluye: "lista",
+  casos: "lista",
+  a_cotizar: "booleano",
+  operado_por: "texto",
+  requiere: "texto",
+  ambito: "texto",
+} as const satisfies Record<keyof MetadataServicio, string>;
+
+const AYUDA_DE_TIPO = {
+  numero: "un número (8)",
+  lista: 'una lista de textos (["Geocercas","Cámaras"])',
+  booleano: "true o false",
+  texto: 'un texto ("SoftGuard")',
+} as const;
+
+function cumpleTipo(valor: unknown, tipo: (typeof TIPO_DE_CAMPO)[keyof typeof TIPO_DE_CAMPO]): boolean {
+  switch (tipo) {
+    case "numero":
+      return typeof valor === "number" && Number.isFinite(valor);
+    case "lista":
+      return Array.isArray(valor) && valor.every((x) => typeof x === "string");
+    case "booleano":
+      return typeof valor === "boolean";
+    case "texto":
+      return typeof valor === "string";
+  }
+}
+
 /**
- * Parsea `Servicio.metadata`. Nunca tira: una ficha comercial rota no puede
- * voltear la pantalla de servicios ni el cálculo del abono, así que un JSON
- * inválido se degrada a ficha vacía.
+ * Parsea `Servicio.metadata`. Nunca tira Y NUNCA devuelve un campo con un tipo
+ * que la ficha no sepa renderizar: la metadata es texto libre editable desde
+ * /admin/servicios, así que un `{"funciones":3}` guardado por error llegaba a
+ * `[...(ficha.funciones ?? [])]` y volteaba /portal/servicios con un
+ * `3 is not iterable` — un Server Component, o sea 500 para TODOS los clientes
+ * que tengan o puedan contratar ese servicio, no sólo para quien lo editó.
+ * Cada campo con el tipo equivocado se descarta y el resto de la ficha se
+ * muestra igual.
  */
 export function parseMetadataServicio(raw: string | null | undefined): MetadataServicio {
   if (!raw) return METADATA_VACIA;
+
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return METADATA_VACIA;
-    return parsed as MetadataServicio;
+    parsed = JSON.parse(raw);
   } catch {
     return METADATA_VACIA;
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return METADATA_VACIA;
+
+  const crudo = parsed as Record<string, unknown>;
+  const ficha: Record<string, unknown> = {};
+  for (const [campo, tipo] of Object.entries(TIPO_DE_CAMPO)) {
+    const valor = crudo[campo];
+    if (valor !== undefined && cumpleTipo(valor, tipo)) ficha[campo] = valor;
+  }
+  return ficha as MetadataServicio;
+}
+
+/**
+ * Primer campo de la ficha con un tipo que la pantalla no sabe mostrar, en
+ * castellano. null = se puede guardar.
+ *
+ * Es el otro lado de `parseMetadataServicio`: la pantalla descarta lo que no
+ * entiende, pero el admin que escribió `{"dispositivos":{"max":8}}` tiene que
+ * enterarse en el momento en vez de creer que cargó algo que nadie ve.
+ */
+export function errorDeMetadataServicio(parsed: Record<string, unknown>): string | null {
+  for (const [campo, tipo] of Object.entries(TIPO_DE_CAMPO)) {
+    const valor = parsed[campo];
+    if (valor === undefined || cumpleTipo(valor, tipo)) continue;
+    return `El campo "${campo}" de la ficha comercial tiene que ser ${AYUDA_DE_TIPO[tipo]}.`;
+  }
+  return null;
 }
 
 /** Importe en pesos con separador de miles argentino. */

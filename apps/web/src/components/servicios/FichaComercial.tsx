@@ -6,9 +6,12 @@ import { parseMetadataServicio } from "@/lib/constants/servicios";
  * quién lo opera. Sale del JSON de `Servicio.metadata`, que es editable desde
  * /admin/servicios sin tocar código.
  *
- * Degrada en silencio: si la metadata está vacía o rota
- * (`parseMetadataServicio` nunca tira), no se muestra nada y el resto de la
- * tarjeta —nombre, precio, botón— sigue funcionando.
+ * Degrada en silencio: si la metadata está vacía, rota o tiene un campo con un
+ * tipo que no corresponde, `parseMetadataServicio` la descarta —no tira ni
+ * devuelve nada que no se pueda renderizar— y el resto de la tarjeta —nombre,
+ * precio, botón— sigue funcionando. Es un Server Component: una excepción acá
+ * no rompe una tarjeta, devuelve 500 en /portal/servicios para todos los
+ * clientes que tengan o puedan contratar ese servicio.
  */
 export function FichaComercial({
   metadata,

@@ -5,7 +5,7 @@ import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma/client";
 import { registrarAudit } from "@/lib/audit";
 import { accionAdmin } from "@/lib/auth/guard";
-import { parsearFechaISO } from "@/lib/constants/servicios";
+import { errorDeMetadataServicio, parsearFechaISO } from "@/lib/constants/servicios";
 
 /**
  * Administración del CATÁLOGO comercial (/admin/servicios).
@@ -51,9 +51,13 @@ function flag(formData: FormData, campo: string): boolean {
 }
 
 /**
- * La ficha comercial se guarda como JSON plano. Se valida que parsee y que sea
- * un objeto: un JSON roto no rompe la pantalla (`parseMetadataServicio` degrada
- * a ficha vacía), pero sí deja al admin creyendo que cargó algo que nadie ve.
+ * La ficha comercial se guarda como JSON plano. Se valida que parsee, que sea
+ * un objeto y que cada campo conocido tenga el TIPO que la pantalla sabe
+ * mostrar. Sin lo último, un `{"funciones":3}` se guardaba tranquilo y después
+ * volteaba /portal/servicios para todos los clientes de ese servicio: el
+ * componente es un Server Component y `[...3]` tira dentro del render.
+ * `parseMetadataServicio` descarta lo que no entiende, pero el admin tiene que
+ * enterarse acá y no creer que cargó algo que nadie ve.
  */
 function validarMetadata(raw: string | null): { ok: true; valor: string | null } | { ok: false; error: string } {
   if (!raw) return { ok: true, valor: null };
@@ -62,6 +66,8 @@ function validarMetadata(raw: string | null): { ok: true; valor: string | null }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return { ok: false, error: "La ficha comercial tiene que ser un objeto JSON (por ejemplo {\"dispositivos\":8})." };
     }
+    const error = errorDeMetadataServicio(parsed as Record<string, unknown>);
+    if (error) return { ok: false, error };
     return { ok: true, valor: JSON.stringify(parsed) };
   } catch {
     return { ok: false, error: "La ficha comercial no es un JSON válido." };
