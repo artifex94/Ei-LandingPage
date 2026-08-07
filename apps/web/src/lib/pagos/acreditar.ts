@@ -6,7 +6,11 @@ import { registrarAuditTx } from "@/lib/audit";
 import type { MetodoPago } from "@/generated/prisma/client";
 import { refExternaAcreditada, type RefExterna } from "@/lib/pagos/referencia-externa";
 import { cerrarCandidatosSuspensionPorPago } from "@/lib/pagos/cerrar-candidatos";
-import { RUTAS_REVALIDAR_COBROS } from "@/lib/pagos/rutas-revalidacion";
+import { RUTAS_REVALIDAR_COBROS, RUTAS_REVALIDAR_TIENDA } from "@/lib/pagos/rutas-revalidacion";
+import {
+  acreditarPedido,
+  type ResultadoAcreditacionPedido,
+} from "@/lib/pedidos/acreditar-pedido";
 
 /**
  * Acreditación de pagos por webhook — fuente ÚNICA.
@@ -79,12 +83,48 @@ export async function acreditarReferencia(
   }
 
   if (ref.tipo === "PEDIDO") {
-    // La tienda todavía no existe: el branch se activa en un PR posterior.
-    console.log(`${tag} referencia de pedido recibida — acreditación de pedidos pendiente de la tienda`, {
-      pedidoId: ref.pedidoId,
-      refPasarela: datos.refPasarela ?? null,
-    });
-    return { pagosAcreditados: 0, motivo: "pedido" };
+    // Compra en la tienda. TODO el trabajo (claim idempotente, verificación de
+    // monto, descuento del depósito, orden de instalación, auditoría) vive en
+    // `acreditarPedido`, la MISMA función que usa el registro manual del
+    // operador: por eso un pedido cobrado por dos vías descuenta stock una vez.
+    let resultado: ResultadoAcreditacionPedido;
+    try {
+      resultado = await prisma.$transaction((tx) =>
+        acreditarPedido(tx, ref.pedidoId, {
+          metodo: datos.metodo,
+          refPasarela: datos.refPasarela,
+          montoInformado: datos.montoInformado,
+          actor: { id: "system", nombre: NOMBRE_ORIGEN[datos.origen] },
+        }),
+      );
+    } catch (error) {
+      // El webhook DEBE responder 200 (si no, la pasarela reintenta en loop).
+      // Un fallo acá deja el pedido esperando pago con su reserva viva, que es
+      // el estado seguro: la mercadería sigue apartada y un humano lo resuelve.
+      console.error(`${tag} no se pudo acreditar el pedido`, {
+        pedidoId: ref.pedidoId,
+        refPasarela: datos.refPasarela ?? null,
+        error,
+      });
+      return { pagosAcreditados: 0, motivo: "pedido_error" };
+    }
+
+    for (const ruta of RUTAS_REVALIDAR_TIENDA) revalidatePath(ruta);
+    revalidatePath(`/portal/tienda/pedidos/${ref.pedidoId}`);
+
+    if (!resultado.acreditado) {
+      console.log(`${tag} pedido no acreditado`, {
+        pedidoId: ref.pedidoId,
+        motivo: resultado.motivo ?? null,
+        discrepancia: resultado.discrepancia ?? false,
+      });
+    }
+
+    return {
+      pagosAcreditados: resultado.acreditado ? 1 : 0,
+      discrepancia: resultado.discrepancia,
+      motivo: resultado.motivo,
+    };
   }
 
   // Los ya PAGADO se ignoran (idempotencia entre reintentos del webhook).
