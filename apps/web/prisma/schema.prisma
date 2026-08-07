@@ -255,6 +255,7 @@ model Perfil {
   tareas_asignadas   TareaAgendada[]         @relation("TareasTecnico")
   disponibilidad     DisponibilidadTecnico[] @relation("DisponibilidadTecnico")
   tickets_feedback   TicketFeedback[]
+  pedidos            Pedido[]
 
   // ── Fase 2: datos fiscales del receptor ──────────────────────
   cuit             String? // CUIT del titular (para Factura C)
@@ -311,6 +312,7 @@ model Cuenta {
   solicitudes_cambio    SolicitudCambioInfo[]
   candidatos_suspension CandidatoSuspension[]
   servicios             CuentaServicio[]
+  pedidos               Pedido[]
 
   @@index([perfil_id])
   @@map("cuentas")
@@ -613,8 +615,9 @@ model Factura {
   created_at             DateTime        @default(now())
   updated_at             DateTime        @updatedAt
 
-  items FacturaItem[]
-  pagos Pago[]
+  items   FacturaItem[]
+  pagos   Pago[]
+  pedidos Pedido[]
 
   @@index([perfil_id, periodo_desde])
   @@index([estado])
@@ -804,6 +807,7 @@ model OrdenTrabajo {
   tarea             TareaAgendada?          @relation("OTTarea")
   solicitud         SolicitudMantenimiento? // back-relation Fase 2: solicitud que originó esta OT (si vino de una conversión)
   materiales        MaterialUsadoOT[] // Fase 9: catálogo tipado — complementa (no reemplaza) `materiales_usados`
+  pedido            Pedido? // Tienda: pedido pagado que originó esta instalación
 
   @@index([estado])
   @@index([tecnico_id, fecha_visita])
@@ -829,7 +833,8 @@ model MaterialCatalogo {
   costo_referencia Decimal? @db.Decimal(10, 2)
   activo           Boolean  @default(true)
 
-  usos MaterialUsadoOT[]
+  usos     MaterialUsadoOT[]
+  producto Producto? // Tienda: SKU vendible que corresponde a este insumo
 
   @@map("materiales_catalogo")
 }
@@ -1211,4 +1216,179 @@ model PagoItem {
 
   @@index([pago_id])
   @@map("pago_items")
+}
+
+// ─────────────────────────────────────────────────────────────
+// TIENDA — catálogo vendible, stock y pedidos del cliente
+// ─────────────────────────────────────────────────────────────
+// El cliente compra sensores, cámaras y kits desde el portal, paga por la
+// pasarela que ya existe y se le genera una orden de instalación.
+//
+// `Producto` y `MaterialCatalogo` quedan SEPARADOS a propósito, aunque los dos
+// nombren cosas físicas. Son semánticas distintas:
+//   - MaterialCatalogo es CONSUMO INTERNO de una OT: costo de referencia, sin
+//     precio de venta, y la cantidad admite decimales ("12,5 metros de cable").
+//   - Producto es un SKU VENDIBLE: precio de venta, stock ENTERO, foto, SKU.
+// Un mismo objeto físico puede existir en los dos lados (un sensor PIR se vende
+// suelto y también se consume en una instalación). `Producto.material_id` es el
+// puente para, más adelante, descontar stock cuando el técnico cierra una OT;
+// por ahora está declarado y sin lógica: el kardex solo lo mueven las acciones
+// de depósito y (en el PR siguiente) la venta.
+//
+// MODELO DE STOCK — reserva al pedir, descuento físico al pagar:
+//   disponible = stock - stock_reservado
+// Un producto se ofrece solo si `disponible > 0`. Al crear el pedido se sube
+// `stock_reservado` (la mercadería queda apartada, pero sigue en el depósito);
+// al acreditarse el pago se baja `stock` y `stock_reservado` a la vez y recién
+// ahí se escribe un MovimientoStock de VENTA. La reserva vence a los
+// MINUTOS_RESERVA_STOCK minutos (ParametroNegocio) y la libera un barrido, para
+// que un checkout abandonado no deje mercadería congelada para siempre.
+
+enum CategoriaProducto {
+  SENSOR
+  CAMARA
+  KIT
+  ACCESORIO
+  DOMOTICA
+  GPS
+  OTRO
+}
+
+/// Motivo de un movimiento del stock FÍSICO. Las reservas NO son movimientos:
+/// viven en `Producto.stock_reservado` y no dejan rastro en el kardex, porque
+/// el kardex responde "qué hay en el depósito", no "qué está prometido".
+enum TipoMovimientoStock {
+  INGRESO // compra a proveedor / alta de mercadería
+  VENTA // pedido pagado: la mercadería sale
+  AJUSTE // conteo físico, rotura, corrección de carga
+  DEVOLUCION // el cliente devuelve y la mercadería vuelve al depósito
+  CONSUMO_OT // se usó en una orden de trabajo (puente con MaterialUsadoOT)
+}
+
+enum EstadoPedido {
+  PENDIENTE_PAGO // creado, con stock reservado y `reserva_expira` corriendo
+  PAGADO // pago acreditado: el stock ya se descontó del físico
+  EN_PREPARACION // se armó la OT de instalación / se está preparando la entrega
+  COMPLETADO // entregado o instalado
+  CANCELADO // caído por vencimiento de la reserva o cancelado a mano
+}
+
+/// SKU vendible de la tienda. `stock` es lo que hay FÍSICAMENTE en el depósito
+/// y `stock_reservado` lo que está apartado por pedidos sin pagar: la resta es
+/// lo que se puede vender (ver src/lib/stock.ts).
+model Producto {
+  id                   String            @id @default(uuid())
+  sku                  String            @unique
+  nombre               String
+  descripcion          String?
+  categoria            CategoriaProducto
+  precio_venta         Decimal           @db.Decimal(10, 2)
+  costo_referencia     Decimal?          @db.Decimal(10, 2)
+  stock                Int               @default(0)
+  stock_reservado      Int               @default(0)
+  stock_minimo         Int               @default(0) // debajo de esto hace falta reponer
+  // false = accesorio que el cliente se lleva y coloca solo; no genera OT.
+  requiere_instalacion Boolean           @default(true)
+  imagen_url           String?
+  activo               Boolean           @default(true)
+
+  // Puente OPCIONAL con el catálogo de insumos de OT. Declarado sin lógica
+  // todavía: lo va a usar el descuento automático al cerrar una OT.
+  material_id String?           @unique
+  material    MaterialCatalogo? @relation(fields: [material_id], references: [id])
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  movimientos MovimientoStock[]
+  items       PedidoItem[]
+
+  @@index([activo, categoria])
+  @@map("productos")
+}
+
+/// Kardex del stock FÍSICO. Una fila por movimiento, con el stock ANTES y
+/// DESPUÉS: el histórico se puede auditar sin recalcular nada y una fila que no
+/// encadena con la anterior delata una escritura que no pasó por las acciones.
+/// `cantidad` va CON SIGNO: positiva en las entradas, negativa en las salidas.
+model MovimientoStock {
+  id             String              @id @default(uuid())
+  producto_id    String
+  producto       Producto            @relation(fields: [producto_id], references: [id], onDelete: Cascade)
+  tipo           TipoMovimientoStock
+  cantidad       Int
+  stock_antes    Int
+  stock_despues  Int
+  motivo         String?
+  pedido_id      String? // venta o devolución que lo originó (columna plana)
+  ot_id          String? // OT que lo consumió (columna plana)
+  registrado_por String // perfil_id del actor, o "system" si lo hizo un cron
+  created_at     DateTime            @default(now())
+
+  @@index([producto_id, created_at])
+  @@map("movimientos_stock")
+}
+
+/// Compra del cliente en la tienda. `numero` es el correlativo legible que ve
+/// la gente (mismo patrón que `OrdenTrabajo.numero`).
+///
+/// `ot_id` y `factura_id` los completa el PR del checkout: cuando el pago se
+/// acredita se genera la orden de instalación y la factura. `ot_id` es @unique
+/// para que el claim atómico (updateMany where ot_id: null) tenga un único
+/// ganador, igual que `SolicitudMantenimiento.ot_id`.
+model Pedido {
+  id             String       @id @default(uuid())
+  numero         Int          @unique @default(autoincrement())
+  perfil_id      String
+  perfil         Perfil       @relation(fields: [perfil_id], references: [id])
+  cuenta_id      String? // instalación donde se entrega/instala, si aplica
+  cuenta         Cuenta?      @relation(fields: [cuenta_id], references: [id])
+  estado         EstadoPedido @default(PENDIENTE_PAGO)
+  total          Decimal      @db.Decimal(12, 2)
+  metodo         MetodoPago?
+  ref_externa    String?      @unique // id de la pasarela (idempotencia del webhook)
+  pagado_en      DateTime?
+  // Hasta cuándo vive la reserva de stock. Null = ya no reserva nada (pagado,
+  // cancelado o completado). El barrido libera los vencidos.
+  reserva_expira DateTime?
+
+  ot_id String?       @unique
+  ot    OrdenTrabajo? @relation(fields: [ot_id], references: [id])
+
+  factura_id String?
+  factura    Factura? @relation(fields: [factura_id], references: [id])
+
+  direccion_entrega  String?
+  notas_cliente      String?
+  notas_admin        String?
+  motivo_cancelacion String?
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  items PedidoItem[]
+
+  @@index([perfil_id])
+  @@index([estado])
+  // Barrido de reservas vencidas: filtra por estado y ordena por vencimiento.
+  @@index([estado, reserva_expira])
+  @@map("pedidos")
+}
+
+/// Renglón de un pedido. `descripcion` y `precio_unit` son SNAPSHOT: se copian
+/// del producto al crear el pedido, así un cambio de precio posterior no
+/// reescribe lo que el cliente aceptó pagar (mismo criterio que `PagoItem`).
+model PedidoItem {
+  id          String   @id @default(uuid())
+  pedido_id   String
+  pedido      Pedido   @relation(fields: [pedido_id], references: [id], onDelete: Cascade)
+  producto_id String
+  producto    Producto @relation(fields: [producto_id], references: [id])
+  descripcion String
+  cantidad    Int
+  precio_unit Decimal  @db.Decimal(10, 2)
+  subtotal    Decimal  @db.Decimal(10, 2)
+
+  @@index([pedido_id])
+  @@map("pedido_items")
 }
