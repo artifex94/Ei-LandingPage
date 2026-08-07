@@ -1,6 +1,10 @@
 import Link from "next/link";
 import { prisma } from "@/lib/prisma/client";
-import { proponerMatches, type PagoCandidato, type MovimientoConciliable } from "@/lib/conciliacion-bancaria";
+import {
+  proponerMatchesCobros,
+  type CobroConciliable,
+  type MovimientoConciliable,
+} from "@/lib/conciliacion-bancaria";
 import { ImportarExtractoForm } from "@/components/admin/ImportarExtractoForm";
 import { ConciliacionMovimientosTable, type MovimientoRow } from "@/components/admin/ConciliacionMovimientosTable";
 import { configDe, type AudienciaTesoreria } from "./audiencia";
@@ -11,7 +15,12 @@ import { configDe, type AudienciaTesoreria } from "./audiencia";
  *
  * Antes existía solo bajo /cobros: un ADMIN no tenía forma de llegar a la
  * conciliación desde su panel. La lógica de matcheo es la misma
- * (`proponerMatches`), solo se parametrizó el link de vuelta al módulo.
+ * (`proponerMatchesCobros`), solo se parametrizó el link de vuelta al módulo.
+ *
+ * Un crédito puede corresponder a una CUOTA del abono o a una VENTA de la
+ * tienda: el cliente avisa las dos con el mismo código EI- y el extracto del
+ * banco no las distingue. Por eso los dos universos entran al mismo matcher y
+ * cada candidato viaja con su tipo.
  */
 
 const MESES = ["", "Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"];
@@ -19,7 +28,7 @@ const MESES = ["", "Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep"
 export async function ConciliacionVista({ audiencia }: { audiencia: AudienciaTesoreria }) {
   const cfg = configDe(audiencia);
 
-  const [movimientosSinConciliar, pagosPendientes] = await Promise.all([
+  const [movimientosSinConciliar, pagosPendientes, pedidosPendientes] = await Promise.all([
     prisma.movimientoBancario.findMany({
       where: { conciliado_en: null },
       orderBy: { fecha: "desc" },
@@ -47,21 +56,52 @@ export async function ConciliacionVista({ audiencia }: { audiencia: AudienciaTes
       },
       take: 500,
     }),
+    // Ventas de la tienda esperando pago. No se filtra por método: un cliente
+    // puede haber empezado por Mercado Pago, arrepentirse y transferir igual.
+    prisma.pedido.findMany({
+      where: { estado: "PENDIENTE_PAGO" },
+      select: {
+        id: true,
+        numero: true,
+        total: true,
+        ref_externa: true,
+        updated_at: true,
+        perfil: { select: { nombre: true } },
+      },
+      take: 200,
+    }),
   ]);
 
-  const pagoLabels = new Map<string, string>();
-  const pagosCandidatos: PagoCandidato[] = pagosPendientes.map((p) => {
-    pagoLabels.set(
-      p.id,
-      `${p.cuenta.perfil.nombre} — ${p.cuenta.descripcion} — $${Number(p.importe).toLocaleString("es-AR")} (${MESES[p.mes]}/${p.anio})`,
-    );
-    return {
-      id: p.id,
-      importe: Number(p.importe),
-      ref_externa: p.ref_externa,
-      updated_at: p.updated_at,
-    };
-  });
+  const etiquetas = new Map<string, string>();
+
+  const cobrosCandidatos: CobroConciliable[] = [
+    ...pagosPendientes.map((p) => {
+      etiquetas.set(
+        `CUOTA:${p.id}`,
+        `${p.cuenta.perfil.nombre} — ${p.cuenta.descripcion} — $${Number(p.importe).toLocaleString("es-AR")} (${MESES[p.mes]}/${p.anio})`,
+      );
+      return {
+        tipo: "CUOTA" as const,
+        id: p.id,
+        importe: Number(p.importe),
+        ref_externa: p.ref_externa,
+        fecha: p.updated_at,
+      };
+    }),
+    ...pedidosPendientes.map((p) => {
+      etiquetas.set(
+        `PEDIDO:${p.id}`,
+        `${p.perfil.nombre} — Tienda, pedido #${p.numero} — $${Number(p.total).toLocaleString("es-AR")}`,
+      );
+      return {
+        tipo: "PEDIDO" as const,
+        id: p.id,
+        importe: Number(p.total),
+        ref_externa: p.ref_externa,
+        fecha: p.updated_at,
+      };
+    }),
+  ];
 
   const movimientosConciliables: MovimientoConciliable[] = movimientosSinConciliar.map((m) => ({
     id: m.id,
@@ -70,7 +110,7 @@ export async function ConciliacionVista({ audiencia }: { audiencia: AudienciaTes
     descripcion: m.descripcion,
   }));
 
-  const propuestas = proponerMatches(movimientosConciliables, pagosCandidatos);
+  const propuestas = proponerMatchesCobros(movimientosConciliables, cobrosCandidatos);
   const propuestaPorId = new Map(propuestas.map((p) => [p.movimiento_id, p]));
 
   const filas: MovimientoRow[] = movimientosSinConciliar.map((m) => {
@@ -81,10 +121,13 @@ export async function ConciliacionVista({ audiencia }: { audiencia: AudienciaTes
       importe: Number(m.importe),
       descripcion: m.descripcion,
       clasificacion: propuesta?.clasificacion ?? "sin_match",
-      pagoIdPropuesto: propuesta?.pago_id ?? null,
+      cobroPropuesto: propuesta?.cobro
+        ? { tipo: propuesta.cobro.tipo, id: propuesta.cobro.id }
+        : null,
       candidatos: (propuesta?.candidatos ?? []).map((c) => ({
-        pagoId: c.pago_id,
-        label: pagoLabels.get(c.pago_id) ?? c.pago_id,
+        tipo: c.tipo,
+        id: c.id,
+        label: etiquetas.get(`${c.tipo}:${c.id}`) ?? c.id,
       })),
     };
   });

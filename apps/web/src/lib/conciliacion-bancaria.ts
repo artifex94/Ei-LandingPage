@@ -82,6 +82,50 @@ export interface PropuestaMatch {
   detalle?: string;
 }
 
+// ── Cobros conciliables: cuotas del abono Y ventas de la tienda ──────────────
+
+/**
+ * Qué clase de cobro es el candidato. El matcheo es idéntico para los dos (una
+ * transferencia con "EI-XXXXXXXXXXXX" en el concepto se parece igual venga de
+ * una cuota o de un pedido), pero la ESCRITURA no: acreditar una cuota marca un
+ * `Pago`, acreditar un pedido descuenta stock y puede generar una orden de
+ * instalación. Por eso el tipo viaja con el candidato hasta la acción, en vez de
+ * adivinarse después mirando en qué tabla existe el id.
+ */
+export type TipoCobro = "CUOTA" | "PEDIDO";
+
+/** Cobro pendiente que puede matchear un crédito bancario. */
+export interface CobroConciliable {
+  tipo: TipoCobro;
+  id: string;
+  importe: number;
+  ref_externa: string | null;
+  /**
+   * Fecha de referencia para la ventana de ±2 días: cuándo el cliente avisó que
+   * iba a transferir. En las cuotas es `updated_at` (el modelo Pago no tiene un
+   * campo dedicado); en los pedidos, `updated_at` del pedido por el mismo
+   * motivo. Una aproximación razonable — un candidato "confiable" por importe
+   * igual pasa por confirmación humana en la UI.
+   */
+  fecha: Date;
+}
+
+export interface CobroCandidato {
+  tipo: TipoCobro;
+  id: string;
+  importe: number;
+}
+
+export interface PropuestaMatchCobro {
+  movimiento_id: string;
+  clasificacion: ClasificacionMatch;
+  /** Único cobro propuesto cuando la clasificación es "confiable"; null si no. */
+  cobro: CobroCandidato | null;
+  candidatos: CobroCandidato[];
+  motivo: MotivoMatch;
+  detalle?: string;
+}
+
 // ── Hash de idempotencia ─────────────────────────────────────────────────────
 
 export function calcularHashMovimiento(
@@ -355,53 +399,64 @@ function diferenciaEnDias(a: Date, b: Date): number {
 }
 
 /**
- * Propone un match por movimiento contra la lista de pagos pendientes
- * (PROCESANDO/PENDIENTE/VENCIDO, ya filtrados por el caller). Prioridad:
- *   1. La descripción contiene la ref_externa de un pago Y el importe coincide
+ * Propone un match por movimiento contra la lista de COBROS pendientes (cuotas
+ * del abono y ventas de la tienda, ya filtrados por el caller). Prioridad:
+ *   1. La descripción contiene la ref_externa de un cobro Y el importe coincide
  *      → "confiable" (ref_externa).
  *   1b. La descripción contiene la ref_externa pero el importe NO coincide →
  *      "ambiguo" (ref_externa_importe_distinto) — la ref sola no alcanza para
- *      pre-tildar un pago por un monto distinto al avisado.
- *   2. Importe exacto + único candidato dentro de ±2 días de `updated_at` → "confiable" (importe_unico).
+ *      pre-tildar un cobro por un monto distinto al avisado.
+ *   2. Importe exacto + único candidato dentro de ±2 días de `fecha` → "confiable" (importe_unico).
  *   3. Importe exacto + 2+ candidatos en la ventana → "ambiguo" (el tesorero elige).
  *   4. Sin candidatos → "sin_match".
+ *
+ * Cuotas y pedidos comparten el MISMO código a propósito: el código EI- que el
+ * cliente escribe en el concepto del banco tiene idéntico formato en los dos
+ * casos, y un algoritmo distinto por tipo garantizaría que uno de los dos se
+ * quede atrás.
  */
-export function proponerMatches(
+export function proponerMatchesCobros(
   movimientos: MovimientoConciliable[],
-  pagosPendientes: PagoCandidato[],
-): PropuestaMatch[] {
+  cobrosPendientes: CobroConciliable[],
+): PropuestaMatchCobro[] {
+  const comoCandidato = (c: CobroConciliable): CobroCandidato => ({
+    tipo: c.tipo,
+    id: c.id,
+    importe: c.importe,
+  });
+
   return movimientos.map((mov) => {
     const refEncontrada = REF_EXTERNA_RE.exec(mov.descripcion)?.[0]?.toUpperCase();
     if (refEncontrada) {
       // `ref_externa` puede venir con el sufijo de acreditación ":{pagoId[0..8)}"
       // (ver refExternaAcreditada) — se compara solo la base para que tanto el
       // formato nuevo como el viejo sin sufijo matcheen el movimiento bancario.
-      const pagoPorRef = pagosPendientes.find(
-        (p) => p.ref_externa !== null && refBaseDePasarela(p.ref_externa).toUpperCase() === refEncontrada,
+      const cobroPorRef = cobrosPendientes.find(
+        (c) => c.ref_externa !== null && refBaseDePasarela(c.ref_externa).toUpperCase() === refEncontrada,
       );
-      if (pagoPorRef) {
-        if (pagoPorRef.importe === mov.importe) {
+      if (cobroPorRef) {
+        if (cobroPorRef.importe === mov.importe) {
           return {
             movimiento_id: mov.id,
             clasificacion: "confiable",
-            pago_id: pagoPorRef.id,
-            candidatos: [{ pago_id: pagoPorRef.id, importe: pagoPorRef.importe }],
+            cobro: comoCandidato(cobroPorRef),
+            candidatos: [comoCandidato(cobroPorRef)],
             motivo: "ref_externa",
           };
         }
         return {
           movimiento_id: mov.id,
           clasificacion: "ambiguo",
-          pago_id: null,
-          candidatos: [{ pago_id: pagoPorRef.id, importe: pagoPorRef.importe }],
+          cobro: null,
+          candidatos: [comoCandidato(cobroPorRef)],
           motivo: "ref_externa_importe_distinto",
-          detalle: `La referencia coincide pero el importe difiere ($${mov.importe.toFixed(2)} vs $${pagoPorRef.importe.toFixed(2)}).`,
+          detalle: `La referencia coincide pero el importe difiere ($${mov.importe.toFixed(2)} vs $${cobroPorRef.importe.toFixed(2)}).`,
         };
       }
     }
 
-    const candidatosEnVentana = pagosPendientes.filter(
-      (p) => p.importe === mov.importe && diferenciaEnDias(p.updated_at, mov.fecha) <= VENTANA_DIAS,
+    const candidatosEnVentana = cobrosPendientes.filter(
+      (c) => c.importe === mov.importe && diferenciaEnDias(c.fecha, mov.fecha) <= VENTANA_DIAS,
     );
 
     if (candidatosEnVentana.length === 1) {
@@ -409,8 +464,8 @@ export function proponerMatches(
       return {
         movimiento_id: mov.id,
         clasificacion: "confiable",
-        pago_id: unico.id,
-        candidatos: [{ pago_id: unico.id, importe: unico.importe }],
+        cobro: comoCandidato(unico),
+        candidatos: [comoCandidato(unico)],
         motivo: "importe_unico",
       };
     }
@@ -419,8 +474,8 @@ export function proponerMatches(
       return {
         movimiento_id: mov.id,
         clasificacion: "ambiguo",
-        pago_id: null,
-        candidatos: candidatosEnVentana.map((p) => ({ pago_id: p.id, importe: p.importe })),
+        cobro: null,
+        candidatos: candidatosEnVentana.map(comoCandidato),
         motivo: "ninguno",
       };
     }
@@ -428,9 +483,37 @@ export function proponerMatches(
     return {
       movimiento_id: mov.id,
       clasificacion: "sin_match",
-      pago_id: null,
+      cobro: null,
       candidatos: [],
       motivo: "ninguno",
     };
   });
+}
+
+/**
+ * Variante SOLO CUOTAS, en el formato histórico (`pago_id`). Se conserva como
+ * envoltorio fino de `proponerMatchesCobros` para que quien solo tenga pagos —
+ * y quien ya dependa de esta forma — no tenga que aprender el tipo unificado.
+ * La lógica de matcheo es una sola: acá no hay reglas propias.
+ */
+export function proponerMatches(
+  movimientos: MovimientoConciliable[],
+  pagosPendientes: PagoCandidato[],
+): PropuestaMatch[] {
+  const cobros: CobroConciliable[] = pagosPendientes.map((p) => ({
+    tipo: "CUOTA",
+    id: p.id,
+    importe: p.importe,
+    ref_externa: p.ref_externa,
+    fecha: p.updated_at,
+  }));
+
+  return proponerMatchesCobros(movimientos, cobros).map((propuesta) => ({
+    movimiento_id: propuesta.movimiento_id,
+    clasificacion: propuesta.clasificacion,
+    pago_id: propuesta.cobro?.id ?? null,
+    candidatos: propuesta.candidatos.map((c) => ({ pago_id: c.id, importe: c.importe })),
+    motivo: propuesta.motivo,
+    ...(propuesta.detalle !== undefined ? { detalle: propuesta.detalle } : {}),
+  }));
 }
