@@ -61,6 +61,14 @@ export async function prepararBorradoresFactura(
     if (servicio.id) idsServicioPorCodigo.set(servicio.codigo, servicio.id);
   }
 
+  // PRE-MIGRACIÓN — `factura_items.servicio_id` recién existe cuando se aplica
+  // prisma/sql-manual/2026-08-07_servicios-catalogo.sql, el mismo archivo que
+  // crea `servicios`. Si el catálogo vino vacío estamos (o antes del SQL, o sin
+  // seed) y mandar la columna haría fallar el INSERT de CADA factura: un mes
+  // entero sin borradores. Sin catálogo todos los ítems son del abono legacy y
+  // su `servicio_id` sería null igual, así que omitir la columna no pierde nada.
+  const catalogoDisponible = catalogo.size > 0;
+
   const resultado: ResultadoBorradores = { creadas: 0, omitidas: 0, errores: [] };
 
   for (const perfil of perfiles) {
@@ -89,9 +97,13 @@ export async function prepararBorradoresFactura(
           al: periodo_desde,
         }).map((concepto) => ({
           cuenta_id: cuenta.id,
-          servicio_id: concepto.servicio_codigo
-            ? (idsServicioPorCodigo.get(concepto.servicio_codigo) ?? null)
-            : null,
+          ...(catalogoDisponible
+            ? {
+                servicio_id: concepto.servicio_codigo
+                  ? (idsServicioPorCodigo.get(concepto.servicio_codigo) ?? null)
+                  : null,
+              }
+            : {}),
           descripcion: concepto.descripcion,
           cantidad:    concepto.cantidad,
           precio_unit: concepto.precio_unit,

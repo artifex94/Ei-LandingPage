@@ -62,6 +62,12 @@ export interface ResumenCierreMensual {
   candidatosSuspensionError: string | null;
   facturasBorradores: number;
   facturasOmitidas: number;
+  /**
+   * Titulares cuyo borrador falló. Va en el resumen a propósito: con 0 creados
+   * y 0 omitidos, una corrida donde TODAS las facturas reventaron es idéntica a
+   * una corrida limpia si no se mira este número.
+   */
+  facturasErrores: number;
 }
 
 export async function ejecutarCierreMensual(
@@ -71,6 +77,16 @@ export async function ejecutarCierreMensual(
   const ahora = new Date();
   const mes = ahora.getMonth() + 1;
   const anio = ahora.getFullYear();
+
+  // Fecha de resolución del período. TODO lo que decide plata (vigencias de
+  // contrataciones, escalones de precio, tarifa estándar) se resuelve al PRIMER
+  // día del período, tanto acá como en `prepararBorradoresFactura` (paso 5). Si
+  // el pago usara `ahora` y la factura `periodoDesde`, una corrida que no sea
+  // la del día 1 —el cron falló y se re-corre el 5, se dio de alta una cuenta a
+  // mitad de mes— cobraría un importe distinto al que dice la factura del mismo
+  // período.
+  const periodoDesde = new Date(anio, mes - 1, 1);
+  const periodoHasta = new Date(anio, mes, 0);
 
   log(`🗓  Cierre mensual — ${MESES_ES[mes - 1]} ${anio}`);
 
@@ -95,8 +111,8 @@ export async function ejecutarCierreMensual(
     cargarCatalogo(),
   ]);
   const [tarifaEstandar, contratacionesPorCuenta] = await Promise.all([
-    tarifaEstandarVigente(ahora, catalogo),
-    contratacionesVigentes(cuentasActivas.map((c) => c.id), ahora),
+    tarifaEstandarVigente(periodoDesde, catalogo),
+    contratacionesVigentes(cuentasActivas.map((c) => c.id), periodoDesde),
   ]);
 
   const conceptosPorCuenta = new Map<string, ConceptoFacturable[]>(
@@ -107,7 +123,7 @@ export async function ejecutarCierreMensual(
         contrataciones: contratacionesPorCuenta.get(cuenta.id) ?? [],
         catalogo,
         tarifaEstandar,
-        al: ahora,
+        al: periodoDesde,
       }),
     ]),
   );
@@ -331,10 +347,13 @@ export async function ejecutarCierreMensual(
   }
 
   // ── 5. Borradores de factura del período ──────────────────────────────────
-  const periodoDesde = new Date(anio, mes - 1, 1);
-  const periodoHasta = new Date(anio, mes, 0);
   const facturas = await prepararBorradoresFactura(periodoDesde, periodoHasta, "cron");
-  log(`🧾 Borradores: ${facturas.creadas} creados, ${facturas.omitidas} omitidos`);
+  log(
+    `🧾 Borradores: ${facturas.creadas} creados, ${facturas.omitidas} omitidos, ${facturas.errores.length} con error`,
+  );
+  for (const fallo of facturas.errores) {
+    log(`   ✗ ${fallo.nombre}: ${fallo.error}`);
+  }
 
   return {
     mes,
@@ -354,6 +373,7 @@ export async function ejecutarCierreMensual(
     candidatosSuspensionError,
     facturasBorradores: facturas.creadas,
     facturasOmitidas: facturas.omitidas,
+    facturasErrores: facturas.errores.length,
   };
 }
 

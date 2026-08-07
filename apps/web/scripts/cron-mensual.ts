@@ -32,7 +32,9 @@ async function main() {
     `   Cola suspensión:      ${r.candidatosSuspensionCreados} nuevos, ` +
       `${r.candidatosSuspensionActualizados} actualizados, ${r.candidatosSuspensionCerradosPago} cerrados por pago`,
   );
-  console.log(`   Borradores factura:   ${r.facturasBorradores} (omitidos ${r.facturasOmitidas})`);
+  console.log(
+    `   Borradores factura:   ${r.facturasBorradores} (omitidos ${r.facturasOmitidas}, con error ${r.facturasErrores})`,
+  );
   console.log(`${"─".repeat(50)}\n`);
 
   await prisma.$disconnect();
