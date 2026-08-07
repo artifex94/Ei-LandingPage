@@ -118,8 +118,45 @@ describe("AdminSidebar — sección Tesorería", () => {
       "/admin/cuentas",
       "/admin/servicios",
       "/admin/productos",
+      "/admin/pedidos",
       "/admin/mensajeria",
     ]);
+  });
+
+  it("el badge de pedidos cuenta las ventas cobradas que esperan preparación", () => {
+    render(<AdminSidebar nombreAdmin="Ramiro" pedidosPendientes={3} />);
+    const lista = document.getElementById("nav-section-clientes")!;
+    const link = within(lista)
+      .getAllByRole("link")
+      .find((l) => l.getAttribute("href") === "/admin/pedidos");
+    expect(link).toHaveTextContent("Pedidos");
+    expect(link).toHaveTextContent("3");
+  });
+
+  it("sin ventas por preparar el item de pedidos no muestra badge", () => {
+    render(<AdminSidebar nombreAdmin="Ramiro" pedidosPendientes={0} />);
+    const lista = document.getElementById("nav-section-clientes")!;
+    const link = within(lista)
+      .getAllByRole("link")
+      .find((l) => l.getAttribute("href") === "/admin/pedidos");
+    expect(link).toHaveTextContent("Pedidos");
+    expect(link).not.toHaveTextContent("0");
+  });
+
+  it("entrar directo a pedidos abre la sección Clientes", () => {
+    pathname = "/admin/pedidos";
+    render(<AdminSidebar nombreAdmin="Ramiro" />);
+    expect(
+      within(navDesktop()).getByRole("button", { name: /Clientes/ })
+    ).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("colapsado, el badge de pedidos viaja en el label accesible", () => {
+    localStorage.setItem("admin-sidebar-colapsado", "1");
+    render(<AdminSidebar nombreAdmin="Ramiro" pedidosPendientes={4} />);
+    expect(
+      within(navDesktop()).getByRole("link", { name: "Pedidos (4)" })
+    ).toHaveAttribute("title", "Pedidos (4)");
   });
 
   it("el badge de productos cuenta los que necesitan reposición", () => {

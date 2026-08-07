@@ -25,6 +25,7 @@ export default async function AdminLayout({
     pendingSolicitudes, pendingMantenimiento, cuentasEnMora, otsPendientes,
     altasUsuarioPendientes, eventosSinProcesar, morososSinContactar,
     feedbackPendiente, cambiosTurnoPendientes, serviciosSolicitados, stockBajo,
+    pedidosPendientes,
   } = await contarPendientesAdmin();
 
   return (
@@ -50,6 +51,7 @@ export default async function AdminLayout({
           cambiosTurnoPendientes={cambiosTurnoPendientes}
           serviciosSolicitados={serviciosSolicitados}
           stockBajo={stockBajo}
+          pedidosPendientes={pedidosPendientes}
         />
 
         <main

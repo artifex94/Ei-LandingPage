@@ -13,6 +13,7 @@ export interface PendientesAdmin {
   cambiosTurnoPendientes: number;
   serviciosSolicitados: number;
   stockBajo: number;
+  pedidosPendientes: number;
 }
 
 interface FilaCounts {
@@ -26,6 +27,7 @@ interface FilaCounts {
   cambios_turno_pendientes: number;
   servicios_solicitados: number;
   stock_bajo: number;
+  pedidos_pendientes: number;
 }
 
 /**
@@ -91,6 +93,13 @@ export async function contarPendientesAdmin(): Promise<PendientesAdmin> {
         (SELECT count(*) FROM productos
           WHERE activo = true
             AND (stock - stock_reservado <= 0 OR stock <= stock_minimo))::int AS stock_bajo,
+        -- Pedidos de la tienda que esperan una acción del negocio: los ya
+        -- cobrados que todavía no se prepararon ni se entregaron. Los
+        -- PENDIENTE_PAGO quedan afuera a propósito — ahí la pelota la tiene el
+        -- cliente, y los que nadie pague los cancela solo el barrido diario; un
+        -- badge que sube por cada checkout abandonado deja de significar nada.
+        (SELECT count(*) FROM pedidos
+          WHERE estado IN ('PAGADO', 'EN_PREPARACION'))::int AS pedidos_pendientes,
         (SELECT count(DISTINCT c.perfil_id) FROM cuentas c
           WHERE c.estado <> 'BAJA_DEFINITIVA'
             AND EXISTS (
@@ -125,5 +134,6 @@ export async function contarPendientesAdmin(): Promise<PendientesAdmin> {
     cambiosTurnoPendientes: fila.cambios_turno_pendientes,
     serviciosSolicitados: fila.servicios_solicitados,
     stockBajo: fila.stock_bajo,
+    pedidosPendientes: fila.pedidos_pendientes,
   };
 }
