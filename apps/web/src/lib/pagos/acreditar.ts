@@ -6,6 +6,7 @@ import { registrarAuditTx } from "@/lib/audit";
 import type { MetodoPago } from "@/generated/prisma/client";
 import { refExternaAcreditada, type RefExterna } from "@/lib/pagos/referencia-externa";
 import { cerrarCandidatosSuspensionPorPago } from "@/lib/pagos/cerrar-candidatos";
+import { RUTAS_REVALIDAR_COBROS } from "@/lib/pagos/rutas-revalidacion";
 
 /**
  * Acreditación de pagos por webhook — fuente ÚNICA.
@@ -21,16 +22,10 @@ import { cerrarCandidatosSuspensionPorPago } from "@/lib/pagos/cerrar-candidatos
 /** Tolerancia en pesos al comparar el monto informado por la pasarela con el esperado. */
 const TOLERANCIA_MONTO_PESOS = 1;
 
-/** Rutas que muestran estado de cobros y deben refrescarse tras acreditar. */
-export const RUTAS_REVALIDAR_COBROS = [
-  "/portal/pagos",
-  "/portal/dashboard",
-  "/admin/pagos",
-  "/admin/morosidad",
-  "/cobros",
-  "/cobros/pagos",
-  "/cobros/tesoreria",
-];
+// El inventario de rutas vive en `rutas-revalidacion.ts` — lo comparten los
+// webhooks y las Server Actions de tesorería. Se re-exporta para no romper a
+// los importadores existentes.
+export { RUTAS_REVALIDAR_COBROS };
 
 export interface DatosAcreditacion {
   metodo: MetodoPago;

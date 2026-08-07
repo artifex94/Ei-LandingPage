@@ -1,6 +1,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { RUTAS_REVALIDAR_COBROS } from "@/lib/pagos/rutas-revalidacion";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma/client";
 import { registrarAudit } from "@/lib/audit";
@@ -231,10 +232,8 @@ export async function registrarPagoManual(
     console.warn("[pagos] no se pudieron cerrar candidatos de suspensión:", err);
   }
 
-  revalidatePath("/admin/pagos");
-  revalidatePath(`/admin/clientes`);
-  revalidatePath("/cobros/pagos");
-  revalidatePath("/cobros");
+  revalidatePath("/admin/clientes");
+  for (const ruta of RUTAS_REVALIDAR_COBROS) revalidatePath(ruta);
   return { ok: true };
 }
 
