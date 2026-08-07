@@ -85,12 +85,20 @@ export default async function ProductosAdminPage() {
         _count: { select: { usos: true } },
       },
     }),
-    // Sólo productos FÍSICOS: un kit virtual no tiene existencias propias que
-    // descontar al cerrar una OT (ver `validarVinculoMaterial`).
+    // El catálogo ENTERO, con lo que hace falta para saber cuáles se pueden
+    // ofrecer. Filtrar acá los kits (o los ya tomados) dejaba afuera al producto
+    // que el insumo YA tiene vinculado, y un `<Select>` sin su propio valor cae
+    // en "Sin vincular": el siguiente guardado borraba el vínculo en silencio.
+    // Quién es elegible lo decide el diálogo, que sí sabe qué insumo se edita.
     prisma.producto.findMany({
-      where: { componentes: { none: {} } },
       orderBy: [{ activo: "desc" }, { nombre: "asc" }],
-      select: { id: true, sku: true, nombre: true },
+      select: {
+        id: true,
+        sku: true,
+        nombre: true,
+        material_id: true,
+        _count: { select: { componentes: true } },
+      },
     }),
     prisma.auditLog.findMany({
       where: {
@@ -152,7 +160,13 @@ export default async function ProductosAdminPage() {
     usos: m._count.usos,
   }));
 
-  const vinculablesFila: ProductoVinculable[] = vinculables;
+  const vinculablesFila: ProductoVinculable[] = vinculables.map((p) => ({
+    id: p.id,
+    sku: p.sku,
+    nombre: p.nombre,
+    materialId: p.material_id,
+    esKit: p._count.componentes > 0,
+  }));
 
   const faltantes: FaltanteFila[] = faltantesAbiertos(filasAudit).map((f) => ({
     productoId: f.productoId,

@@ -60,11 +60,22 @@ export interface MaterialFila {
   usos: number;
 }
 
-/** Producto elegible como destino de un vínculo, para el `<Select>` del form. */
+/**
+ * Producto candidato a destino de un vínculo, para el `<Select>` del form.
+ *
+ * Viene el catálogo ENTERO y no sólo los elegibles: el producto que un insumo
+ * ya tiene vinculado TIENE que estar entre las opciones aunque hoy no sea
+ * elegible (se convirtió en kit, por ejemplo). Si no está, el `<Select>` cae en
+ * "Sin vincular" y el próximo guardado borra el vínculo sin decir nada.
+ */
 export interface ProductoVinculable {
   id: string;
   sku: string;
   nombre: string;
+  /** Insumo que ya lo reclama (el vínculo es 1:1). */
+  materialId: string | null;
+  /** Un kit virtual no tiene existencias propias que descontar. */
+  esKit: boolean;
 }
 
 /** Componente de un kit, tal como lo devuelve `getComponentesKit`. */

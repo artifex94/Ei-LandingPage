@@ -578,7 +578,7 @@ export function validarVinculoMaterial({
   if (unidadAdmiteDecimales) {
     return {
       ok: false,
-      error: `Un insumo medido en "${material.unidad}" admite cantidades con decimales y los productos se cuentan por unidades enteras. Sólo se pueden vincular insumos que se cuenten de a uno.`,
+      error: `Un insumo medido en "${material.unidad}" admite cantidades con decimales y los productos se cuentan por unidades enteras. Sólo se pueden vincular insumos que se cuenten de a uno: si querés medirlo así, elegí "Sin vincular".`,
     };
   }
   return { ok: true };

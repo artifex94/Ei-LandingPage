@@ -95,7 +95,13 @@ async function resolverVinculo(
   tx: Parameters<typeof registrarAuditTx>[0],
   params: { materialId: string; unidad: string; productoId: string },
 ): Promise<
-  | { ok: true; productoId: string | null; productoNombre: string | null; anterior: string | null }
+  | {
+      ok: true;
+      productoId: string | null;
+      productoNombre: string | null;
+      anterior: string | null;
+      anteriorNombre: string | null;
+    }
   | { ok: false; error: string }
 > {
   // Producto que HOY apunta a este material (el vínculo se guarda del lado del
@@ -105,9 +111,10 @@ async function resolverVinculo(
     select: { id: true, nombre: true },
   });
   const anterior = vinculadoActual?.id ?? null;
+  const anteriorNombre = vinculadoActual?.nombre ?? null;
 
   if (params.productoId === SIN_VINCULO) {
-    return { ok: true, productoId: null, productoNombre: null, anterior };
+    return { ok: true, productoId: null, productoNombre: null, anterior, anteriorNombre };
   }
   if (!UUID_RE.test(params.productoId)) return { ok: false, error: "Producto inválido." };
 
@@ -133,7 +140,13 @@ async function resolverVinculo(
   });
   if (!validacion.ok) return { ok: false, error: validacion.error };
 
-  return { ok: true, productoId: producto.id, productoNombre: producto.nombre, anterior };
+  return {
+    ok: true,
+    productoId: producto.id,
+    productoNombre: producto.nombre,
+    anterior,
+    anteriorNombre,
+  };
 }
 
 /** Escribe el vínculo: limpia el producto anterior y marca el nuevo. */
@@ -157,10 +170,22 @@ async function aplicarVinculo(
   }
 }
 
-function mensajeVinculo(productoNombre: string | null): string {
-  return productoNombre
-    ? ` Vinculado a ${productoNombre}: al cerrar una OT con este insumo se descuenta del depósito.`
-    : "";
+/**
+ * Qué pasó con el vínculo, dicho en el mensaje de éxito.
+ *
+ * SOLTARLO también se cuenta: es un cambio invisible en la pantalla —el insumo
+ * se sigue viendo igual— con una consecuencia grande (cerrar una OT deja de
+ * mover el depósito). Un "Se guardó X." a secas dejaba al operador creyendo que
+ * el vínculo seguía en pie.
+ */
+function mensajeVinculo(params: { antes: string | null; ahora: string | null }): string {
+  if (params.ahora) {
+    return ` Vinculado a ${params.ahora}: al cerrar una OT con este insumo se descuenta del depósito.`;
+  }
+  if (params.antes) {
+    return ` OJO: quedó SIN vincular (antes descontaba de ${params.antes}), así que usarlo en una OT ya no mueve el depósito.`;
+  }
+  return "";
 }
 
 // ── Alta ────────────────────────────────────────────────────────────────────
@@ -232,7 +257,10 @@ export const crearMaterial = accionAdmin(
 
         return {
           ok: true as const,
-          mensaje: `Se creó el insumo ${creado.nombre}.${mensajeVinculo(vinculo.productoNombre)}`,
+          mensaje: `Se creó el insumo ${creado.nombre}.${mensajeVinculo({
+            antes: vinculo.anteriorNombre,
+            ahora: vinculo.productoNombre,
+          })}`,
         };
       });
 
@@ -325,7 +353,10 @@ export const actualizarMaterial = accionAdmin(
 
         return {
           ok: true as const,
-          mensaje: `Se guardó ${input.data.nombre}.${mensajeVinculo(vinculo.productoNombre)}`,
+          mensaje: `Se guardó ${input.data.nombre}.${mensajeVinculo({
+            antes: vinculo.anteriorNombre,
+            ahora: vinculo.productoNombre,
+          })}`,
         };
       });
 

@@ -339,6 +339,27 @@ function DialogoMaterial({
 
   const productoElegido = eco?.producto_id ?? material?.productoId ?? "";
 
+  /*
+    Qué productos se ofrecen. Dos reglas:
+
+     1. El que este insumo YA tiene vinculado va SIEMPRE, aunque hoy no sea
+        elegible (se convirtió en kit). Sin él entre las opciones, el `<Select>`
+        cae en "Sin vincular" y guardar borra el vínculo sin avisar.
+     2. Del resto, sólo los que están LIBRES y no son kits. Ofrecer uno que ya
+        está tomado por otro insumo es ofrecer una opción que el servidor
+        siempre rechaza (`validarVinculoMaterial`, regla 1), y el error tampoco
+        dice a cuál desvincular: hay que salir del modal a buscarlo.
+  */
+  const opciones = useMemo(
+    () =>
+      productos.filter(
+        (p) => p.id === productoElegido || (p.materialId === null && !p.esKit),
+      ),
+    [productos, productoElegido],
+  );
+
+  const vinculadoEsKit = opciones.some((p) => p.id === productoElegido && p.esKit);
+
   return (
     <Modal
       open
@@ -417,10 +438,19 @@ function DialogoMaterial({
           label="Producto de la tienda vinculado"
           hint="Opcional. Vinculado, cerrar una OT que use este insumo descuenta esas unidades del depósito."
         >
+          {/*
+            El selector NUNCA se deshabilita. Un `<select disabled>` no es un
+            control exitoso en HTML: el navegador no lo manda en el FormData, el
+            servidor lee "" y lo interpreta como "desvincular" — así, cambiar la
+            unidad a “metros” borraba el vínculo en silencio, sin que el mensaje
+            de éxito lo mencionara. Habilitado, además, es el único modo de que
+            el operador pueda elegir "Sin vincular", que es justo lo que hay que
+            hacer para poder medir el insumo a metros.
+          */}
           {(field) => (
-            <Select {...field} name="producto_id" defaultValue={productoElegido} disabled={bloqueaVinculo}>
+            <Select {...field} name="producto_id" defaultValue={productoElegido}>
               <option value="">Sin vincular</option>
-              {productos.map((p) => (
+              {opciones.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.nombre} ({p.sku})
                 </option>
@@ -429,15 +459,20 @@ function DialogoMaterial({
           )}
         </FormField>
 
-        {/*
-          Por qué el selector queda deshabilitado. Sin esta explicación, el campo
-          en gris se lee como un error de la pantalla.
-        */}
-        {bloqueaVinculo && (
+        {bloqueaVinculo && productoElegido !== "" && (
           <p className="rounded-lg border border-amber-800/60 bg-amber-950/30 px-3 py-2 text-xs text-amber-100">
             Un insumo medido en “{unidad}” admite cantidades con decimales y el stock de un producto
-            se cuenta por unidades enteras: 12,5 no se puede descontar. Este insumo se sigue cargando
-            en la OT por su costo, simplemente no mueve inventario.
+            se cuenta por unidades enteras: 12,5 no se puede descontar. Para medirlo así, elegí
+            primero “Sin vincular”. El insumo se sigue cargando en la OT por su costo, simplemente
+            deja de mover inventario.
+          </p>
+        )}
+
+        {vinculadoEsKit && (
+          <p className="rounded-lg border border-amber-800/60 bg-amber-950/30 px-3 py-2 text-xs text-amber-100">
+            El producto vinculado es un kit armado con componentes: no tiene stock propio, así que
+            cerrar una OT con este insumo NO descuenta nada y deja un faltante que ningún ajuste
+            cierra. Elegí “Sin vincular”, o vinculalo con una de sus partes.
           </p>
         )}
 
