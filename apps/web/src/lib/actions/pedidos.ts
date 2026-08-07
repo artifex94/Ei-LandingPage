@@ -12,7 +12,7 @@ import { refPedido } from "@/lib/pagos/referencia-externa";
 import { RUTAS_REVALIDAR_TIENDA } from "@/lib/pagos/rutas-revalidacion";
 import { estadoFinancieroTitular, MENSAJE_CHECKOUT_BLOQUEADO } from "@/lib/billing-titular";
 import { totalPedido } from "@/lib/stock";
-import { expandirRenglonesDePedido } from "@/lib/tienda/kits";
+import { expandirRenglonesDePedido, kitsQueContienen } from "@/lib/tienda/kits";
 import { esConflictoStock, MENSAJE_CONFLICTO_STOCK, moverStockEnTx } from "@/lib/stock-tx";
 import {
   esEstadoPedido,
@@ -164,20 +164,34 @@ export async function crearPedido(input: {
   // y de LOS PRODUCTOS del carrito cuesta un SELECT indexado y hace que el TTL
   // signifique lo que dice.
   //
-  // Se barre por los productos del carrito Y por los componentes de los kits
-  // que tenga: la reserva zombi que congela un sensor puede venir de un pedido
-  // viejo que pidió el sensor suelto o de uno que pidió un kit que lo lleva, y
-  // el criterio mira los renglones del pedido ajeno, no el contador.
-  const expandidoParaBarrido = await expandirRenglonesDePedido(
-    prisma,
-    normalizados.items.map((i) => ({ producto_id: i.productoId, cantidad: i.cantidad })),
-  );
+  // La reserva zombi que congela un sensor puede venir de un pedido viejo que
+  // pidió el sensor SUELTO o de uno que pidió un KIT que lo lleva, y el criterio
+  // del barrido mira los renglones del pedido ajeno (donde figura lo que el
+  // cliente eligió), no el contador de reservado. O sea que hay que barrer en
+  // las DOS direcciones:
+  //
+  //   hacia abajo  kit del carrito  → sus componentes (el pedido viejo pidió la
+  //                                   parte suelta y nosotros venimos por el combo)
+  //   hacia arriba producto del carrito → los kits que lo llevan (el pedido viejo
+  //                                   pidió el combo y nosotros venimos por la parte)
+  //
+  // Sin la segunda, las unidades quedaban congeladas hasta la corrida del cron
+  // DIARIO: hasta 24 h de venta perdida sobre mercadería que está en el estante.
+  const idsDelCarrito = normalizados.items.map((i) => i.productoId);
+  const [expandidoParaBarrido, kitsQueLosLlevan] = await Promise.all([
+    expandirRenglonesDePedido(
+      prisma,
+      normalizados.items.map((i) => ({ producto_id: i.productoId, cantidad: i.cantidad })),
+    ),
+    kitsQueContienen(prisma, idsDelCarrito),
+  ]);
   await liberarReservasVencidasLib(prisma, ahora, {
     perfilId: sesion.userId,
     productoIds: [
       ...new Set([
-        ...normalizados.items.map((i) => i.productoId),
+        ...idsDelCarrito,
         ...expandidoParaBarrido.map((i) => i.producto_id),
+        ...kitsQueLosLlevan,
       ]),
     ],
   });
@@ -234,6 +248,34 @@ export async function crearPedido(input: {
           "Alguno de los productos necesita instalación: elegí una de tus instalaciones o escribí el domicilio donde te lo instalamos.",
         );
       }
+
+      // ── Congelar la receta ANTES de leerla ──────────────────────────────────
+      // La receta de un kit se puede editar desde /admin/productos, y esa
+      // edición se niega a correr si hay pedidos con stock en juego. Pero ese
+      // chequeo es un `count` sobre `pedidos`, y este pedido todavía no existe:
+      // sin el lock, el admin puede subir la receta de 2 a 3 sensores JUSTO
+      // entre esta lectura y el INSERT de más abajo, y el pedido quedaría
+      // habiendo apartado 2 con una receta que dice 3. Al vencer, el barrido
+      // liberaría 3 — una unidad robada a otro pedido, y ese otro pedido después
+      // no se puede acreditar.
+      //
+      // El lock va sobre las filas de los productos del carrito Y de sus
+      // componentes, en un solo statement y ordenado por id (mismo criterio
+      // anti-deadlock que la reserva). `guardarComponenteKit` toma el mismo lock
+      // sobre la fila del kit, así que uno de los dos espera al otro.
+      const idsDelCarrito = normalizados.items.map((i) => i.productoId);
+      await tx.$queryRaw`
+        SELECT p.id
+          FROM productos p
+         WHERE p.id = ANY(${idsDelCarrito})
+            OR p.id IN (
+                 SELECT pc.componente_id
+                   FROM producto_componentes pc
+                  WHERE pc.kit_id = ANY(${idsDelCarrito})
+               )
+         ORDER BY p.id
+           FOR UPDATE
+      `;
 
       // ── Reserva, renglón por renglón, EN ORDEN ──────────────────────────────
       // Antes de reservar, los KITS se explotan en sus componentes: un kit
