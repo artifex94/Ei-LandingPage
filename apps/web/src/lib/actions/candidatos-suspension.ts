@@ -1,6 +1,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { RUTAS_REVALIDAR_TESORERIA } from "@/lib/pagos/rutas-revalidacion";
 import { requireCapacidad } from "@/lib/auth/session";
 import { registrarAuditTx } from "@/lib/audit";
 import { prisma } from "@/lib/prisma/client";
@@ -90,8 +91,7 @@ export async function suspenderCandidato(
       });
     });
 
-    revalidatePath("/cobros");
-    revalidatePath("/admin/morosidad");
+    for (const ruta of RUTAS_REVALIDAR_TESORERIA) revalidatePath(ruta);
     return { error: "La cuenta ya está al día — no se suspendió. El candidato se cerró como pago recibido." };
   }
 
@@ -120,8 +120,7 @@ export async function suspenderCandidato(
     });
   });
 
-  revalidatePath("/cobros");
-  revalidatePath("/admin/morosidad");
+  for (const ruta of RUTAS_REVALIDAR_TESORERIA) revalidatePath(ruta);
   return { ok: true };
 }
 
@@ -159,7 +158,6 @@ export async function condonarCandidato(
     });
   });
 
-  revalidatePath("/cobros");
-  revalidatePath("/admin/morosidad");
+  for (const ruta of RUTAS_REVALIDAR_TESORERIA) revalidatePath(ruta);
   return { ok: true };
 }

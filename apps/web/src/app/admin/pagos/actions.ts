@@ -1,6 +1,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { RUTAS_REVALIDAR_COBROS } from "@/lib/pagos/rutas-revalidacion";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma/client";
 import { registrarAudit, registrarAuditTx } from "@/lib/audit";
@@ -96,8 +97,7 @@ export async function editarPago(
     }
   }
 
-  revalidatePath("/admin/pagos");
-  revalidatePath("/cobros/pagos");
+  for (const ruta of RUTAS_REVALIDAR_COBROS) revalidatePath(ruta);
   return { ok: true };
 }
 
@@ -149,8 +149,7 @@ export async function anularPago(pagoId: string): Promise<{ error?: string }> {
     throw e;
   }
 
-  revalidatePath("/admin/pagos");
-  revalidatePath("/cobros/pagos");
+  for (const ruta of RUTAS_REVALIDAR_COBROS) revalidatePath(ruta);
   return {};
 }
 
@@ -212,7 +211,6 @@ export async function confirmarTransferencia(
     }
   }
 
-  revalidatePath("/admin/pagos");
-  revalidatePath("/cobros/pagos");
+  for (const ruta of RUTAS_REVALIDAR_COBROS) revalidatePath(ruta);
   return { ok: true };
 }

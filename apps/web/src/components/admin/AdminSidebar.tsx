@@ -9,7 +9,7 @@ import {
   LayoutDashboard,
   Users, ShieldCheck, CreditCard, AlertTriangle, Wrench, FilePen,
   ClipboardList, CalendarDays, Truck, CalendarCheck,
-  Receipt, Bell, Briefcase,
+  Receipt, Bell, Briefcase, ArrowLeftRight, TrendingUp,
   FileUp, Database, ScrollText, Radio, Settings, UmbrellaOff,
   UserPlus, Activity, MessageCircle, MessageSquareWarning,
 } from "lucide-react";
@@ -28,7 +28,7 @@ interface NavItem {
 }
 
 interface NavSection {
-  id: "general" | "pendientes" | "operacion" | "clientes" | "equipo" | "sistema";
+  id: "general" | "pendientes" | "operacion" | "clientes" | "tesoreria" | "equipo" | "sistema";
   label: string | null;
   items: NavItem[];
 }
@@ -69,12 +69,23 @@ const NAV_SECTIONS: NavSection[] = [
     id: "clientes",
     label: "Clientes",
     items: [
-      { href: "/admin/clientes",    label: "Clientes",    icon: Users },
-      { href: "/admin/cuentas",     label: "Cuentas",     icon: ShieldCheck },
-      { href: "/admin/morosidad",   label: "Morosidad",   icon: AlertTriangle, badge: "cuentasEnMora" },
-      { href: "/admin/mensajeria",  label: "Mensajería",  icon: MessageCircle, badge: "morososSinContactar" },
-      { href: "/admin/pagos",       label: "Pagos",       icon: CreditCard },
-      { href: "/admin/facturacion", label: "Facturación", icon: Receipt },
+      { href: "/admin/clientes",   label: "Clientes",   icon: Users },
+      { href: "/admin/cuentas",    label: "Cuentas",    icon: ShieldCheck },
+      { href: "/admin/mensajeria", label: "Mensajería", icon: MessageCircle, badge: "morososSinContactar" },
+    ],
+  },
+  // Tesorería agrupa el módulo de plata completo. Las mismas cuatro vistas
+  // existen bajo /cobros para el agente con `puede_facturar`; acá se listan las
+  // rutas de admin (ver components/tesoreria/audiencia.ts).
+  {
+    id: "tesoreria",
+    label: "Tesorería",
+    items: [
+      { href: "/admin/morosidad",    label: "Morosidad",    icon: AlertTriangle,   badge: "cuentasEnMora" },
+      { href: "/admin/pagos",        label: "Pagos",        icon: CreditCard },
+      { href: "/admin/conciliacion", label: "Conciliación", icon: ArrowLeftRight },
+      { href: "/admin/tesoreria",    label: "Tesorería",    icon: TrendingUp },
+      { href: "/admin/facturacion",  label: "Facturación",  icon: Receipt },
     ],
   },
   {

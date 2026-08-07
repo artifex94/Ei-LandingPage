@@ -1,6 +1,10 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import {
+  RUTAS_REVALIDAR_COBROS,
+  RUTAS_REVALIDAR_TESORERIA,
+} from "@/lib/pagos/rutas-revalidacion";
 import { prisma } from "@/lib/prisma/client";
 import { registrarAudit, registrarAuditTx } from "@/lib/audit";
 import { requireCapacidad } from "@/lib/auth/session";
@@ -65,7 +69,7 @@ export async function importarExtracto(texto: string): Promise<ImportarExtractoR
     detalle: { importados: count, duplicados, erroresParseo: errores.length },
   });
 
-  revalidatePath("/cobros/conciliacion");
+  for (const ruta of RUTAS_REVALIDAR_TESORERIA) revalidatePath(ruta);
   return { ok: true, importados: count, duplicados, erroresParseo: errores };
 }
 
@@ -187,8 +191,6 @@ export async function conciliarMovimientos(pares: ParConciliacion[]): Promise<Co
     }
   }
 
-  revalidatePath("/cobros/conciliacion");
-  revalidatePath("/cobros/pagos");
-  revalidatePath("/admin/pagos");
+  for (const ruta of RUTAS_REVALIDAR_COBROS) revalidatePath(ruta);
   return { ok: true, conciliados, omitidos };
 }
