@@ -1,0 +1,181 @@
+/**
+ * Lógica derivada del informe de auditoría del padrón.
+ *
+ * Acá vive todo lo que el informe AFIRMA y que antes salía de una constante
+ * escrita a mano: qué cuentas son del padrón real, quién reclama a quién, y de
+ * dónde sale exactamente la brecha entre los dos sistemas. Un número del
+ * informe que no se pueda recalcular es un número que va a envejecer mal y
+ * nadie va a poder contrastar contra nada.
+ *
+ * PURO: sin I/O, sin Prisma, sin fecha actual.
+ *
+ * SIN `import "server-only"`: lo importa `scripts/auditar-padron.ts` bajo tsx.
+ */
+
+import type { PropuestaVinculo, TitularBase } from "./tipos";
+
+/**
+ * Prefijo de las refs que existen de verdad en SoftGuard. Es el mismo que usa
+ * el matcheo para resolver códigos de abonado, así que una cuenta con otro
+ * prefijo no puede matchear jamás por código.
+ */
+export const PREFIJO_PADRON = "ESI-";
+
+/** ¿Esta ref es de una cuenta que existe en SoftGuard? */
+export function esCuentaDelPadron(ref: string): boolean {
+  return ref.startsWith(PREFIJO_PADRON);
+}
+
+/**
+ * ¿Este titular es un cliente del padrón real?
+ *
+ * Se clasifica por ref y no por una lista de prefijos de prueba, que es lo que
+ * dejaba afuera a los perfiles semilla `SG-`: sus 5 cuentas se sumaban a la
+ * brecha y aparecían en el listado accionable como clientes que Treinta no
+ * factura. La regla se invierte a propósito — se pide pertenecer al padrón en
+ * vez de enumerar a los impostores — para que un prefijo nuevo caiga del lado
+ * seguro. El informe imprime uno por uno los que quedan afuera, con su ref, así
+ * que una clasificación equivocada se ve.
+ */
+export function esTitularDelPadron(titular: TitularBase): boolean {
+  return titular.refs.some(esCuentaDelPadron);
+}
+
+/** ¿La propuesta quedó cerrada por el matcheo (ALTA o MEDIA_CONFIRMADA con elegido)? */
+export function esVinculoFirme(propuesta: PropuestaVinculo): boolean {
+  return propuesta.elegido !== null && (propuesta.confianza === "ALTA" || propuesta.confianza === "MEDIA_CONFIRMADA");
+}
+
+/** Un titular del portal que ningún vínculo firme reclamó. */
+export interface TitularSinVinculo {
+  titular: TitularBase;
+  /**
+   * Contactos de Treinta que lo tienen entre sus candidatos sin resolver.
+   *
+   * Es la diferencia entre "Treinta no le factura" y "Treinta le factura bajo
+   * otro nombre y falta que un humano confirme el vínculo". Sumarlos al mismo
+   * subtotal —como si toda la lista fuera plata sin facturar— infla la cifra
+   * que el dueño mira primero.
+   */
+  reclamantes: string[];
+}
+
+/**
+ * Titulares sin vínculo firme, en el orden en que vinieron, marcando cuáles
+ * están reclamados por algún contacto que quedó a resolver.
+ */
+export function titularesSinVinculo(titulares: TitularBase[], propuestas: PropuestaVinculo[]): TitularSinVinculo[] {
+  const vinculados = new Set(propuestas.filter(esVinculoFirme).map((p) => p.elegido!.perfil_id));
+
+  const reclamosPorTitular = new Map<string, string[]>();
+  for (const propuesta of propuestas) {
+    if (esVinculoFirme(propuesta)) continue;
+    for (const candidato of propuesta.candidatos) {
+      const previos = reclamosPorTitular.get(candidato.perfil_id);
+      if (previos) previos.push(propuesta.contacto);
+      else reclamosPorTitular.set(candidato.perfil_id, [propuesta.contacto]);
+    }
+  }
+
+  return titulares
+    .filter((t) => !vinculados.has(t.perfil_id))
+    .map((titular) => ({ titular, reclamantes: reclamosPorTitular.get(titular.perfil_id) ?? [] }));
+}
+
+/**
+ * La brecha de cuentas, descompuesta en los tres términos que la explican.
+ *
+ * La identidad SIEMPRE cierra:
+ *   diferencia = ajuste_firmes + cuentas_portal_sueltas − cuentas_treinta_sueltas
+ *
+ * Sin esta descomposición el informe publica un "+47" que no se puede rearmar
+ * con ninguna de las secciones que imprime, porque el término que falta —las
+ * cuentas de los contactos ambiguos— no aparece en ningún lado.
+ */
+export interface BrechaConciliada {
+  cuentasPortal: number;
+  cuentasTreinta: number;
+  diferencia: number;
+  /** Σ (cuentas en el portal − cuentas en Treinta) sobre los vínculos firmes. */
+  ajusteFirmes: number;
+  vinculosFirmes: number;
+  titularesSueltos: number;
+  cuentasPortalSueltas: number;
+  contactosSueltos: number;
+  cuentasTreintaSueltas: number;
+}
+
+/**
+ * Reconcilia la brecha entre el padrón del portal y lo que trae el export.
+ * `titulares` tiene que venir ya filtrado a los clientes reales: las cuentas de
+ * prueba no son una brecha, son basura de la base.
+ */
+export function reconciliarBrecha(titulares: TitularBase[], propuestas: PropuestaVinculo[]): BrechaConciliada {
+  const delPadron = new Set(titulares.map((t) => t.perfil_id));
+  const firmes = propuestas.filter((p) => esVinculoFirme(p) && delPadron.has(p.elegido!.perfil_id));
+  const vinculados = new Set(firmes.map((p) => p.elegido!.perfil_id));
+
+  const sueltosPortal = titulares.filter((t) => !vinculados.has(t.perfil_id));
+  const sueltosTreinta = propuestas.filter((p) => !firmes.includes(p));
+
+  const cuentasPortal = titulares.reduce((a, t) => a + t.cuentas, 0);
+  const cuentasTreinta = propuestas.reduce((a, p) => a + p.cuentas_en_excel, 0);
+
+  return {
+    cuentasPortal,
+    cuentasTreinta,
+    diferencia: cuentasPortal - cuentasTreinta,
+    ajusteFirmes: firmes.reduce((a, p) => a + (p.elegido!.cuentas_en_base - p.cuentas_en_excel), 0),
+    vinculosFirmes: firmes.length,
+    titularesSueltos: sueltosPortal.length,
+    cuentasPortalSueltas: sueltosPortal.reduce((a, t) => a + t.cuentas, 0),
+    contactosSueltos: sueltosTreinta.length,
+    cuentasTreintaSueltas: sueltosTreinta.reduce((a, p) => a + p.cuentas_en_excel, 0),
+  };
+}
+
+/** Una cuenta del portal con su precio, para analizar la tabla de precios. */
+export interface CuentaConPrecio {
+  ref: string;
+  titular: string;
+  /** `null` = sin precio propio: se le imputa la tarifa estándar. */
+  costo: number | null;
+}
+
+/** Cómo se reparten los precios del padrón: el precio de lista y las excepciones. */
+export interface DistribucionPrecios {
+  /** Precio con más cuentas. `null` si no hay ninguna cuenta con precio propio. */
+  dominante: { costo: number; cuentas: number } | null;
+  /** Cuentas con un precio distinto del dominante, de mayor a menor. */
+  particulares: CuentaConPrecio[];
+  /** Cuentas sin `costo_mensual` propio. */
+  sinPrecioPropio: number;
+}
+
+/**
+ * Reparte las cuentas entre el precio de lista y los acuerdos particulares.
+ *
+ * Lo calcula el informe en vez de citarlo de memoria: la pregunta "los 4
+ * acuerdos particulares ($22.000, $9.500, $7.400, $5.800)" mezclaba cuentas de
+ * prueba, se olvidaba una y quedaba vieja en la corrida siguiente.
+ */
+export function distribuirPrecios(cuentas: CuentaConPrecio[]): DistribucionPrecios {
+  const porCosto = new Map<number, number>();
+  let sinPrecioPropio = 0;
+
+  for (const cuenta of cuentas) {
+    if (cuenta.costo === null) sinPrecioPropio++;
+    else porCosto.set(cuenta.costo, (porCosto.get(cuenta.costo) ?? 0) + 1);
+  }
+
+  const dominante = [...porCosto.entries()].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0];
+  const costoDominante = dominante?.[0] ?? null;
+
+  return {
+    dominante: dominante ? { costo: dominante[0], cuentas: dominante[1] } : null,
+    particulares: cuentas
+      .filter((c) => c.costo !== null && c.costo !== costoDominante)
+      .sort((a, b) => (b.costo ?? 0) - (a.costo ?? 0)),
+    sinPrecioPropio,
+  };
+}

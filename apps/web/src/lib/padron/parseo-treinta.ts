@@ -45,6 +45,26 @@ export interface FilaTreinta {
   total: number;
 }
 
+/**
+ * Una fila con contenido que el parser NO pudo interpretar.
+ *
+ * Existe para que el informe pueda DECIR cuántas filas ignoró y por qué. Una
+ * fila descartada en silencio le saca cuentas a un contacto —o lo hace
+ * desaparecer del padrón facturado— y su titular termina en la lista de
+ * candidatos a baja sin que nada lo delate.
+ */
+export interface FilaDescartada {
+  fila: number;
+  contacto: string;
+  motivo: string;
+}
+
+/** Resultado del parseo: lo que se entendió y lo que se tuvo que tirar. */
+export interface ConsolidadoParseado {
+  filas: FilaTreinta[];
+  descartadas: FilaDescartada[];
+}
+
 interface ColumnasConsolidado {
   fecha: number;
   vendedor: number;
@@ -73,6 +93,13 @@ const NOMBRES_MES = [
 
 /** Prefijo de 3 letras del mes → índice 0-11. Cubre "sept", "septiembre" y "sep". */
 const MESES_POR_PREFIJO = new Map(NOMBRES_MES.map((nombre, i) => [nombre.slice(0, 3), i]));
+
+/**
+ * "setiembre" es la grafía habitual en Argentina y NO comparte prefijo con
+ * "septiembre": sin este alias, "11 set 2026" no parsea, la fila se descarta y
+ * el contacto pierde una cuenta (o desaparece) sin que el informe lo diga.
+ */
+MESES_POR_PREFIJO.set("set", 8);
 
 // ── Normalización de texto ───────────────────────────────────────────────────
 
@@ -117,6 +144,9 @@ function fechaDesdeSerial(serial: number): Date | null {
  * Fecha en texto español: "01 feb 2025", "11 sept 2025", "03 ago 2026".
  * Devuelve la fecha a medianoche UTC (sólo la parte de fecha), igual criterio
  * que `parsearFecha` en `conciliacion-bancaria.ts`.
+ *
+ * El año de dos dígitos se completa a 20xx: si Treinta cambiara el formato a
+ * "03 ago 26" la alternativa sería descartar la fila entera, que es peor.
  */
 export function parsearFechaTreinta(celda: unknown): Date | null {
   if (celda instanceof Date) {
@@ -127,12 +157,12 @@ export function parsearFechaTreinta(celda: unknown): Date | null {
   const texto = normalizarValor(celda);
   if (!texto) return null;
 
-  const m = /^(\d{1,2})[\s/-]+([a-z]+)\.?[\s/-]+(\d{4})$/.exec(texto);
+  const m = /^(\d{1,2})[\s/-]+([a-z]+)\.?[\s/-]+(\d{2}|\d{4})$/.exec(texto);
   if (!m) return null;
 
   const dia = Number(m[1]);
   const mes = MESES_POR_PREFIJO.get(m[2].slice(0, 3));
-  const anio = Number(m[3]);
+  const anio = m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3]);
   if (mes === undefined || dia < 1 || dia > 31) return null;
 
   const fecha = new Date(Date.UTC(anio, mes, dia));
@@ -140,9 +170,27 @@ export function parsearFechaTreinta(celda: unknown): Date | null {
 }
 
 /**
- * Número de una celda. `xlsx` con `raw: true` ya devuelve números, pero si el
- * export viniera con formato la celda llega como texto en formato AR
- * ("$ 20.000,00"): el punto es separador de miles y la coma decimal.
+ * "20.000" → "20000"; "20.000,50" → "20000.50"; "20.5" → "20.5".
+ *
+ * EL PUNTO ES SEPARADOR DE MILES EN FORMATO AR, NO DECIMAL. Es la trampa del
+ * formato argentino: `Number("20.000")` devuelve 20 —un error silencioso de
+ * 1000× que ninguna validación posterior atrapa, porque 20 es un número finito
+ * y positivo perfectamente válido—. Por eso el punto sólo se lee como decimal
+ * cuando NO puede ser separador de miles.
+ */
+function normalizarSeparadores(texto: string): string {
+  // Con coma no hay ambigüedad: la coma es el decimal y el punto los miles.
+  if (texto.includes(",")) return texto.replace(/\./g, "").replace(",", ".");
+  // Sin coma, el punto es de miles sólo si agrupa de a tres ("2.940.000").
+  // "20.5" no agrupa de a tres, así que ahí el punto sí es decimal.
+  return /^-?\d{1,3}(\.\d{3})+$/.test(texto) ? texto.replace(/\./g, "") : texto;
+}
+
+/**
+ * Número de una celda. `xlsx` con `raw: true` ya devuelve números —hoy las 157
+ * filas del export real vienen así—, pero si Treinta pasara a exportar celdas
+ * formateadas el valor llega como texto en formato AR ("$ 20.000",
+ * "$ 20.000,50"), y ahí es donde el separador de miles se vuelve peligroso.
  */
 export function parsearNumeroTreinta(celda: unknown): number | null {
   if (typeof celda === "number") return Number.isFinite(celda) ? celda : null;
@@ -151,8 +199,7 @@ export function parsearNumeroTreinta(celda: unknown): number | null {
   const limpio = celda.replace(/[$\s]/g, "");
   if (!limpio) return null;
 
-  const sinMiles = limpio.includes(",") ? limpio.replace(/\./g, "").replace(",", ".") : limpio;
-  const n = Number(sinMiles);
+  const n = Number(normalizarSeparadores(limpio));
   return Number.isFinite(n) ? n : null;
 }
 
@@ -201,14 +248,20 @@ export function detectarEncabezado(filasCrudas: unknown[][]): { indice: number; 
 // ── Parseo principal ─────────────────────────────────────────────────────────
 
 /**
- * Matriz cruda (`XLSX.utils.sheet_to_json(ws, { header: 1 })`) → filas tipadas.
+ * Matriz cruda (`XLSX.utils.sheet_to_json(ws, { header: 1 })`) → filas tipadas
+ * MÁS la lista de filas que tuvieron que descartarse, con el motivo.
  *
- * Ignora en silencio las filas vacías o incompletas (metadatos, totales al
- * pie, filas sin contacto): son ruido conocido del export. En cambio TIRA si
- * no encuentra el encabezado, porque ahí no hay degradación posible — un
- * informe vacío se lee como "no hay nada que auditar" y es mentira.
+ * La planilla declara ~1156 filas y sólo ~157 tienen contenido: las totalmente
+ * vacías se saltean sin registrar nada, son ruido conocido del export. Pero una
+ * fila que SÍ trae datos y no se puede leer (una fecha en un formato nuevo, un
+ * importe raro) se registra en `descartadas` para que el informe la muestre.
+ * Descartarla en silencio le saca cuentas a un contacto y manda a su titular a
+ * la lista de candidatos a baja sin que nadie pueda detectarlo.
+ *
+ * TIRA si no encuentra el encabezado, porque ahí no hay degradación posible —
+ * un informe vacío se lee como "no hay nada que auditar" y es mentira.
  */
-export function parsearConsolidado(filasCrudas: unknown[][]): FilaTreinta[] {
+export function parsearConsolidado(filasCrudas: unknown[][]): ConsolidadoParseado {
   const encabezado = detectarEncabezado(filasCrudas);
   if (!encabezado) {
     throw new Error(
@@ -219,11 +272,16 @@ export function parsearConsolidado(filasCrudas: unknown[][]): FilaTreinta[] {
 
   const { indice, columnas } = encabezado;
   const texto = (fila: unknown[], col: number) => (col === -1 ? "" : limpiarContacto(fila[col]));
+  const vacia = (celda: unknown) => String(celda ?? "").trim() === "";
   const filas: FilaTreinta[] = [];
+  const descartadas: FilaDescartada[] = [];
 
   for (let i = indice + 1; i < filasCrudas.length; i++) {
     const cruda = filasCrudas[i];
     if (!Array.isArray(cruda) || cruda.length === 0) continue;
+
+    const obligatorias = [columnas.fecha, columnas.contacto, columnas.producto, columnas.cantidad, columnas.total];
+    if (obligatorias.every((col) => vacia(cruda[col]))) continue;
 
     const contacto = texto(cruda, columnas.contacto);
     const producto = texto(cruda, columnas.producto);
@@ -231,7 +289,17 @@ export function parsearConsolidado(filasCrudas: unknown[][]): FilaTreinta[] {
     const cantidad = parsearNumeroTreinta(cruda[columnas.cantidad]);
     const total = parsearNumeroTreinta(cruda[columnas.total]);
 
-    if (!contacto || !producto || !fecha || cantidad === null || total === null) continue;
+    const motivos: string[] = [];
+    if (!contacto) motivos.push("sin contacto");
+    if (!producto) motivos.push("sin producto");
+    if (!fecha) motivos.push(`fecha ilegible ("${texto(cruda, columnas.fecha)}")`);
+    if (cantidad === null) motivos.push(`cantidad ilegible ("${texto(cruda, columnas.cantidad)}")`);
+    if (total === null) motivos.push(`total ilegible ("${texto(cruda, columnas.total)}")`);
+
+    if (!contacto || !producto || !fecha || cantidad === null || total === null) {
+      descartadas.push({ fila: i + 1, contacto, motivo: motivos.join(", ") });
+      continue;
+    }
 
     filas.push({
       fila: i + 1, // Excel numera desde 1
@@ -246,7 +314,7 @@ export function parsearConsolidado(filasCrudas: unknown[][]): FilaTreinta[] {
     });
   }
 
-  return filas;
+  return { filas, descartadas };
 }
 
 // ── Clasificación y agrupación ───────────────────────────────────────────────
@@ -262,10 +330,13 @@ export function parsearConsolidado(filasCrudas: unknown[][]): FilaTreinta[] {
  * suman +1 cuenta a tres clientes reales y meten un contacto ("Ezequiel") que
  * no tiene abono, y el informe termina reclamando altas que no existen.
  *
- * LIMITACIÓN CONOCIDA: los períodos viejos usaban "Servicio y mantenimiento de
- * alarma - Junio" como nombre de producto. Este criterio no los reconoce. Se
- * mantiene estricto a propósito: la auditoría corre sobre el mes en curso y
- * relajarlo abre la puerta a contar ventas sueltas como abono.
+ * LIMITACIÓN CONOCIDA: los períodos viejos usaban otros nombres de producto
+ * ("Servicio y mantenimiento de alarma - Junio" en 2025-06, "Alimentos y Aceite
+ * ruta 12" en 2025-02). Este criterio no los reconoce y devuelve CERO abonos.
+ * Se mantiene estricto a propósito —relajarlo abre la puerta a contar ventas
+ * sueltas como abono—, pero el que llama TIENE que cortar cuando el período
+ * pedido no da ninguna fila de abono: si no, sale un informe vacío con formato
+ * de auditoría válida. Para eso está `productosDelPeriodo`.
  */
 export function clasificarProducto(producto: string, periodo: PeriodoAuditoria): boolean {
   const nombreMes = NOMBRES_MES[periodo.mes - 1];
@@ -278,7 +349,18 @@ export function esDelPeriodo(fila: FilaTreinta, periodo: PeriodoAuditoria): bool
   return fila.fecha.getUTCFullYear() === periodo.anio && fila.fecha.getUTCMonth() === periodo.mes - 1;
 }
 
-/** Filas de abono del período (las que representan cuentas facturadas). */
+/**
+ * Nombres de producto distintos que aparecen en el período, en orden
+ * alfabético. Es el diagnóstico que hace falta cuando `filasDeAbono` devuelve
+ * cero: dice si el período no existe en el archivo o si existe con otros
+ * nombres de producto.
+ */
+export function productosDelPeriodo(filas: FilaTreinta[], periodo: PeriodoAuditoria): string[] {
+  const nombres = new Set(filas.filter((f) => esDelPeriodo(f, periodo)).map((f) => f.producto));
+  return [...nombres].sort((a, b) => a.localeCompare(b, "es"));
+}
+
+/** Filas de abono del período (las que representan cuentas con abono en el export). */
 export function filasDeAbono(filas: FilaTreinta[], periodo: PeriodoAuditoria): FilaTreinta[] {
   return filas.filter((f) => esDelPeriodo(f, periodo) && clasificarProducto(f.producto, periodo));
 }
