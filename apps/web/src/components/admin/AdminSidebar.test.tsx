@@ -111,14 +111,51 @@ describe("AdminSidebar — sección Tesorería", () => {
     ]);
   });
 
-  it("Clientes deja de mezclar plata: padrón, catálogo comercial y mensajería", () => {
+  it("Clientes deja de mezclar plata: padrón, catálogo comercial, tienda y mensajería", () => {
     render(<AdminSidebar nombreAdmin="Ramiro" />);
     expect(hrefsDeSeccion("clientes")).toEqual([
       "/admin/clientes",
       "/admin/cuentas",
       "/admin/servicios",
+      "/admin/productos",
       "/admin/mensajeria",
     ]);
+  });
+
+  it("el badge de productos cuenta los que necesitan reposición", () => {
+    render(<AdminSidebar nombreAdmin="Ramiro" stockBajo={5} />);
+    const lista = document.getElementById("nav-section-clientes")!;
+    const link = within(lista)
+      .getAllByRole("link")
+      .find((l) => l.getAttribute("href") === "/admin/productos");
+    expect(link).toHaveTextContent("Productos");
+    expect(link).toHaveTextContent("5");
+  });
+
+  it("sin faltantes el item de productos no muestra badge", () => {
+    render(<AdminSidebar nombreAdmin="Ramiro" stockBajo={0} />);
+    const lista = document.getElementById("nav-section-clientes")!;
+    const link = within(lista)
+      .getAllByRole("link")
+      .find((l) => l.getAttribute("href") === "/admin/productos");
+    expect(link).toHaveTextContent("Productos");
+    expect(link).not.toHaveTextContent("0");
+  });
+
+  it("entrar directo a productos abre la sección Clientes", () => {
+    pathname = "/admin/productos";
+    render(<AdminSidebar nombreAdmin="Ramiro" />);
+    expect(
+      within(navDesktop()).getByRole("button", { name: /Clientes/ })
+    ).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("colapsado, el badge de productos viaja en el label accesible", () => {
+    localStorage.setItem("admin-sidebar-colapsado", "1");
+    render(<AdminSidebar nombreAdmin="Ramiro" stockBajo={2} />);
+    expect(
+      within(navDesktop()).getByRole("link", { name: "Productos (2)" })
+    ).toHaveAttribute("title", "Productos (2)");
   });
 
   it("el badge de servicios cuenta las solicitudes que esperan confirmación", () => {

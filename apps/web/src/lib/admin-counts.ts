@@ -12,6 +12,7 @@ export interface PendientesAdmin {
   feedbackPendiente: number;
   cambiosTurnoPendientes: number;
   serviciosSolicitados: number;
+  stockBajo: number;
 }
 
 interface FilaCounts {
@@ -24,6 +25,7 @@ interface FilaCounts {
   morosos_sin_contactar: number;
   cambios_turno_pendientes: number;
   servicios_solicitados: number;
+  stock_bajo: number;
 }
 
 /**
@@ -77,6 +79,18 @@ export async function contarPendientesAdmin(): Promise<PendientesAdmin> {
         -- accionable, así que no puede inflar el badge.
         (SELECT count(*) FROM cuenta_servicios
           WHERE estado = 'SOLICITADA' AND vigente_hasta IS NULL)::int AS servicios_solicitados,
+        -- Productos que necesitan atención del depósito. Replica en SQL lo que
+        -- nivelStock (src/lib/stock.ts) llama distinto de NORMAL:
+        --   sin unidades libres (stock - reservado <= 0)  → SIN_STOCK
+        --   stock físico en el mínimo o por debajo        → BAJO
+        -- Sólo cuenta los ACTIVOS: un producto discontinuado sin stock no es un
+        -- pendiente, es una decisión comercial ya tomada. Es el mismo criterio
+        -- del filtro "Solo con faltante" de /admin/productos, para que el badge
+        -- y la pantalla no digan números distintos.
+        -- OJO: nada de backticks en estos comentarios — cierran el template.
+        (SELECT count(*) FROM productos
+          WHERE activo = true
+            AND (stock - stock_reservado <= 0 OR stock <= stock_minimo))::int AS stock_bajo,
         (SELECT count(DISTINCT c.perfil_id) FROM cuentas c
           WHERE c.estado <> 'BAJA_DEFINITIVA'
             AND EXISTS (
@@ -110,5 +124,6 @@ export async function contarPendientesAdmin(): Promise<PendientesAdmin> {
     feedbackPendiente,
     cambiosTurnoPendientes: fila.cambios_turno_pendientes,
     serviciosSolicitados: fila.servicios_solicitados,
+    stockBajo: fila.stock_bajo,
   };
 }
