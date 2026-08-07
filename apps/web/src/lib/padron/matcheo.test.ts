@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { codigosEmbebidos, containment, mismoToken, proponerVinculos } from "./matcheo";
+import { codigosEmbebidos, compararTokens, containment, mismoToken, proponerVinculos } from "./matcheo";
 import type { ContactoExterno, TitularBase } from "./tipos";
 
 function titular(perfil_id: string, nombre: string, refs: string[], cuentas = refs.length): TitularBase {
@@ -33,6 +33,9 @@ const PADRON: TitularBase[] = [
   titular("p-aceites", "Alimentos Y Aceites Ruta 12", ["ESI-0021"]),
   titular("p-cbc", "Cbc - Ruta11", ["ESI-0090", "ESI-0133"]),
   titular("p-molino", "El Molino", ["ESI-0078"]),
+  titular("p-martinez", "Martinez", ["ESI-0020"]),
+  titular("p-malvinas", "Las Malvinas", ["ESI-0017"]),
+  titular("p-primo", "Julio Primo", ["ESI-0142"]),
 ];
 
 const propuesta = (contactos: ContactoExterno[]) => proponerVinculos(contactos, PADRON);
@@ -49,6 +52,16 @@ describe("codigosEmbebidos", () => {
   it("no parte números largos", () => {
     expect(codigosEmbebidos("CUIT 20123456789")).toEqual([]);
   });
+
+  it("NO lee como código el número que ya explica la palabra anterior", () => {
+    // El padrón del portal escribe "Lote 51", "Las Tipas - Lote 14" y "Reynoso
+    // Ricardo Lote 142 Solar": el piso de 3 dígitos no alcanza para frenarlos.
+    expect(codigosEmbebidos("Reynoso Ricardo Lote 142 Solar")).toEqual([]);
+    expect(codigosEmbebidos("Casa 128")).toEqual([]);
+    expect(codigosEmbebidos("Campo Ruta 174")).toEqual([]);
+    // La palabra anterior no explica nada: sigue siendo un código.
+    expect(codigosEmbebidos("Garcia Ebenezer 0147")).toEqual(["0147"]);
+  });
 });
 
 describe("mismoToken", () => {
@@ -64,6 +77,24 @@ describe("mismoToken", () => {
 
   it("acepta un prefijo común largo", () => {
     expect(mismoToken("marraffino", "marrafino")).toBe(true);
+  });
+});
+
+describe("compararTokens", () => {
+  it("distingue la coincidencia exacta de la aproximada aunque el score sea el mismo", () => {
+    const exacta = compararTokens(["botto"], ["botto", "alberto"]);
+    const aproximada = compararTokens(["malvinas"], ["piana", "malvina"]);
+
+    expect(exacta.score).toBe(1);
+    expect(exacta.aproximados).toEqual([]);
+
+    expect(aproximada.score).toBe(1);
+    expect(aproximada.aproximados).toEqual([["malvinas", "malvina"]]);
+  });
+
+  it("informa cuántos tokens entraron en la comparación", () => {
+    const cmp = compararTokens(["ruedas", "nogoya"], ["division", "ruedas", "nogoya"]);
+    expect(cmp).toMatchObject({ comunes: 2, minimo: 2, score: 1 });
   });
 });
 
@@ -123,6 +154,15 @@ describe("proponerVinculos — código de abonado", () => {
     expect(p.candidatos.every((c) => c.senal !== "codigo_abonado")).toBe(true);
   });
 
+  it("NO toma el número de lote como código aunque ESA ref exista", () => {
+    // ESI-0142 existe y es de "Julio Primo": la doble condición
+    // formato + existencia no protege, porque el lote 142 existe como ref.
+    // Antes esto daba ALTA —"aplicable sin preguntar"— contra un titular ajeno.
+    const p = unica(contacto("Reynoso Ricardo Lote 142"));
+    expect(p.confianza).not.toBe("ALTA");
+    expect(p.candidatos.every((c) => c.perfil_id !== "p-primo")).toBe(true);
+  });
+
   it("marca conflicto_titular cuando los códigos caen en titulares distintos", () => {
     const p = unica(contacto("Mezcla 0147-0145-0169", 3, 60000));
     expect(p.confianza).toBe("ALTA");
@@ -168,11 +208,47 @@ describe("proponerVinculos — acrónimo", () => {
 });
 
 describe("proponerVinculos — tokens", () => {
-  it("tolera el error de tipeo de 'Balllestena'", () => {
+  it("ofrece 'Ballestena' al tope pese al error de tipeo, pero no lo confirma solo", () => {
+    // El containment sigue haciendo su trabajo: el candidato aparece primero
+    // con score 1.00 y el par aproximado a la vista. Lo que NO hace es
+    // confirmarse solo, porque todo el parecido es una única palabra que ni
+    // siquiera es idéntica — la misma forma que produce los falsos positivos.
     const p = unica(contacto("Conrado Balllestena"));
     expect(p.candidatos[0].perfil_id).toBe("p-ballestena");
     expect(p.candidatos[0].senal).toBe("tokens");
+    expect(p.candidatos[0].detalle).toContain('"ballestena"≈"balllestena"');
+    expect(p.confianza).toBe("MEDIA");
+    expect(p.elegido).toBeNull();
+  });
+
+  it("NO confirma un titular de una sola palabra por un parecido aproximado", () => {
+    // "Ellemberguer Martín" contra el titular "Martinez" (un solo token) da
+    // containment 1.00 por "martin" ≈ "martinez", y le gana a los dos
+    // Ellemberger reales que quedan en 0.50. Con la cantidad de cuentas
+    // coincidiendo, esto se auto-confirmaba y el informe declaraba conciliado
+    // un vínculo entre dos personas distintas.
+    const p = unica(contacto("Ellemberguer Martín"));
+    expect(p.candidatos[0].perfil_id).toBe("p-martinez");
+    expect(p.candidatos[0].evidencia_fragil).toBe(true);
+    expect(p.confianza).toBe("MEDIA");
+    expect(p.elegido).toBeNull();
+  });
+
+  it("NO confirma 'Piana Malvina' contra 'Las Malvinas'", () => {
+    const p = unica(contacto("Piana Malvina"));
+    expect(p.candidatos[0].perfil_id).toBe("p-malvinas");
+    expect(p.confianza).toBe("MEDIA");
+    expect(p.elegido).toBeNull();
+  });
+
+  it("SÍ confirma cuando la única palabra en común es idéntica", () => {
+    // La contracara: "Botto Alberto" contra el titular "Botto" no tiene nada de
+    // frágil. La guarda pide exactitud, no cantidad de palabras.
+    const p = unica(contacto("Martinez Roberto"));
+    expect(p.candidatos[0].perfil_id).toBe("p-martinez");
+    expect(p.candidatos[0].evidencia_fragil).toBe(false);
     expect(p.confianza).toBe("MEDIA_CONFIRMADA");
+    expect(p.elegido?.perfil_id).toBe("p-martinez");
   });
 
   it("deja en BAJA los parecidos flojos y no elige a nadie", () => {
@@ -237,12 +313,25 @@ describe("proponerVinculos — reglas transversales", () => {
 
   it("sí confirma cuando la cantidad de cuentas deja un único reclamante", () => {
     // El mismo titular, pero sólo uno de los dos contactos empata en cuentas.
-    const propuestas = propuesta([contacto("Aguirre Andrea", 1), contacto("Anca Andres", 4, 80000)]);
+    const propuestas = propuesta([contacto("Andres Perez", 1), contacto("Andres Gomez", 4, 80000)]);
 
     expect(propuestas[0].confianza).toBe("MEDIA_CONFIRMADA");
     expect(propuestas[0].elegido?.perfil_id).toBe("p-andres");
     expect(propuestas[1].confianza).toBe("MEDIA");
     expect(propuestas[1].elegido).toBeNull();
+  });
+
+  it("deja en revisión a los tres contactos que se parecen a 'Andres' por tipeo", () => {
+    // "Afranchino Santiago Andres" tiene el token exacto; "Aguirre Andrea" y
+    // "Anca Andres" llegan por parecido. Ninguno se confirma solo: el primero
+    // porque el titular está disputado, los otros porque su única palabra en
+    // común ni siquiera es idéntica.
+    const propuestas = propuesta([
+      contacto("Afranchino Santiago Andres"),
+      contacto("Aguirre Andrea"),
+      contacto("Anca Andres"),
+    ]);
+    expect(propuestas.every((p) => p.elegido === null)).toBe(true);
   });
 
   it("es determinista: el orden de entrada no cambia quién gana el titular", () => {

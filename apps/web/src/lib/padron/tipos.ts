@@ -48,6 +48,14 @@ export interface CandidatoTitular {
   score: number;
   senal: SenalMatch;
   detalle: string;
+  /**
+   * Todo el parecido se apoya en UNA sola palabra y encima aproximada
+   * ("malvina" ≈ "malvinas", "martin" ≈ "martinez"). Sirve para ofrecer el
+   * candidato, NO para confirmarlo solo: un titular del portal con un único
+   * token significativo ("Martinez", "Andres", "Las Malvinas") da containment
+   * 1.00 contra cualquier contacto que traiga una palabra parecida.
+   */
+  evidencia_fragil: boolean;
 }
 
 /** La propuesta completa para un contacto de Treinta. */

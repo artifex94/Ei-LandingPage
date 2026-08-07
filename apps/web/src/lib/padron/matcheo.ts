@@ -35,6 +35,35 @@ import type {
  */
 const RE_CODIGO = /(?<!\d)(\d{3,4})(?!\d)/g;
 
+/**
+ * Palabras que EXPLICAN el número que viene después y por lo tanto lo
+ * descalifican como código de abonado.
+ *
+ * El padrón del portal usa esta convención en los nombres: "Lote 51", "Las
+ * Tipas - Lote 14", "Gaston Giorgini Lote 42" y "Reynoso Ricardo Lote 142
+ * Solar". El piso de 3 dígitos frena "ruta 12" pero NO frena "Lote 142": ese
+ * número existe como ESI-0142 y es de otro titular, así que sin este filtro el
+ * contacto se ata al cliente equivocado con confianza ALTA — el nivel que el
+ * informe rotula "aplicable sin preguntar" y que no vuelve a aparecer en
+ * ninguna sección de revisión.
+ */
+const PALABRAS_QUE_NO_SON_CODIGO = new Set([
+  "lote",
+  "lotes",
+  "ruta",
+  "km",
+  "casa",
+  "chacra",
+  "parcela",
+  "manzana",
+  "mza",
+  "depto",
+  "dpto",
+  "piso",
+  "local",
+  "calle",
+]);
+
 /** Prefijo de las refs de SoftGuard en el portal. */
 const PREFIJO_REF = "ESI-";
 
@@ -87,6 +116,12 @@ function largoPrefijoComun(a: string, b: string): number {
  * El caso que la motiva es real: en Treinta figura "Conrado Balllestena" con
  * triple L y en el portal "Ballestena". Levenshtein da 1 y el vínculo se
  * salva. El piso de 5 letras evita que "Ana" matchee "Ema".
+ *
+ * ES TOLERANTE, Y POR ESO SE EQUIVOCA. Las mismas reglas dan por iguales
+ * "martin"/"martinez" (prefijo 6), "gonzalez"/"gonzalo", "malvina"/"malvinas"
+ * (Levenshtein 1). Alcanza para OFRECER un candidato —el humano ve el par en
+ * el detalle y decide en un segundo—, no para confirmarlo solo. Quién puede
+ * confirmarse solo lo decide `proponerVinculos` con `compararTokens`.
  */
 export function mismoToken(a: string, b: string): boolean {
   if (a === b) return true;
@@ -95,8 +130,20 @@ export function mismoToken(a: string, b: string): boolean {
   return largoPrefijoComun(a, b) >= LARGO_MINIMO_PREFIJO;
 }
 
+/** Qué tanto y con qué calidad se parecen dos listas de tokens. */
+export interface ComparacionTokens {
+  /** Containment: |A ∩ B| / min(|A|, |B|). */
+  score: number;
+  /** Tokens en común (exactos + aproximados). */
+  comunes: number;
+  /** Tamaño del conjunto chico: el denominador del containment. */
+  minimo: number;
+  /** Pares que sólo coincidieron por tolerancia, para poder mostrarlos. */
+  aproximados: [string, string][];
+}
+
 /**
- * Similitud por CONTAINMENT: |A ∩ B| / min(|A|, |B|).
+ * Compara dos listas de tokens por CONTAINMENT: |A ∩ B| / min(|A|, |B|).
  *
  * No es Jaccard a propósito. "Ballestena" (1 token) contra "Conrado
  * Balllestena" (2 tokens) da 0.33 en Jaccard —descartado— y 1.0 en
@@ -106,23 +153,34 @@ export function mismoToken(a: string, b: string): boolean {
  *
  * La intersección se calcula con emparejamiento voraz y sin reutilizar tokens,
  * así "Garcia Garcia" no cuenta dos veces contra un único "garcia".
+ *
+ * Devuelve además CUÁNTOS tokens coincidieron y CUÁLES lo hicieron sólo por
+ * tolerancia. Con el score pelado no se distingue "Botto Alberto" contra
+ * "Botto" (1.00, coincidencia exacta) de "Piana Malvina" contra "Las Malvinas"
+ * (1.00, "malvina" ≈ "malvinas"), y son cosas muy distintas.
  */
-export function containment(a: string[], b: string[]): number {
-  if (a.length === 0 || b.length === 0) return 0;
+export function compararTokens(a: string[], b: string[]): ComparacionTokens {
+  if (a.length === 0 || b.length === 0) return { score: 0, comunes: 0, minimo: 0, aproximados: [] };
 
   const [chico, grande] = a.length <= b.length ? [a, b] : [b, a];
   const usados = new Array<boolean>(grande.length).fill(false);
-  let coincidencias = 0;
+  const aproximados: [string, string][] = [];
+  let comunes = 0;
 
   for (const token of chico) {
     const idx = grande.findIndex((otro, i) => !usados[i] && mismoToken(token, otro));
-    if (idx !== -1) {
-      usados[idx] = true;
-      coincidencias++;
-    }
+    if (idx === -1) continue;
+    usados[idx] = true;
+    comunes++;
+    if (grande[idx] !== token) aproximados.push([token, grande[idx]]);
   }
 
-  return coincidencias / chico.length;
+  return { score: comunes / chico.length, comunes, minimo: chico.length, aproximados };
+}
+
+/** Containment pelado. Atajo de `compararTokens(a, b).score`. */
+export function containment(a: string[], b: string[]): number {
+  return compararTokens(a, b).score;
 }
 
 // ── Índices sobre el padrón del portal ───────────────────────────────────────
@@ -165,10 +223,31 @@ function indexar(titulares: TitularBase[]): IndicePadron {
 
 // ── Señales ──────────────────────────────────────────────────────────────────
 
-/** Códigos de 3-4 dígitos presentes en el texto, sin repetir y en orden de aparición. */
+/** Última palabra (sólo letras) del texto que precede al número, sin acentos. */
+function palabraPrevia(previo: string): string | null {
+  const m = /([a-zA-Z\u00c0-\u024f]+)[^a-zA-Z0-9]*$/.exec(previo);
+  if (!m) return null;
+  return m[1]
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
+/**
+ * Códigos de 3-4 dígitos presentes en el texto, sin repetir y en orden de
+ * aparición. Se saltean los que vienen precedidos por una palabra que ya
+ * explica el número ("Lote 142", "Ruta 174"): ahí el número es una dirección,
+ * no un código de abonado.
+ */
 export function codigosEmbebidos(texto: string): string[] {
   const vistos = new Set<string>();
-  for (const m of texto.matchAll(RE_CODIGO)) vistos.add(m[1].padStart(4, "0"));
+  for (const m of texto.matchAll(RE_CODIGO)) {
+    if (m.index !== undefined) {
+      const previa = palabraPrevia(texto.slice(0, m.index));
+      if (previa && PALABRAS_QUE_NO_SON_CODIGO.has(previa)) continue;
+    }
+    vistos.add(m[1].padStart(4, "0"));
+  }
   return [...vistos];
 }
 
@@ -203,6 +282,7 @@ function nuevoCandidato(
   senal: SenalMatch,
   score: number,
   detalle: string,
+  evidenciaFragil = false,
 ): CandidatoTitular {
   return {
     perfil_id: titular.perfil_id,
@@ -211,6 +291,7 @@ function nuevoCandidato(
     score,
     senal,
     detalle,
+    evidencia_fragil: evidenciaFragil,
   };
 }
 
@@ -303,18 +384,20 @@ function proponerParaContacto(contacto: ContactoExterno, titulares: TitularBase[
       const derivado = indice.derivados.get(titular.perfil_id);
       if (!derivado || derivado.tokens.length === 0) continue;
 
-      const score = containment(tokensContacto, derivado.tokens);
-      if (score < UMBRAL_BAJA) continue;
+      const cmp = compararTokens(tokensContacto, derivado.tokens);
+      if (cmp.score < UMBRAL_BAJA) continue;
 
-      mejorContainment = Math.max(mejorContainment, score);
-      const comunes = Math.round(score * Math.min(tokensContacto.length, derivado.tokens.length));
+      mejorContainment = Math.max(mejorContainment, cmp.score);
+
+      // Los pares aproximados van en el detalle porque son la diferencia entre
+      // un parecido real y una casualidad: ver `"malvina"≈"malvinas"` escrito
+      // le ahorra al humano abrir la ficha del cliente.
+      const aprox = cmp.aproximados.map(([a, b]) => `"${a}"≈"${b}"`).join(", ");
+      const detalle =
+        `containment ${cmp.score.toFixed(2)} (${cmp.comunes}/${cmp.minimo} tokens` + (aprox ? `; ${aprox})` : ")");
+
       candidatos.push(
-        nuevoCandidato(
-          titular,
-          "tokens",
-          score,
-          `containment ${score.toFixed(2)} (${comunes}/${Math.min(tokensContacto.length, derivado.tokens.length)} tokens)`,
-        ),
+        nuevoCandidato(titular, "tokens", cmp.score, detalle, cmp.comunes === 1 && cmp.aproximados.length === 1),
       );
     }
   }
@@ -375,8 +458,9 @@ function proponerParaContacto(contacto: ContactoExterno, titulares: TitularBase[
  *
  *   1. ALTA por código de abonado — la señal más dura, reserva primero.
  *   2. ALTA por nombre exacto.
- *   3. MEDIA_CONFIRMADA — parecido fuerte + misma cantidad de cuentas, y sólo
- *      si ningún otro contacto reclama ese titular en las mismas condiciones.
+ *   3. MEDIA_CONFIRMADA — parecido fuerte + misma cantidad de cuentas, sólo si
+ *      ningún otro contacto reclama ese titular en las mismas condiciones y
+ *      siempre que el parecido no se apoye en una única palabra aproximada.
  *
  * Si el titular que le tocaba a un contacto ya está reservado, ese contacto
  * BAJA a MEDIA con `elegido: null`: el titular sigue en su lista de candidatos
@@ -421,22 +505,31 @@ export function proponerVinculos(contactos: ContactoExterno[], titulares: Titula
     }
   }
 
-  // Pasada 3: promoción a MEDIA_CONFIRMADA. Tres condiciones, todas necesarias:
+  // Pasada 3: promoción a MEDIA_CONFIRMADA. Cuatro condiciones, todas necesarias:
   //
   //   a) un único candidato en el tope del ranking (sin empate de score) —
   //      con empate la cantidad de cuentas no desempata nada, los dos podrían
   //      tener las mismas;
   //   b) su cantidad de cuentas coincide con la que factura Treinta;
-  //   c) NINGÚN OTRO contacto lo reclama en las mismas condiciones.
+  //   c) NINGÚN OTRO contacto lo reclama en las mismas condiciones;
+  //   d) el parecido no se apoya en una única palabra aproximada.
   //
-  // (c) es la que evita el peor error posible de este informe. Titulares de
+  // (c) evita la decisión arbitraria cuando hay dos reclamantes. Titulares de
   // nombre corto y genérico ("Andres", una cuenta) quedan al tope de varios
   // contactos distintos ("Afranchino Santiago Andres", "Aguirre Andrea",
-  // "Anca Andres"), todos con una cuenta. Sin este chequeo el primero en orden
-  // alfabético se lleva el titular y los otros dos aparecen como ambiguos: una
-  // decisión arbitraria disfrazada de confirmación automática, que es
-  // exactamente lo que esta auditoría existe para evitar. Cuando el titular
-  // está disputado, los tres van a revisión humana.
+  // "Anca Andres"), todos con una cuenta. Sin ese chequeo el primero en orden
+  // alfabético se lleva el titular: una decisión arbitraria disfrazada de
+  // confirmación automática.
+  //
+  // (d) cubre el caso que (c) NO cubre: un único reclamante equivocado. Un
+  // titular de UN solo token ("Martinez", "Las Malvinas") da containment 1.00
+  // contra cualquier contacto que traiga una palabra parecida, porque el
+  // denominador es min(|A|,|B|) = 1. Así "Piana Malvina" reclamaba "Las
+  // Malvinas" y "Ellemberguer Martín" reclamaba "Martinez" con score 1.00 y
+  // discrepancia 0: el informe los daba por conciliados, el titular
+  // desaparecía de la lista de revisión y el cliente de Treinta nunca se
+  // detectaba como cliente sin cuenta. Con UNA sola palabra en común, esa
+  // palabra tiene que ser idéntica.
   const aspirantes = new Map<string, PropuestaCruda[]>();
   for (const cruda of ordenEstable) {
     if (cruda.confianza !== "MEDIA" || cruda.candidatos.length === 0) continue;
@@ -444,6 +537,7 @@ export function proponerVinculos(contactos: ContactoExterno[], titulares: Titula
     const mejor = cruda.candidatos[0];
     if (cruda.candidatos.filter((c) => c.score === mejor.score).length !== 1) continue;
     if (mejor.cuentas_en_base !== cruda.contacto.cuentas) continue;
+    if (mejor.evidencia_fragil) continue;
     if (reservados.has(mejor.perfil_id)) continue;
 
     const previos = aspirantes.get(mejor.perfil_id);
