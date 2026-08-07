@@ -7,6 +7,7 @@ import { registrarAudit } from "@/lib/audit";
 import { requireAdmin } from "@/lib/actions/auth";
 import { requireCapacidad } from "@/lib/auth/session";
 import { UUID_RE } from "@/lib/constants/validation";
+import { cerrarCandidatosSuspensionPorPago } from "@/lib/pagos/cerrar-candidatos";
 
 const CATEGORIAS = ["ALARMA_MONITOREO", "DOMOTICA", "CAMARA_CCTV", "ANTENA_STARLINK", "OTRO"] as const;
 const ESTADOS_CUENTA = ["ACTIVA", "SUSPENDIDA_PAGO", "EN_MANTENIMIENTO", "BAJA_DEFINITIVA"] as const;
@@ -218,6 +219,17 @@ export async function registrarPagoManual(
     entidad_id: `${cuenta_id}-${mes}-${anio}`,
     detalle: { cuenta_id, mes, anio, importe, metodo },
   });
+
+  // H4: si con este pago la cuenta quedó al día, cerrar su candidato de
+  // suspensión abierto. Best-effort: la tabla puede no existir (drift conocido).
+  try {
+    await cerrarCandidatosSuspensionPorPago(prisma, [cuenta_id], {
+      admin_id: admin.id,
+      admin_nombre: admin.nombre,
+    });
+  } catch (err) {
+    console.warn("[pagos] no se pudieron cerrar candidatos de suspensión:", err);
+  }
 
   revalidatePath("/admin/pagos");
   revalidatePath(`/admin/clientes`);

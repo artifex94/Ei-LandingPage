@@ -20,6 +20,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { refBaseDePasarela } from "@/lib/pagos/referencia-externa";
 
 // ── Tipos ────────────────────────────────────────────────────────────────────
 
@@ -355,7 +356,7 @@ function diferenciaEnDias(a: Date, b: Date): number {
 
 /**
  * Propone un match por movimiento contra la lista de pagos pendientes
- * (PROCESANDO/PENDIENTE, ya filtrados por el caller). Prioridad:
+ * (PROCESANDO/PENDIENTE/VENCIDO, ya filtrados por el caller). Prioridad:
  *   1. La descripción contiene la ref_externa de un pago Y el importe coincide
  *      → "confiable" (ref_externa).
  *   1b. La descripción contiene la ref_externa pero el importe NO coincide →
@@ -372,7 +373,12 @@ export function proponerMatches(
   return movimientos.map((mov) => {
     const refEncontrada = REF_EXTERNA_RE.exec(mov.descripcion)?.[0]?.toUpperCase();
     if (refEncontrada) {
-      const pagoPorRef = pagosPendientes.find((p) => p.ref_externa?.toUpperCase() === refEncontrada);
+      // `ref_externa` puede venir con el sufijo de acreditación ":{pagoId[0..8)}"
+      // (ver refExternaAcreditada) — se compara solo la base para que tanto el
+      // formato nuevo como el viejo sin sufijo matcheen el movimiento bancario.
+      const pagoPorRef = pagosPendientes.find(
+        (p) => p.ref_externa !== null && refBaseDePasarela(p.ref_externa).toUpperCase() === refEncontrada,
+      );
       if (pagoPorRef) {
         if (pagoPorRef.importe === mov.importe) {
           return {

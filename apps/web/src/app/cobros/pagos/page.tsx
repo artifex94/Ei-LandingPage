@@ -1,10 +1,14 @@
 import type { Metadata } from "next";
 import { prisma } from "@/lib/prisma/client";
 import { METODO_LABEL as METODO_LABELS } from "@/lib/constants/payment";
+import { TARIFA_FALLBACK_PESOS, DIAS_VENCE_AVISO_TRANSFERENCIA } from "@/lib/constants/billing";
+import { diasEnProcesando } from "@/lib/pagos/reversion-procesando";
+import { getParam } from "@/lib/parametros";
 import { DataTable, type Column } from "@/components/ui/DataTable";
 import { PagoManualBulkForm } from "@/components/admin/PagoManualBulkForm";
 import { ConfirmarTransferenciaForm } from "@/components/admin/ConfirmarTransferenciaForm";
 import { EditarPagoDialog } from "@/components/admin/EditarPagoDialog";
+import { DiasProcesandoBadge } from "@/components/admin/DiasProcesandoBadge";
 
 export const metadata: Metadata = { title: "Pagos" };
 
@@ -31,14 +35,20 @@ export default async function CobrosPagosPage({
   // include arrastraba la cuenta completa (proyección sg_*, notas, overrides).
   const selectPago = {
     id: true, mes: true, anio: true, importe: true, estado: true, metodo: true,
-    acreditado_en: true, updated_at: true, ref_externa: true,
+    acreditado_en: true, updated_at: true, ref_externa: true, procesando_desde: true,
     cuenta: { select: { descripcion: true, perfil: { select: { nombre: true } } } },
   } as const;
 
-  const [transferenciasPendientes, pagos, cuentasSinPago] = await Promise.all([
-    // Transferencias bancarias a verificar — siempre visibles, sin filtrar por mes.
+  const [transferenciasPendientes, pagos, cuentasSinPago, tarifaRow, diasLimiteProcesando] = await Promise.all([
+    // A verificar por un humano — siempre visibles, sin filtrar por mes. Además
+    // de las transferencias bancarias avisadas, entran los pagos que un webhook
+    // dejó PROCESANDO por discrepancia de monto (metodo MERCADOPAGO o null). Se
+    // excluye TALO_CVU: son intenciones de pago abiertas, no confirmables a mano.
     prisma.pago.findMany({
-      where: { estado: "PROCESANDO", metodo: "TRANSFERENCIA_BANCARIA" },
+      where: {
+        estado: "PROCESANDO",
+        OR: [{ metodo: null }, { metodo: { not: "TALO_CVU" } }],
+      },
       select: selectPago,
       orderBy: { updated_at: "desc" },
       take: 100,
@@ -62,7 +72,13 @@ export default async function CobrosPagosPage({
       orderBy: { descripcion: "asc" },
       take: 500,
     }),
+    // Tarifa vigente: fallback de importe para cuentas sin costo_mensual propio
+    // (mismo criterio que el cierre mensual al crear los pagos del mes).
+    prisma.tarifaHistorico.findFirst({ orderBy: { vigente_desde: "desc" } }),
+    getParam("DIAS_VENCE_AVISO_TRANSFERENCIA", DIAS_VENCE_AVISO_TRANSFERENCIA),
   ]);
+
+  const tarifaVigente = Number(tarifaRow?.monto ?? TARIFA_FALLBACK_PESOS);
 
   const totalCobrado = pagos
     .filter((p) => p.estado === "PAGADO")
@@ -240,6 +256,10 @@ export default async function CobrosPagosPage({
                           minute: "2-digit",
                         })}
                       </span>
+                      <DiasProcesandoBadge
+                        dias={diasEnProcesando(p.procesando_desde ?? p.updated_at, ahora)}
+                        limite={diasLimiteProcesando}
+                      />
                     </div>
                     {p.ref_externa && (
                       <div className="mt-2">
@@ -309,11 +329,13 @@ export default async function CobrosPagosPage({
                   </div>
                   <p className="text-sm text-slate-400">{c.perfil.nombre}</p>
                 </div>
+                {/* H3: costo_mensual null significa "usa la tarifa estándar" —
+                    sin el fallback, Number(null) === 0 registraba pagos de $0. */}
                 <PagoManualBulkForm
                   cuentaId={c.id}
                   mes={mes}
                   anio={anio}
-                  importe={Number(c.costo_mensual)}
+                  importe={Number(c.costo_mensual ?? tarifaVigente)}
                 />
               </div>
             ))}

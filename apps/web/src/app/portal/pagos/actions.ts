@@ -5,6 +5,7 @@ import { MercadoPagoConfig, Preference } from "mercadopago";
 import { requireSesion } from "@/lib/actions/auth";
 import { prisma } from "@/lib/prisma/client";
 import { UUID_RE } from "@/lib/constants/validation";
+import { refCuotas } from "@/lib/pagos/referencia-externa";
 
 // ─── Mercado Pago ─────────────────────────────────────────────────────────────
 
@@ -31,6 +32,12 @@ export async function crearPreferenciaMercadoPago(
     return { error: "Pago no encontrado." };
   }
 
+  // Pestaña vieja: si un webhook ya acreditó la cuota, no habilitar un
+  // checkout nuevo (doble cobro).
+  if (pago.estado === "PAGADO") {
+    return { error: "Esta cuota ya figura como pagada. Actualizá la página." };
+  }
+
   const client = new MercadoPagoConfig({
     accessToken: process.env.MP_ACCESS_TOKEN!,
   });
@@ -55,7 +62,7 @@ export async function crearPreferenciaMercadoPago(
           },
         ],
         notification_url: `${process.env.NEXT_PUBLIC_APP_URL}/api/webhooks/mercadopago`,
-        external_reference: pago.id,
+        external_reference: refCuotas([pago.id]),
         back_urls: {
           success: `${process.env.NEXT_PUBLIC_APP_URL}/portal/pagos?status=ok`,
           failure: `${process.env.NEXT_PUBLIC_APP_URL}/portal/pagos?status=error`,
@@ -98,6 +105,12 @@ export async function crearIntencionTalo(
     return { error: "Pago no encontrado." };
   }
 
+  // Pestaña vieja: la cuota ya fue acreditada (webhook, conciliación o registro
+  // manual) — no generar una intención de pago nueva sobre un pago cobrado.
+  if (pago.estado === "PAGADO") {
+    return { error: "Esta cuota ya figura como pagada. Actualizá la página." };
+  }
+
   // Si ya tiene una intención generada, reutilizarla
   if (pago.ref_externa && pago.estado === "PROCESANDO") {
     // Reconstruimos la URL de pago de Talo a partir del ID guardado
@@ -121,7 +134,7 @@ export async function crearIntencionTalo(
         user_id: process.env.TALO_USER_ID,
         price: { amount: Number(pago.importe), currency: "ARS" },
         description: `Monitoreo ${mesNombre} — Escobar Instalaciones`,
-        external_id: pago.id,
+        external_id: refCuotas([pago.id]),
         payment_methods: ["transfer"],
       }),
     });
@@ -146,14 +159,22 @@ export async function crearIntencionTalo(
     return { error: "Talo no devolvió un enlace de pago." };
   }
 
-  await prisma.pago.update({
-    where: { id: pago.id },
+  // Guard de estado (mismo criterio que acreditar.ts): un webhook o un
+  // registro manual pudo acreditar la cuota entre la lectura y este update —
+  // sin el guard se pisaba PAGADO y su ref_externa (la prueba del cobro).
+  const { count } = await prisma.pago.updateMany({
+    where: { id: pago.id, estado: { not: "PAGADO" } },
     data: {
       estado: "PROCESANDO",
       metodo: "TALO_CVU",
       ref_externa: taloId,
+      procesando_desde: new Date(),
     },
   });
+
+  if (count === 0) {
+    return { error: "Esta cuota ya figura como pagada. Actualizá la página." };
+  }
 
   return { paymentUrl };
 }
@@ -183,17 +204,30 @@ export async function avisarTransferencia(
     return { error: "Pago no encontrado." };
   }
 
+  // Pestaña vieja: la cuota ya fue acreditada — avisar una transferencia sobre
+  // un pago cobrado lo devolvía a PROCESANDO y pisaba la ref de la pasarela.
+  if (pago.estado === "PAGADO") {
+    return { error: "Esta cuota ya figura como pagada. Actualizá la página." };
+  }
+
   // Código de referencia único derivado del ID del pago (12 hex chars = ~280 billones de combinaciones)
   const refCode = `EI-${pago.id.replace(/-/g, "").slice(0, 12).toUpperCase()}`;
 
-  await prisma.pago.update({
-    where: { id: pago.id },
+  // Guard de estado (mismo criterio que acreditar.ts): cierra la carrera con
+  // un webhook que acredite entre la lectura y este update.
+  const { count } = await prisma.pago.updateMany({
+    where: { id: pago.id, estado: { not: "PAGADO" } },
     data: {
       estado: "PROCESANDO",
       metodo: "TRANSFERENCIA_BANCARIA",
       ref_externa: refCode,
+      procesando_desde: new Date(),
     },
   });
+
+  if (count === 0) {
+    return { error: "Esta cuota ya figura como pagada. Actualizá la página." };
+  }
 
   revalidatePath("/portal/pagos");
   return { ok: true };
@@ -231,6 +265,12 @@ export async function crearPreferenciaTodoMP(
     return { error: "No tenés permiso sobre alguno de estos pagos." };
   }
 
+  // Pestaña vieja: si alguna cuota del lote ya fue acreditada, el total del
+  // checkout estaría inflado y el cliente pagaría de nuevo lo ya cobrado.
+  if (pagos.some((p) => p.estado === "PAGADO")) {
+    return { error: "Alguna de las cuotas seleccionadas ya figura como pagada. Actualizá la página." };
+  }
+
   const client = new MercadoPagoConfig({
     accessToken: process.env.MP_ACCESS_TOKEN!,
   });
@@ -256,7 +296,7 @@ export async function crearPreferenciaTodoMP(
       body: {
         items,
         notification_url: `${process.env.NEXT_PUBLIC_APP_URL}/api/webhooks/mercadopago`,
-        external_reference: pagoIds.join(","),
+        external_reference: refCuotas(pagoIds),
         back_urls: {
           success: `${process.env.NEXT_PUBLIC_APP_URL}/portal/pagos?status=ok`,
           failure: `${process.env.NEXT_PUBLIC_APP_URL}/portal/pagos?status=error`,
@@ -298,20 +338,38 @@ export async function avisarTransferenciaTodo(
     return { error: "No tenés permiso sobre alguno de estos pagos." };
   }
 
-  const refCodes: string[] = [];
-  for (const p of pagos) {
-    const refCode = `EI-${p.id.replace(/-/g, "").slice(0, 12).toUpperCase()}`;
-    refCodes.push(refCode);
-    await prisma.pago.update({
-      where: { id: p.id },
-      data: {
-        estado: "PROCESANDO",
-        metodo: "TRANSFERENCIA_BANCARIA",
-        ref_externa: refCode,
-      },
-    });
+  // Pestaña vieja: no avisar transferencias sobre cuotas ya acreditadas — el
+  // aviso las devolvía a PROCESANDO y pisaba la ref de la pasarela.
+  if (pagos.some((p) => p.estado === "PAGADO")) {
+    return { error: "Alguna de las cuotas seleccionadas ya figura como pagada. Actualizá la página." };
   }
 
+  // H8: todos los avisos en UNA transacción — antes era un loop de updates
+  // suelto y un fallo a mitad de camino dejaba la mitad de las cuotas
+  // PROCESANDO y la otra mitad sin aviso.
+  const ahora = new Date();
+  const avisos = pagos.map((p) => ({
+    id: p.id,
+    refCode: `EI-${p.id.replace(/-/g, "").slice(0, 12).toUpperCase()}`,
+  }));
+
+  // updateMany con guard de estado (mismo criterio que acreditar.ts): si un
+  // webhook acredita una cuota entre la lectura y la transacción, esa fila se
+  // salta sin pisar PAGADO ni romper el resto del lote.
+  await prisma.$transaction(
+    avisos.map((aviso) =>
+      prisma.pago.updateMany({
+        where: { id: aviso.id, estado: { not: "PAGADO" } },
+        data: {
+          estado: "PROCESANDO",
+          metodo: "TRANSFERENCIA_BANCARIA",
+          ref_externa: aviso.refCode,
+          procesando_desde: ahora,
+        },
+      }),
+    ),
+  );
+
   revalidatePath("/portal/pagos");
-  return { ok: true, refCodes };
+  return { ok: true, refCodes: avisos.map((a) => a.refCode) };
 }

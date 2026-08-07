@@ -5,6 +5,7 @@ import { TARIFA_FALLBACK_PESOS, DIAS_SUSPENSION } from "@/lib/constants/billing"
 import { calcDPD } from "@/lib/billing-state";
 import { decidirCandidatoSuspension } from "@/lib/candidato-suspension";
 import { getParam } from "@/lib/parametros";
+import { revertirOverridesSuspensionExpirados } from "./revertir-overrides";
 
 /**
  * Cierre mensual — fuente ÚNICA de verdad del proceso del día 1 de cada mes.
@@ -64,58 +65,10 @@ export async function ejecutarCierreMensual(
   log(`🗓  Cierre mensual — ${MESES_ES[mes - 1]} ${anio}`);
 
   // ── 0. Overrides de suspensión expirados ──────────────────────────────────
-  const overridesExpirados = await prisma.cuenta.findMany({
-    where: { override_activo: true, override_expira: { lt: ahora } },
-    select: {
-      id: true,
-      estado: true,
-      descripcion: true,
-      pagos: {
-        where: { estado: { in: ["PENDIENTE", "VENCIDO"] } },
-        select: { id: true },
-      },
-    },
-  });
-
-  let overridesRevertidos = 0;
-  let overridesLimpiados = 0;
-
-  for (const cuenta of overridesExpirados) {
-    const tieneDeuda = cuenta.pagos.length > 0;
-
-    // Cambio de estado + auditoría atómicos: nunca queda la cuenta modificada
-    // sin su registro de auditoría (ni al revés).
-    await prisma.$transaction(async (tx) => {
-      await tx.cuenta.update({
-        where: { id: cuenta.id },
-        data: {
-          ...(tieneDeuda ? { estado: "SUSPENDIDA_PAGO" as const } : {}),
-          override_activo: false,
-          override_expira: null,
-          override_justificacion: null,
-        },
-      });
-
-      await tx.auditLog.create({
-        data: {
-          admin_id: "system",
-          admin_nombre: "Cron automático",
-          accion: tieneDeuda ? "OVERRIDE_EXPIRED_SUSPENDED" : "OVERRIDE_EXPIRED_CLEAN",
-          entidad: "cuenta",
-          entidad_id: cuenta.id,
-          detalle: JSON.stringify({ descripcion: cuenta.descripcion, deuda_pagos: cuenta.pagos.length }),
-          state_transition: JSON.stringify({
-            prior_state: "ACTIVE_OVERRIDE",
-            new_state: tieneDeuda ? "SUSPENDIDA_PAGO" : cuenta.estado,
-          }),
-        },
-      });
-    });
-
-    if (tieneDeuda) overridesRevertidos++;
-    else overridesLimpiados++;
-  }
-  log(`🔒 Overrides expirados: ${overridesExpirados.length} (revertidos ${overridesRevertidos}, limpiados ${overridesLimpiados})`);
+  // Lógica compartida con el barrido diario — ver src/lib/cron/revertir-overrides.ts.
+  const { overridesRevertidos, overridesLimpiados } =
+    await revertirOverridesSuspensionExpirados(prisma, ahora);
+  log(`🔒 Overrides expirados: ${overridesRevertidos + overridesLimpiados} (revertidos ${overridesRevertidos}, limpiados ${overridesLimpiados})`);
 
   // ── 1. Crear pagos PENDIENTE del mes (idempotente vía unique) ─────────────
   const [cuentasActivas, tarifaRow] = await Promise.all([
@@ -137,9 +90,13 @@ export async function ejecutarCierreMensual(
   log(`📋 Pagos creados: ${pagosCreados} (de ${cuentasActivas.length} cuentas activas)`);
 
   // ── 2. Marcar VENCIDO los PENDIENTE de meses anteriores ───────────────────
+  // H12: las cuentas dadas de baja no siguen generando deuda vencida (sus
+  // pendientes históricos quedan como están). Las SUSPENDIDA_PAGO sí vencen:
+  // la suspensión no condona la deuda real.
   const { count: marcadosVencidos } = await prisma.pago.updateMany({
     where: {
       estado: "PENDIENTE",
+      cuenta: { estado: { not: "BAJA_DEFINITIVA" } },
       OR: [{ anio: { lt: anio } }, { anio, mes: { lt: mes } }],
     },
     data: { estado: "VENCIDO" },

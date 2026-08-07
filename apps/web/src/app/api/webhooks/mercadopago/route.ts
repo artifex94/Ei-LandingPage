@@ -1,6 +1,6 @@
 import crypto from "crypto";
-import { revalidatePath } from "next/cache";
-import { prisma } from "@/lib/prisma/client";
+import { parsearReferenciaExterna } from "@/lib/pagos/referencia-externa";
+import { acreditarReferencia } from "@/lib/pagos/acreditar";
 
 // Máxima antigüedad aceptable de un webhook — 5 minutos.
 // Previene replay attacks: un webhook capturado no puede ser
@@ -84,12 +84,15 @@ export async function POST(req: Request) {
   const detalle = await detRes.json();
 
   if (detalle.status === "approved") {
-    // external_reference contiene el pago.id (single) o pago.id,pago.id,... (bulk).
-    // Idempotente: reaplicar el update con "IN" es seguro si el pago ya está PAGADO.
+    // external_reference contiene refCuotas: pago.id (single) o
+    // pago.id,pago.id,... (bulk). La acreditación (idempotencia, verificación
+    // de monto, auditoría, cierre de candidatos) vive en `acreditarReferencia`
+    // — este handler solo valida firma y parsea el payload. Siempre 200 en
+    // flujos de negocio: una discrepancia o referencia desconocida no debe
+    // hacer reintentar a MP.
     const externalRef: string = String(detalle.external_reference ?? "");
-    const pagoIds = externalRef.split(",").map((s) => s.trim()).filter(Boolean);
 
-    if (pagoIds.length === 0) {
+    if (!externalRef) {
       console.error(
         "[conciliacion][mercadopago] pago approved sin external_reference",
         {
@@ -100,33 +103,13 @@ export async function POST(req: Request) {
       return new Response("OK");
     }
 
-    const { count } = await prisma.pago.updateMany({
-      where: { id: { in: pagoIds }, estado: { not: "PAGADO" } },
-      data: {
-        estado: "PAGADO",
-        metodo: "MERCADOPAGO",
-        ref_externa: String(mpPaymentId),
-        acreditado_en: new Date(),
-      },
+    await acreditarReferencia(parsearReferenciaExterna(externalRef), {
+      metodo: "MERCADOPAGO",
+      refPasarela: String(mpPaymentId),
+      montoInformado:
+        typeof detalle.transaction_amount === "number" ? detalle.transaction_amount : undefined,
+      origen: "MP",
     });
-
-    if (count === 0) {
-      // Ya pagado (idempotencia) o no encontrado. Solo loguear si no existe.
-      const existentes = await prisma.pago.count({ where: { id: { in: pagoIds } } });
-      if (existentes === 0) {
-        console.error(
-          "[conciliacion][mercadopago] pago approved sin pago local con ese id",
-          {
-            mpPaymentId: String(mpPaymentId),
-            pagoIds,
-            monto: detalle.transaction_amount ?? null,
-          }
-        );
-      }
-    } else {
-      revalidatePath("/portal/pagos");
-      revalidatePath("/admin/pagos");
-    }
   }
 
   return new Response("OK");

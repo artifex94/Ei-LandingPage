@@ -6,6 +6,7 @@ import { registrarAudit, registrarAuditTx } from "@/lib/audit";
 import { requireCapacidad } from "@/lib/auth/session";
 import { UUID_RE } from "@/lib/constants/validation";
 import { parsearExtractoCSV } from "@/lib/conciliacion-bancaria";
+import { cerrarCandidatosSuspensionPorPago } from "@/lib/pagos/cerrar-candidatos";
 
 /**
  * Persistencia de la conciliación bancaria (Fase 6 del plan maestro). El
@@ -99,6 +100,7 @@ export async function conciliarMovimientos(pares: ParConciliacion[]): Promise<Co
 
   let conciliados = 0;
   const omitidos: { movimiento_id: string; motivo: string }[] = [];
+  const cuentasAcreditadas = new Set<string>();
 
   for (const par of pares) {
     try {
@@ -141,6 +143,7 @@ export async function conciliarMovimientos(pares: ParConciliacion[]): Promise<Co
             metodo: "TRANSFERENCIA_BANCARIA",
             acreditado_en: movimiento.fecha,
             registrado_por: admin.nombre,
+            procesando_desde: null,
           },
         });
 
@@ -164,9 +167,23 @@ export async function conciliarMovimientos(pares: ParConciliacion[]): Promise<Co
         });
 
         conciliados++;
+        cuentasAcreditadas.add(pago.cuenta_id);
       });
     } catch {
       omitidos.push({ movimiento_id: par.movimiento_id, motivo: "Error al conciliar." });
+    }
+  }
+
+  // H4: cerrar candidatos de suspensión abiertos de las cuentas que quedaron
+  // al día con este lote. Best-effort: la tabla puede no existir (drift conocido).
+  if (cuentasAcreditadas.size > 0) {
+    try {
+      await cerrarCandidatosSuspensionPorPago(prisma, [...cuentasAcreditadas], {
+        admin_id: admin.id,
+        admin_nombre: admin.nombre,
+      });
+    } catch (err) {
+      console.warn("[conciliacion] no se pudieron cerrar candidatos de suspensión:", err);
     }
   }
 
