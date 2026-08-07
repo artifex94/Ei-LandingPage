@@ -78,3 +78,31 @@ export async function expandirRenglonesDePedido(
   );
   return expandirParaStock(items, recetas);
 }
+
+/**
+ * El camino INVERSO: qué kits llevan alguno de estos productos.
+ *
+ * `expandirRenglonesDePedido` sólo sabe ir de kit a componentes, que es lo que
+ * necesita el depósito. Pero un PEDIDO guarda el id de lo que el cliente eligió
+ * —el kit—, así que buscar pedidos "que retengan este sensor" mirando sus
+ * renglones no encuentra nada si el sensor entró adentro de un combo. Sin esta
+ * función, el barrido oportunista de `crearPedido` dejaba la reserva zombi de un
+ * kit congelando sensores hasta la corrida del cron DIARIO, que es exactamente
+ * lo que el barrido vino a eliminar.
+ *
+ * Devuelve sólo los kits (los ids que no integran ninguno no aparecen).
+ */
+export async function kitsQueContienen(
+  tx: TxStock,
+  componenteIds: string[],
+): Promise<string[]> {
+  const ids = [...new Set(componenteIds)];
+  if (ids.length === 0) return [];
+
+  const filas = await tx.productoComponente.findMany({
+    where: { componente_id: { in: ids } },
+    select: { kit_id: true },
+    distinct: ["kit_id"],
+  });
+  return filas.map((f) => f.kit_id);
+}
