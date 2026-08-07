@@ -41,7 +41,10 @@
 import { readFileSync } from "node:fs";
 import * as XLSX from "xlsx";
 import { prisma } from "@/lib/prisma/client";
-import { tarifaEstandarVigente } from "@/lib/servicios/catalogo";
+import { tarifaEstandarVigente, cargarCatalogo, contratacionesVigentes } from "@/lib/servicios/catalogo";
+// Aliaseado: `cargarPadron` tiene un acumulador local llamado `importeMensual`
+// que si no lo tapa.
+import { conceptosDeCuenta, importeMensual as importeDeConceptos } from "@/lib/tarifario";
 import {
   agruparPorContacto,
   filasDeAbono,
@@ -161,6 +164,12 @@ function leerConsolidado(ruta: string): { hoja: string; filas: FilaTreinta[]; de
 
 // ── Padrón del portal ────────────────────────────────────────────────────────
 
+/** Lo que el portal EMITIÓ de verdad para el período, leído de `pagos`. */
+interface CuotasEmitidas {
+  cuotas: number;
+  importe: number;
+}
+
 interface PadronPortal {
   /** Clientes reales: los que tienen alguna cuenta con ref de SoftGuard. */
   titulares: TitularBase[];
@@ -174,6 +183,10 @@ interface PadronPortal {
   todos: TitularBase[];
   totalCuentas: number;
   importeMensual: number;
+  /** Padrón + fuera del padrón: es lo comparable contra las cuotas emitidas. */
+  importeMensualTodos: number;
+  /** Cuentas vivas que NO están ACTIVA — el cierre mensual no las cobra. */
+  noActivas: number;
   cuentasFueraDelPadron: number;
   importeFueraDelPadron: number;
   porEstado: Map<string, number>;
@@ -182,7 +195,7 @@ interface PadronPortal {
   precios: DistribucionPrecios;
 }
 
-async function cargarPadron(tarifaEstandar: number): Promise<PadronPortal> {
+async function cargarPadron(tarifaEstandar: number, al: Date): Promise<PadronPortal> {
   const perfiles = await prisma.perfil.findMany({
     where: { rol: "CLIENTE", cuentas: { some: { estado: { not: "BAJA_DEFINITIVA" } } } },
     select: {
@@ -191,12 +204,34 @@ async function cargarPadron(tarifaEstandar: number): Promise<PadronPortal> {
       telefono: true,
       cuentas: {
         where: { estado: { not: "BAJA_DEFINITIVA" } },
-        select: { softguard_ref: true, estado: true, costo_mensual: true },
+        select: { id: true, softguard_ref: true, estado: true, costo_mensual: true },
         orderBy: { softguard_ref: "asc" },
       },
     },
     orderBy: { nombre: "asc" },
   });
+
+  // El importe del portal se calcula con LA MISMA función que usa el cierre
+  // mensual, no con `costo_mensual`. Ese campo quedó como override legacy y hoy
+  // dice $15.000 en 184 cuentas a las que la contratación de ABONO_BASE les
+  // cobra $20.000: leerlo directo subestimaba el padrón en ~$920.000 e invertía
+  // el signo de la brecha contra Treinta.
+  const idsCuenta = perfiles.flatMap((p) => p.cuentas.map((c) => c.id));
+  const [catalogo, contratacionesPorCuenta] = await Promise.all([
+    cargarCatalogo(),
+    contratacionesVigentes(idsCuenta, al),
+  ]);
+
+  const importeDeCuenta = (cuenta: { id: string; costo_mensual: unknown }) =>
+    importeDeConceptos(
+      conceptosDeCuenta({
+        costoMensual: cuenta.costo_mensual === null ? null : Number(cuenta.costo_mensual),
+        contrataciones: contratacionesPorCuenta.get(cuenta.id) ?? [],
+        catalogo,
+        tarifaEstandar,
+        al,
+      }),
+    );
 
   const titulares: TitularBase[] = [];
   const fueraDelPadron: TitularBase[] = [];
@@ -213,9 +248,7 @@ async function cargarPadron(tarifaEstandar: number): Promise<PadronPortal> {
     let importe = 0;
 
     for (const cuenta of perfil.cuentas) {
-      // Prisma Decimal → number explícito.
-      const costo = cuenta.costo_mensual === null ? null : Number(cuenta.costo_mensual);
-      importe += costo ?? tarifaEstandar;
+      importe += importeDeCuenta(cuenta);
     }
 
     const titular: TitularBase = {
@@ -257,11 +290,33 @@ async function cargarPadron(tarifaEstandar: number): Promise<PadronPortal> {
     todos,
     totalCuentas,
     importeMensual,
+    importeMensualTodos: importeMensual + importeFueraDelPadron,
+    noActivas: perfiles.reduce(
+      (acc, p) => acc + p.cuentas.filter((c) => c.estado !== "ACTIVA").length,
+      0,
+    ),
     cuentasFueraDelPadron,
     importeFueraDelPadron,
     porEstado,
     importePorTitular,
     precios: distribuirPrecios(cuentasConPrecio),
+  };
+}
+
+/**
+ * Cuotas que el portal emitió para el período. Es el contraste independiente
+ * del cálculo: si `conceptosDeCuenta` y lo emitido no coinciden, el informe lo
+ * dice en vez de elegir un número y presentarlo como verdad.
+ */
+async function cargarCuotasEmitidas(periodo: PeriodoAuditoria): Promise<CuotasEmitidas | null> {
+  const filas = await prisma.pago.findMany({
+    where: { mes: periodo.mes, anio: periodo.anio },
+    select: { importe: true },
+  });
+  if (filas.length === 0) return null;
+  return {
+    cuotas: filas.length,
+    importe: filas.reduce((acc, p) => acc + Number(p.importe), 0),
   };
 }
 
@@ -320,7 +375,7 @@ function seccionArchivo(
   }
 }
 
-function seccionBase(padron: PadronPortal, tarifaEstandar: number) {
+function seccionBase(padron: PadronPortal, tarifaEstandar: number, emitido: CuotasEmitidas | null) {
   titulo(2, "Resumen de la base del portal");
   console.log(`  Titulares CLIENTE del padrón  : ${padron.titulares.length}`);
   console.log(`  Cuentas del padrón, sin bajas : ${padron.totalCuentas}`);
@@ -328,6 +383,34 @@ function seccionBase(padron: PadronPortal, tarifaEstandar: number) {
     console.log(`    · ${estado.padEnd(26)}: ${cantidad}`);
   }
   console.log(`  Importe mensual del padrón    : ${pesos(padron.importeMensual)}`);
+
+  // Contraste contra lo que el portal EMITIÓ de verdad para el período. Si los
+  // dos números no coinciden, uno de los dos miente y hay que averiguar cuál
+  // antes de usar este informe para decidir bajas.
+  if (emitido) {
+    const cuentasTotales = padron.totalCuentas + padron.cuentasFueraDelPadron;
+    const deltaCuentas = cuentasTotales - emitido.cuotas;
+    const deltaImporte = Math.round(padron.importeMensualTodos - emitido.importe);
+    console.log(`  Cuotas emitidas del período   : ${emitido.cuotas} · ${pesos(emitido.importe)}`);
+    if (deltaCuentas === 0 && deltaImporte === 0) {
+      console.log("  Control cálculo vs emitido    : ✓ coinciden");
+    } else {
+      // El cierre mensual sólo emite cuotas de cuentas ACTIVA. Una cuenta
+      // suspendida o en mantenimiento existe en el padrón y no se cobra: si
+      // Treinta igual le factura, eso es SUBFACTURACIÓN y hay que verla.
+      const noCobradas = padron.noActivas;
+      console.log(
+        `  Control cálculo vs emitido    : ${deltaCuentas} cuenta(s) y ${pesos(Math.abs(deltaImporte))} sin emitir`,
+      );
+      console.log(
+        noCobradas > 0
+          ? `    Causa esperada: ${noCobradas} cuenta(s) del padrón no están ACTIVA y el cierre no las cobra.`
+          : "    Sin causa evidente: el cierre del período pudo no haber corrido para todas las cuentas.",
+      );
+    }
+  } else {
+    console.log("  Cuotas emitidas del período   : (todavía no se generaron)");
+  }
   console.log(
     `  Cuentas sin precio propio     : ${padron.precios.sinPrecioPropio} (se les imputa la tarifa estándar ${pesos(tarifaEstandar)})`,
   );
@@ -676,8 +759,13 @@ async function main() {
   const sueltas = filasNoAbono(filas, periodo);
   const contactos = agruparPorContacto(filas, periodo);
 
-  const tarifaEstandar = await tarifaEstandarVigente(new Date());
-  const padron = await cargarPadron(tarifaEstandar);
+  // Todo lo que decide plata se resuelve al PRIMER día del período auditado,
+  // igual que en `ejecutarCierreMensual`. Con `new Date()` el mismo export daba
+  // informes distintos según el día en que se corriera.
+  const alPeriodo = new Date(periodo.anio, periodo.mes - 1, 1);
+  const tarifaEstandar = await tarifaEstandarVigente(alPeriodo);
+  const padron = await cargarPadron(tarifaEstandar, alPeriodo);
+  const emitido = await cargarCuotasEmitidas(periodo);
   const propuestas = proponerVinculos(contactos, padron.todos);
 
   const brecha = reconciliarBrecha(padron.titulares, propuestas);
@@ -692,7 +780,7 @@ async function main() {
   console.log(`  Fuente  : export de DEUDAS de Treinta — el que ya pagó no figura`);
 
   seccionArchivo(ruta, hoja, filas, descartadas, periodo, abono, sueltas, contactos);
-  seccionBase(padron, tarifaEstandar);
+  seccionBase(padron, tarifaEstandar, emitido);
   seccionBrecha(padron, brecha, importeTreinta);
   seccionMatcheo(propuestas);
   seccionDiferencias(propuestas);
