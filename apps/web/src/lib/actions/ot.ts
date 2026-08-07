@@ -13,6 +13,7 @@ import { registrarAuditTx } from "@/lib/audit";
 import { construirDatosOTDesdeSolicitud, type OverridesOT } from "@/lib/ot-desde-solicitud";
 import { evaluarConflictosAgenda } from "@/lib/agenda-conflictos";
 import { validarCantidadMaterial, validarCierreOT } from "@/lib/ot-materiales";
+import { conciliarStockDeOT, type ResumenConsumoOT } from "@/lib/ot-consumo-stock";
 import type { Perfil } from "@/generated/prisma/client";
 
 const MESES_ES = ["enero","febrero","marzo","abril","mayo","junio","julio","agosto","septiembre","octubre","noviembre","diciembre"];
@@ -379,10 +380,39 @@ export async function cambiarEstadoOT(
     if (motivoTrimmed) updateData.motivo_no_firma = motivoTrimmed;
   }
 
-  const ot = await prisma.ordenTrabajo.update({
-    where: { id: ot_id },
-    data: updateData,
-  });
+  // Al COMPLETAR, el cambio de estado y el descuento del depósito son UN solo
+  // hecho: la mercadería que el técnico cargó ya salió del estante. Si el
+  // movimiento quedara escrito y el cierre no (o al revés), el inventario y la
+  // orden contarían historias distintas. Por eso van en la misma transacción —
+  // el resto de las transiciones no toca stock y sigue con un update suelto.
+  //
+  // `conciliarStockDeOT` NUNCA lanza: si falta stock descuenta lo que hay y
+  // registra el faltante. El cierre de una orden no se bloquea por inventario.
+  //
+  // COMPLETADA → CANCELADA (lo único que un ADMIN puede hacer desde acá) NO
+  // devuelve el stock a propósito: el material quedó instalado en la casa del
+  // cliente y el estado administrativo de la orden no lo trae de vuelta.
+  // Devolverlo crearía unidades fantasma en el depósito. Si además hubo que
+  // retirarlo, eso es un INGRESO del depósito, con su motivo y su fila de
+  // kardex — un hecho nuevo, no la anulación de uno viejo.
+  const { ot, consumo } =
+    nuevo_estado === "COMPLETADA"
+      ? await prisma.$transaction(async (tx) => {
+          const actualizada = await tx.ordenTrabajo.update({
+            where: { id: ot_id },
+            data: updateData,
+          });
+          const resumen: ResumenConsumoOT = await conciliarStockDeOT(tx, {
+            otId: ot_id,
+            otNumero: actualizada.numero,
+            actor: { id: usuario.id, nombre: usuario.nombre ?? "Usuario" },
+          });
+          return { ot: actualizada, consumo: resumen };
+        })
+      : {
+          ot: await prisma.ordenTrabajo.update({ where: { id: ot_id }, data: updateData }),
+          consumo: null,
+        };
 
   // Al completar: actualizar km del vehículo si se informó
   if (nuevo_estado === "COMPLETADA" && extra?.km_final) {
@@ -401,13 +431,24 @@ export async function cambiarEstadoOT(
     }
   }
 
+  // El consumo de depósito queda resumido en el audit del cambio de estado: es
+  // contabilidad interna y el detalle fino ya está en el kardex de cada
+  // producto (los faltantes, además, en sus propias filas STOCK_INSUFICIENTE_OT).
   await registrarAudit({
     admin_id:     usuario.id,
     admin_nombre: usuario.nombre ?? "Usuario",
     accion:       "OT_CAMBIAR_ESTADO",
     entidad:      "orden_trabajo",
     entidad_id:   ot_id,
-    detalle:      { ...extra },
+    detalle: {
+      ...extra,
+      ...(consumo
+        ? {
+            stock_movido: consumo.movimientos.length,
+            stock_faltantes: consumo.faltantes.length,
+          }
+        : {}),
+    },
     state_transition: { prior_state: otAntes.estado, new_state: nuevo_estado },
   });
 
@@ -587,6 +628,40 @@ export async function actualizarOT(
 
 // ── Materiales desde catálogo (técnico o admin) — Fase 9 ─────────────────────
 // Complementa (no reemplaza) el textarea legacy `materiales_usados`.
+//
+// Tocar materiales DESPUÉS de completar la OT está PERMITIDO a propósito: el
+// técnico se olvidó de una línea, o cargó una de más, y se da cuenta al minuto
+// de cerrar. Prohibirlo lo obligaría a llamar a la oficina por una corrección
+// de dos toques. Lo que no se puede permitir es que el depósito quede
+// mintiendo, así que cada alta y cada baja sobre una OT ya cerrada vuelve a
+// pasar por `conciliarStockDeOT`: si falta descontar, descuenta; si se
+// descontó de más, devuelve. La función es idempotente y calcula contra el
+// kardex, así que llamarla de nuevo nunca duplica un movimiento.
+
+/**
+ * Deja el depósito al día si la OT ya está cerrada. En cualquier otro estado no
+ * hace nada: el consumo se registra recién al completar, porque hasta entonces
+ * los materiales todavía se están editando y la mercadería está en la camioneta.
+ */
+async function conciliarSiEstaCerrada(
+  ot_id: string,
+  usuario: Perfil,
+): Promise<void> {
+  const ot = await prisma.ordenTrabajo.findUnique({
+    where: { id: ot_id },
+    select: { estado: true, numero: true },
+  });
+  if (ot?.estado !== "COMPLETADA") return;
+
+  await prisma.$transaction((tx) =>
+    conciliarStockDeOT(tx, {
+      otId: ot_id,
+      otNumero: ot.numero,
+      actor: { id: usuario.id, nombre: usuario.nombre ?? "Usuario" },
+    }),
+  );
+  revalidatePath("/admin/productos");
+}
 
 export async function agregarMaterialOT(ot_id: string, material_id: string, cantidad: number) {
   if (!UUID_RE.test(ot_id)) throw new Error("ID de OT inválido.");
@@ -613,6 +688,8 @@ export async function agregarMaterialOT(ot_id: string, material_id: string, cant
     include: { material: true },
   });
 
+  await conciliarSiEstaCerrada(ot_id, usuario);
+
   revalidatePath(`/tecnico/ot/${ot_id}`);
   revalidatePath(`/admin/ot/${ot_id}`);
   return registro;
@@ -632,6 +709,8 @@ export async function quitarMaterialOT(id: string) {
   await verificarOwnershipOT(registro.ot_id, usuario);
 
   await prisma.materialUsadoOT.delete({ where: { id } });
+
+  await conciliarSiEstaCerrada(registro.ot_id, usuario);
 
   revalidatePath(`/tecnico/ot/${registro.ot_id}`);
   revalidatePath(`/admin/ot/${registro.ot_id}`);
