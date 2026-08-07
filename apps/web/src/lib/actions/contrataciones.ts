@@ -80,6 +80,25 @@ function mensajeDeErrorDeBase(err: unknown, nombreServicio: string): string {
   return "No se pudo registrar la contratación. Volvé a intentar en un momento.";
 }
 
+/**
+ * ¿Esta contratación se activaría sumando $0 sin que nadie lo note?
+ *
+ * Pasa cuando el servicio es facturable pero no tiene precio de lista a la fecha
+ * en que arranca ni precio pactado: `conceptosDeCuenta` emite el concepto con
+ * `precio_unit = 0` y sufijo "(a cotizar)", y el PagoItem y el FacturaItem salen
+ * en $0 mes a mes. Los NO facturables (incluidos/promocionales) valen $0 a
+ * propósito y no entran acá.
+ */
+function esSinPrecio(
+  catalogo: Awaited<ReturnType<typeof cargarCatalogo>>,
+  servicioCodigo: string,
+  precioLista: number | null,
+  precioPactado: number | null,
+): boolean {
+  if (precioLista !== null || precioPactado !== null) return false;
+  return catalogo.get(servicioCodigo)?.facturable !== false;
+}
+
 // ── Contexto compartido del alta ────────────────────────────────────────────
 
 type ContextoAlta =
@@ -200,6 +219,16 @@ export const contratarServicio = accionAdmin(
 
     const validacion = validarContratacion(nueva, contexto.vigentes, contexto.catalogo);
     if (!validacion.ok) return { error: validacion.error };
+
+    // Misma regla de plata que `confirmarContratacion`: sin precio de lista a la
+    // fecha de alta y sin precio pactado, la contratación queda ACTIVA sumando
+    // $0 todos los meses y nadie se entera. El `required` del formulario no
+    // protege un submit sin validación ni un POST directo a la server action.
+    if (esSinPrecio(contexto.catalogo, contexto.servicio.codigo, contexto.precioLista, input.data.precio_pactado)) {
+      return {
+        error: `${contexto.servicio.nombre} se cotiza caso por caso: cargá el precio pactado para poder contratarlo.`,
+      };
+    }
 
     try {
       const creada = await prisma.cuentaServicio.create({
@@ -441,7 +470,7 @@ export const confirmarContratacion = accionAdmin(
       input.data.precio_pactado ??
       (contratacion.precio_pactado === null ? null : Number(contratacion.precio_pactado));
 
-    if (precioLista === null && precioFinal === null) {
+    if (esSinPrecio(catalogo, contratacion.servicio.codigo, precioLista, precioFinal)) {
       return { error: `${contratacion.servicio.nombre} se cotiza caso por caso: cargá el precio pactado para confirmarla.` };
     }
 
