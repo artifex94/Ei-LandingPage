@@ -9,6 +9,8 @@ import { requireAdmin } from "@/lib/actions/auth";
 import { requireCapacidad } from "@/lib/auth/session";
 import { UUID_RE } from "@/lib/constants/validation";
 import { cerrarCandidatosSuspensionPorPago } from "@/lib/pagos/cerrar-candidatos";
+import { limpiarDesgloseDesactualizado } from "@/lib/pagos/desglose";
+import { cerrarContratacionesDeCuenta } from "@/lib/servicios/catalogo";
 
 const CATEGORIAS = ["ALARMA_MONITOREO", "DOMOTICA", "CAMARA_CCTV", "ANTENA_STARLINK", "OTRO"] as const;
 const ESTADOS_CUENTA = ["ACTIVA", "SUSPENDIDA_PAGO", "EN_MANTENIMIENTO", "BAJA_DEFINITIVA"] as const;
@@ -76,6 +78,15 @@ export async function actualizarCuenta(
 
   await prisma.cuenta.update({ where: { id }, data: updateData });
 
+  // Baja definitiva: se cierran las contrataciones del catálogo que quedaban
+  // abiertas en esta cuenta. Si no, dejan de facturarse en silencio (el cron
+  // sólo recorre cuentas ACTIVA) y siguen bloqueando el alta del mismo
+  // servicio en otra cuenta del titular.
+  let contratacionesCerradas = 0;
+  if (data.estado === "BAJA_DEFINITIVA" && cuentaAntes?.estado !== "BAJA_DEFINITIVA") {
+    contratacionesCerradas = await cerrarContratacionesDeCuenta(id, new Date());
+  }
+
   await registrarAudit({
     admin_id: admin.id,
     admin_nombre: admin.nombre,
@@ -94,6 +105,7 @@ export async function actualizarCuenta(
         costo_mensual: data.costo_mensual,
       },
       ...(motivo_baja ? { motivo_baja } : {}),
+      ...(contratacionesCerradas > 0 ? { contrataciones_cerradas: contratacionesCerradas } : {}),
     },
   });
 
@@ -191,7 +203,7 @@ export async function registrarPagoManual(
 
   const { cuenta_id, mes, anio, importe, metodo } = parsed.data;
 
-  await prisma.pago.upsert({
+  const pago = await prisma.pago.upsert({
     where: { cuenta_id_mes_anio: { cuenta_id, mes, anio } },
     create: {
       cuenta_id,
@@ -210,7 +222,12 @@ export async function registrarPagoManual(
       acreditado_en: new Date(),
       registrado_por: admin.nombre,
     },
+    select: { id: true },
   });
+
+  // El upsert puede haber pisado el importe que calculó el cierre mensual: si
+  // el desglose ya no lo explica, se borra en vez de mentirle al cliente.
+  await limpiarDesgloseDesactualizado(pago.id, importe);
 
   await registrarAudit({
     admin_id: admin.id,

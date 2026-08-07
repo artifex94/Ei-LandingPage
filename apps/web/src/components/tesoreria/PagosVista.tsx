@@ -6,7 +6,8 @@ import { DiasProcesandoBadge } from "@/components/admin/DiasProcesandoBadge";
 import { TutorialContextual } from "@/components/admin/TutorialContextual";
 import { DataTable, type Column } from "@/components/ui/DataTable";
 import { METODO_LABEL as METODO_LABELS } from "@/lib/constants/payment";
-import { TARIFA_FALLBACK_PESOS, DIAS_VENCE_AVISO_TRANSFERENCIA } from "@/lib/constants/billing";
+import { DIAS_VENCE_AVISO_TRANSFERENCIA } from "@/lib/constants/billing";
+import { tarifaEstandarVigente } from "@/lib/servicios/catalogo";
 import { diasEnProcesando } from "@/lib/pagos/reversion-procesando";
 import { getParam } from "@/lib/parametros";
 import { configDe, type AudienciaTesoreria } from "./audiencia";
@@ -82,7 +83,7 @@ export async function PagosVista({
     cuenta: { select: { descripcion: true, perfil: { select: { nombre: true } } } },
   } as const;
 
-  const [transferenciasPendientes, pagos, cuentasSinPago, tarifaRow, diasLimiteProcesando] = await Promise.all([
+  const [transferenciasPendientes, pagos, cuentasSinPago, tarifaVigente, diasLimiteProcesando] = await Promise.all([
     // A verificar por un humano — siempre visibles, sin filtrar por mes. Además
     // de las transferencias bancarias avisadas, entran los pagos que un webhook
     // dejó PROCESANDO por discrepancia de monto (metodo MERCADOPAGO o null). Se
@@ -118,13 +119,12 @@ export async function PagosVista({
       orderBy: { descripcion: "asc" },
       take: 500,
     }),
-    // Tarifa vigente: fallback de importe para cuentas sin costo_mensual propio
-    // (mismo criterio que el cierre mensual al crear los pagos del mes).
-    prisma.tarifaHistorico.findFirst({ orderBy: { vigente_desde: "desc" } }),
+    // Tarifa vigente: fallback de importe para cuentas sin costo_mensual propio.
+    // Se resuelve con la MISMA función que el cierre mensual (catálogo +
+    // `tarifas_historico`), no leyendo una de las dos fuentes a mano.
+    tarifaEstandarVigente(ahora),
     getParam("DIAS_VENCE_AVISO_TRANSFERENCIA", DIAS_VENCE_AVISO_TRANSFERENCIA),
   ]);
-
-  const tarifaVigente = Number(tarifaRow?.monto ?? TARIFA_FALLBACK_PESOS);
 
   const totalCobrado = pagos
     .filter((p) => p.estado === "PAGADO")

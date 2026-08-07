@@ -13,6 +13,7 @@ import { UUID_RE } from "@/lib/constants/validation";
 import { BotonEnviarWhatsApp } from "@/components/admin/BotonEnviarWhatsApp";
 import { motivosDeCobranza, motivosGenerales, agruparPagosPorCuenta, UMBRAL_MORA } from "@/lib/mensajeria-motivos";
 import { getParam } from "@/lib/parametros";
+import { tarifaEstandarVigente } from "@/lib/servicios/catalogo";
 
 const getClientePerfil = cache(async (id: string) => {
   return prisma.perfil.findUnique({
@@ -82,9 +83,11 @@ export default async function ClienteDetallePage({
 }) {
   const { id } = await params;
   if (!UUID_RE.test(id)) notFound();
-  const [perfil, tarifaActual, umbralMora] = await Promise.all([
+  // Tarifa efectiva (catálogo + `tarifas_historico`), la misma que usa el
+  // cierre mensual: es el importe que precarga el alta de pago manual.
+  const [perfil, tarifaEstandar, umbralMora] = await Promise.all([
     getClientePerfil(id),
-    prisma.tarifaHistorico.findFirst({ orderBy: { vigente_desde: "desc" }, select: { monto: true } }),
+    tarifaEstandarVigente(new Date()),
     getParam("UMBRAL_MORA", UMBRAL_MORA),
   ]);
 
@@ -92,7 +95,6 @@ export default async function ClienteDetallePage({
 
   const anio = new Date().getFullYear();
   const mes = new Date().getMonth() + 1;
-  const tarifaEstandar = Number(tarifaActual?.monto ?? 0);
 
   // Motivos de WhatsApp sobre la deuda COMPLETA del cliente (todas sus cuentas, cualquier
   // año) + pagos acreditados recientemente — no el subconjunto del año corriente que

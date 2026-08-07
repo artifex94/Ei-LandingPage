@@ -33,6 +33,7 @@ enum CategoriaCuenta {
   DOMOTICA
   CAMARA_CCTV
   ANTENA_STARLINK
+  APP_SMARTPANICS // cliente "solo app": contrata SmartPanics sin instalación física
   OTRO
 }
 
@@ -166,14 +167,14 @@ enum EstadoOT {
 // ── Fase 2: Facturación ───────────────────────────────────────
 
 enum TipoComprobante {
-  FACTURA_C        // COD. 011 — monotributista (único tipo vigente)
+  FACTURA_C // COD. 011 — monotributista (único tipo vigente)
   NOTA_CREDITO_C
 }
 
 enum EstadoFactura {
-  BORRADOR          // generado por el cron, pendiente de emitir en ARCA
-  EMITIDA_MANUAL    // Ramiro emitió en ARCA y subió el PDF
-  EMITIDA_WSFE      // emitida con CAE desde el portal (Fase 5)
+  BORRADOR // generado por el cron, pendiente de emitir en ARCA
+  EMITIDA_MANUAL // Ramiro emitió en ARCA y subió el PDF
+  EMITIDA_WSFE // emitida con CAE desde el portal (Fase 5)
   ANULADA
 }
 
@@ -251,64 +252,65 @@ model Perfil {
   empleado           Empleado?
   facturas           Factura[]
   ordenes_trabajo    OrdenTrabajo[]
-  tareas_asignadas   TareaAgendada[]      @relation("TareasTecnico")
+  tareas_asignadas   TareaAgendada[]         @relation("TareasTecnico")
   disponibilidad     DisponibilidadTecnico[] @relation("DisponibilidadTecnico")
   tickets_feedback   TicketFeedback[]
 
   // ── Fase 2: datos fiscales del receptor ──────────────────────
-  cuit               String?              // CUIT del titular (para Factura C)
-  condicion_iva      CondicionIVA?        // condición del receptor
-  razon_social       String?              // razón social si difiere del nombre
-  requiere_factura   Boolean @default(false) // false = solo recibo; true = emitir Factura C en ARCA
+  cuit             String? // CUIT del titular (para Factura C)
+  condicion_iva    CondicionIVA? // condición del receptor
+  razon_social     String? // razón social si difiere del nombre
+  requiere_factura Boolean       @default(false) // false = solo recibo; true = emitir Factura C en ARCA
 
   @@map("perfiles")
 }
 
 model Cuenta {
-  id              String          @id @default(uuid())
-  softguard_ref   String          @unique
-  iid_softguard   Int?            // id interno de la cuenta en la central (rec_iidcuenta); lo backfillea el sync de eventos. Necesario para traer los contactos de aviso (Telefonos).
-  perfil_id       String
-  perfil          Perfil          @relation(fields: [perfil_id], references: [id])
-  descripcion     String
-  categoria       CategoriaCuenta
-  estado          EstadoCuenta    @default(ACTIVA)
-  costo_mensual   Decimal?        @db.Decimal(10, 2)  // null = usa tarifa estándar vigente
-  zona_geografica String?
-  notas_tecnicas  String?
-  calle           String?
-  localidad       String?
-  provincia       String?
-  codigo_postal   String?
+  id                     String          @id @default(uuid())
+  softguard_ref          String          @unique
+  iid_softguard          Int? // id interno de la cuenta en la central (rec_iidcuenta); lo backfillea el sync de eventos. Necesario para traer los contactos de aviso (Telefonos).
+  perfil_id              String
+  perfil                 Perfil          @relation(fields: [perfil_id], references: [id])
+  descripcion            String
+  categoria              CategoriaCuenta
+  estado                 EstadoCuenta    @default(ACTIVA)
+  costo_mensual          Decimal?        @db.Decimal(10, 2) // null = usa tarifa estándar vigente
+  zona_geografica        String?
+  notas_tecnicas         String?
+  calle                  String?
+  localidad              String?
+  provincia              String?
+  codigo_postal          String?
   // Override de suspensión con TTL — Mejora C (PDF PRD §3.3)
-  override_activo        Boolean   @default(false)
+  override_activo        Boolean         @default(false)
   override_expira        DateTime?
   override_justificacion String?
 
   // ── Proyección SoftGuard (solo lectura; la llena el cron desde CuentaByDealer) ──
-  sg_situacion        String?   // "Habilitado"/"Inhabilitado" en la central
+  sg_situacion        String? // "Habilitado"/"Inhabilitado" en la central
   sg_en_fallo_tst     Boolean   @default(false) // panel sin reportar test periódico
   sg_fallo_tst_desde  DateTime?
   sg_ultimo_tst       DateTime? // último test recibido por la receptora
   sg_en_fallo_ac      Boolean   @default(false) // corte de alimentación AC
   sg_fallo_ac_desde   DateTime? // derivado por el sync (la central solo da el bool actual)
-  sg_ultimo_evento    String?   // código + descripción del último evento
+  sg_ultimo_evento    String? // código + descripción del último evento
   sg_ultimo_evento_at DateTime?
   sg_synced_at        DateTime? // última sincronización de esta proyección
 
-  created_at      DateTime        @default(now())
-  updated_at      DateTime        @updatedAt
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
 
-  sensores        Sensor[]
-  pagos           Pago[]
-  ordenes_trabajo OrdenTrabajo[]
-  solicitudes     SolicitudMantenimiento[]
-  tareas          TareaAgendada[]
-  eventos_alarma  EventoAlarma[]
-  camaras         CamaraCliente[]
-  notificaciones  NotificacionCliente[]
-  solicitudes_cambio SolicitudCambioInfo[]
+  sensores              Sensor[]
+  pagos                 Pago[]
+  ordenes_trabajo       OrdenTrabajo[]
+  solicitudes           SolicitudMantenimiento[]
+  tareas                TareaAgendada[]
+  eventos_alarma        EventoAlarma[]
+  camaras               CamaraCliente[]
+  notificaciones        NotificacionCliente[]
+  solicitudes_cambio    SolicitudCambioInfo[]
   candidatos_suspension CandidatoSuspension[]
+  servicios             CuentaServicio[]
 
   @@index([perfil_id])
   @@map("cuentas")
@@ -333,32 +335,36 @@ model Sensor {
 }
 
 model Pago {
-  id             String      @id @default(uuid())
-  cuenta_id      String
-  cuenta         Cuenta      @relation(fields: [cuenta_id], references: [id])
-  mes            Int
-  anio           Int
-  importe        Decimal     @db.Decimal(10, 2)
-  estado         EstadoPago  @default(PENDIENTE)
-  metodo         MetodoPago?
-  ref_externa    String?     @unique
-  acreditado_en  DateTime?
+  id               String      @id @default(uuid())
+  cuenta_id        String
+  cuenta           Cuenta      @relation(fields: [cuenta_id], references: [id])
+  mes              Int
+  anio             Int
+  importe          Decimal     @db.Decimal(10, 2)
+  estado           EstadoPago  @default(PENDIENTE)
+  metodo           MetodoPago?
+  ref_externa      String?     @unique
+  acreditado_en    DateTime?
   // Desde cuándo el pago está PROCESANDO (aviso de transferencia, intención de
   // Talo o discrepancia de monto de webhook). El barrido diario revierte los
   // que superan DIAS_VENCE_AVISO_TRANSFERENCIA, EXCEPTO las discrepancias de
   // MP (metodo MERCADOPAGO): ahí la plata ya fue capturada y solo las resuelve
   // un humano — ver src/lib/pagos/reversion-procesando.ts.
   procesando_desde DateTime?
-  registrado_por String?
-  created_at     DateTime    @default(now())
-  updated_at     DateTime    @updatedAt
+  registrado_por   String?
+  created_at       DateTime    @default(now())
+  updated_at       DateTime    @updatedAt
 
   factura_id         String?
-  factura            Factura? @relation(fields: [factura_id], references: [id])
-  imputado_softguard Boolean  @default(false)
+  factura            Factura?  @relation(fields: [factura_id], references: [id])
+  imputado_softguard Boolean   @default(false)
   imputado_en        DateTime?
 
   movimientos_bancarios MovimientoBancario[]
+  // Desglose del importe (un ítem por concepto contratado). Puede estar vacío
+  // en pagos previos al catálogo de servicios; cuando hay ítems, la suma de
+  // sus subtotales es igual a `importe`.
+  items                 PagoItem[]
 
   @@unique([cuenta_id, mes, anio])
   @@index([cuenta_id])
@@ -448,16 +454,16 @@ model CronRun {
 // (sha256 de fecha|importe|descripcion) — createMany + skipDuplicates evita
 // duplicar movimientos si el tesorero re-sube el mismo extracto.
 model MovimientoBancario {
-  id             String    @id @default(uuid())
-  hash           String    @unique
-  fecha          DateTime  @db.Date
-  importe        Decimal   @db.Decimal(10, 2)
-  descripcion    String
-  pago_id        String?
-  pago           Pago?     @relation(fields: [pago_id], references: [id])
-  conciliado_en  DateTime?
-  importado_en   DateTime  @default(now())
-  importado_por  String
+  id            String    @id @default(uuid())
+  hash          String    @unique
+  fecha         DateTime  @db.Date
+  importe       Decimal   @db.Decimal(10, 2)
+  descripcion   String
+  pago_id       String?
+  pago          Pago?     @relation(fields: [pago_id], references: [id])
+  conciliado_en DateTime?
+  importado_en  DateTime  @default(now())
+  importado_por String
 
   @@index([fecha])
   @@index([conciliado_en])
@@ -528,18 +534,18 @@ model AltaUsuario {
 }
 
 model AuditLog {
-  id           String   @id @default(uuid())
-  admin_id     String
-  admin_nombre String
-  accion       String
-  entidad      String
-  entidad_id   String
-  detalle      String?
+  id                String   @id @default(uuid())
+  admin_id          String
+  admin_nombre      String
+  accion            String
+  entidad           String
+  entidad_id        String
+  detalle           String?
   // Campos enriquecidos — Mejora B (PDF PRD §3.3)
-  source_ip_address String?  // IP del operador (trazabilidad forense)
-  state_transition  String?  // JSON: { prior_state, new_state }
-  justification     String?  // Requerido en overrides manuales
-  created_at   DateTime @default(now())
+  source_ip_address String? // IP del operador (trazabilidad forense)
+  state_transition  String? // JSON: { prior_state, new_state }
+  justification     String? // Requerido en overrides manuales
+  created_at        DateTime @default(now())
 
   @@index([entidad, entidad_id])
   @@index([admin_id])
@@ -551,9 +557,9 @@ model SolicitudCambioInfo {
   id           String           @id @default(uuid())
   perfil_id    String
   perfil       Perfil           @relation(fields: [perfil_id], references: [id])
-  cuenta_id    String?          // solo para campo "orden_avisos" (reordenar contactos de aviso de una cuenta)
+  cuenta_id    String? // solo para campo "orden_avisos" (reordenar contactos de aviso de una cuenta)
   cuenta       Cuenta?          @relation(fields: [cuenta_id], references: [id])
-  campo        String           // "nombre" | "telefono" | "email" | "orden_avisos"
+  campo        String // "nombre" | "telefono" | "email" | "orden_avisos"
   valor_actual String?
   valor_nuevo  String
   estado       EstadoCambioInfo @default(PENDIENTE)
@@ -574,41 +580,41 @@ model SolicitudCambioInfo {
 // ─────────────────────────────────────────────────────────────
 
 model Factura {
-  id                      String          @id @default(uuid())
-  numero_oficial          String?         @unique          // "00001-00000048" al emitir
-  tipo                    TipoComprobante @default(FACTURA_C)
-  perfil_id               String
-  perfil                  Perfil          @relation(fields: [perfil_id], references: [id])
+  id                     String          @id @default(uuid())
+  numero_oficial         String?         @unique // "00001-00000048" al emitir
+  tipo                   TipoComprobante @default(FACTURA_C)
+  perfil_id              String
+  perfil                 Perfil          @relation(fields: [perfil_id], references: [id])
   // Datos del emisor (snapshot al momento de emitir)
-  cuit_emisor             String          @default("20385573503")
-  razon_social_emisor     String          @default("ESCOBAR RAMIRO ANIBAL")
+  cuit_emisor            String          @default("20385573503")
+  razon_social_emisor    String          @default("ESCOBAR RAMIRO ANIBAL")
   // Datos del receptor (snapshot)
-  cuit_receptor           String?
-  razon_social_receptor   String?
-  domicilio_receptor      String?
-  condicion_iva_receptor  CondicionIVA    @default(RESPONSABLE_INSCRIPTO)
+  cuit_receptor          String?
+  razon_social_receptor  String?
+  domicilio_receptor     String?
+  condicion_iva_receptor CondicionIVA    @default(RESPONSABLE_INSCRIPTO)
   // Período facturado
-  periodo_desde           DateTime        @db.Date
-  periodo_hasta           DateTime        @db.Date
-  fecha_emision           DateTime?
-  fecha_vto_pago          DateTime?
+  periodo_desde          DateTime        @db.Date
+  periodo_hasta          DateTime        @db.Date
+  fecha_emision          DateTime?
+  fecha_vto_pago         DateTime?
   // Importes (monotributo: iva siempre 0, total = subtotal)
-  subtotal                Decimal         @db.Decimal(12, 2)
-  iva                     Decimal         @db.Decimal(12, 2) @default(0)
-  total                   Decimal         @db.Decimal(12, 2)
-  estado                  EstadoFactura   @default(BORRADOR)
+  subtotal               Decimal         @db.Decimal(12, 2)
+  iva                    Decimal         @default(0) @db.Decimal(12, 2)
+  total                  Decimal         @db.Decimal(12, 2)
+  estado                 EstadoFactura   @default(BORRADOR)
   // Datos post-emisión
-  cae                     String?
-  cae_vencimiento         DateTime?
-  pdf_url                 String?
-  arca_observaciones      String?
-  generada_por            String          // admin_id (o "system" si fue el cron)
-  emitida_por             String?         // admin_id que subió el PDF
-  created_at              DateTime        @default(now())
-  updated_at              DateTime        @updatedAt
+  cae                    String?
+  cae_vencimiento        DateTime?
+  pdf_url                String?
+  arca_observaciones     String?
+  generada_por           String // admin_id (o "system" si fue el cron)
+  emitida_por            String? // admin_id que subió el PDF
+  created_at             DateTime        @default(now())
+  updated_at             DateTime        @updatedAt
 
-  items  FacturaItem[]
-  pagos  Pago[]
+  items FacturaItem[]
+  pagos Pago[]
 
   @@index([perfil_id, periodo_desde])
   @@index([estado])
@@ -616,14 +622,20 @@ model Factura {
 }
 
 model FacturaItem {
-  id           String   @id @default(uuid())
-  factura_id   String
-  factura      Factura  @relation(fields: [factura_id], references: [id], onDelete: Cascade)
-  cuenta_id    String?
-  descripcion  String   @default("mantenimiento y servicio de alarma")
-  cantidad     Int      @default(1)
-  precio_unit  Decimal  @db.Decimal(10, 2)
-  subtotal     Decimal  @db.Decimal(10, 2)
+  id          String  @id @default(uuid())
+  factura_id  String
+  factura     Factura @relation(fields: [factura_id], references: [id], onDelete: Cascade)
+  cuenta_id   String?
+  descripcion String  @default("mantenimiento y servicio de alarma")
+  cantidad    Int     @default(1)
+  precio_unit Decimal @db.Decimal(10, 2)
+  subtotal    Decimal @db.Decimal(10, 2)
+  // Trazabilidad hacia el catálogo comercial. Columnas planas (sin relación),
+  // igual que `cuenta_id`: el ítem es un snapshot y nunca se re-resuelve.
+  // `servicio_id` queda en null en los ítems del abono legacy (cuentas sin
+  // contrataciones); `pedido_id` lo empieza a usar un PR posterior.
+  servicio_id String?
+  pedido_id   String?
 
   @@index([factura_id])
   @@map("factura_items")
@@ -642,7 +654,7 @@ model Empleado {
   puede_instalar   Boolean     @default(false)
   puede_facturar   Boolean     @default(false)
   activo           Boolean     @default(true)
-  color_calendario String?     // hex para distinguir en el calendario UI
+  color_calendario String? // hex para distinguir en el calendario UI
   created_at       DateTime    @default(now())
 
   turnos                Turno[]
@@ -664,7 +676,7 @@ model Turno {
   estado      EstadoTurno @default(PROGRAMADO)
   checkin_at  DateTime?
   checkout_at DateTime?
-  reemplaza_a String?     // turno_id del turno original que este cubre
+  reemplaza_a String? // turno_id del turno original que este cubre
   notas       String?
   created_at  DateTime    @default(now())
   updated_at  DateTime    @updatedAt
@@ -751,45 +763,45 @@ model ReservaVehiculo {
 }
 
 model OrdenTrabajo {
-  id                      String     @id @default(uuid())
-  numero                  Int        @unique @default(autoincrement())
+  id                      String    @id @default(uuid())
+  numero                  Int       @unique @default(autoincrement())
   cuenta_id               String?
-  cuenta                  Cuenta?    @relation(fields: [cuenta_id], references: [id])
+  cuenta                  Cuenta?   @relation(fields: [cuenta_id], references: [id])
   perfil_id               String?
-  perfil                  Perfil?    @relation(fields: [perfil_id], references: [id])
+  perfil                  Perfil?   @relation(fields: [perfil_id], references: [id])
   tipo                    TipoOT
   descripcion             String
-  prioridad               Prioridad  @default(MEDIA)
-  estado                  EstadoOT   @default(SOLICITADA)
+  prioridad               Prioridad @default(MEDIA)
+  estado                  EstadoOT  @default(SOLICITADA)
   tecnico_id              String?
-  tecnico                 Empleado?  @relation(fields: [tecnico_id], references: [id])
+  tecnico                 Empleado? @relation(fields: [tecnico_id], references: [id])
   fecha_visita            DateTime?
   hora_salida             DateTime?
   hora_llegada            DateTime?
   hora_fin                DateTime?
-  materiales_usados       String?    // JSON array
-  costo_estimado          Decimal?   @db.Decimal(10, 2)
-  costo_final             Decimal?   @db.Decimal(10, 2)
-  conformidad_firmada     Boolean    @default(false)
-  firma_cliente_url       String?    // canvas firmado por el cliente, subido a Storage
-  fotos_urls              String?    // JSON array de URLs
+  materiales_usados       String? // JSON array
+  costo_estimado          Decimal?  @db.Decimal(10, 2)
+  costo_final             Decimal?  @db.Decimal(10, 2)
+  conformidad_firmada     Boolean   @default(false)
+  firma_cliente_url       String? // canvas firmado por el cliente, subido a Storage
+  fotos_urls              String? // JSON array de URLs
   notas_admin             String?
   notas_tecnico           String?
-  motivo_no_firma         String?    // Fase 9: por qué se completó sin firma (AUSENTE | RECHAZO | OTRO + texto), cuando conformidad_firmada queda en false
-  st_softguard_numero     Int?       // espejo del Nº en SoftGuard ST si se promovió
-  gps_salida_lat          Decimal?   @db.Decimal(9, 6)
-  gps_salida_lng          Decimal?   @db.Decimal(9, 6)
-  gps_checkin_lat         Decimal?   @db.Decimal(9, 6)
-  gps_checkin_lng         Decimal?   @db.Decimal(9, 6)
-  gps_checkout_lat        Decimal?   @db.Decimal(9, 6)
-  gps_checkout_lng        Decimal?   @db.Decimal(9, 6)
-  satisfaccion_cliente    Int?       // 1..5
+  motivo_no_firma         String? // Fase 9: por qué se completó sin firma (AUSENTE | RECHAZO | OTRO + texto), cuando conformidad_firmada queda en false
+  st_softguard_numero     Int? // espejo del Nº en SoftGuard ST si se promovió
+  gps_salida_lat          Decimal?  @db.Decimal(9, 6)
+  gps_salida_lng          Decimal?  @db.Decimal(9, 6)
+  gps_checkin_lat         Decimal?  @db.Decimal(9, 6)
+  gps_checkin_lng         Decimal?  @db.Decimal(9, 6)
+  gps_checkout_lat        Decimal?  @db.Decimal(9, 6)
+  gps_checkout_lng        Decimal?  @db.Decimal(9, 6)
+  satisfaccion_cliente    Int? // 1..5
   satisfaccion_comentario String?
-  created_at              DateTime   @default(now())
-  updated_at              DateTime   @updatedAt
+  created_at              DateTime  @default(now())
+  updated_at              DateTime  @updatedAt
 
   reservas_vehiculo ReservaVehiculo[]
-  tarea             TareaAgendada?    @relation("OTTarea")
+  tarea             TareaAgendada?          @relation("OTTarea")
   solicitud         SolicitudMantenimiento? // back-relation Fase 2: solicitud que originó esta OT (si vino de una conversión)
   materiales        MaterialUsadoOT[] // Fase 9: catálogo tipado — complementa (no reemplaza) `materiales_usados`
 
@@ -1028,10 +1040,175 @@ model DisponibilidadTecnico {
   tecnico_id String
   tecnico    Perfil   @relation("DisponibilidadTecnico", fields: [tecnico_id], references: [id])
   fecha      DateTime @db.Date
-  desde      String   // "06:00" — HH:MM 24h
-  hasta      String   // "22:00" — HH:MM 24h (exclusivo)
+  desde      String // "06:00" — HH:MM 24h
+  hasta      String // "22:00" — HH:MM 24h (exclusivo)
 
   @@unique([tecnico_id, fecha, desde])
   @@index([tecnico_id, fecha])
   @@map("disponibilidad_tecnico")
+}
+
+// ─────────────────────────────────────────────────────────────
+// SERVICIOS CONTRATADOS — catálogo comercial y precio compuesto
+// ─────────────────────────────────────────────────────────────
+// Hasta acá el abono de una cuenta era un único número: `Cuenta.costo_mensual`
+// (null = tarifa estándar global de `TarifaHistorico`, con fallback
+// TARIFA_FALLBACK_PESOS). El modelo comercial nuevo suma addons sobre ese
+// abono base (SmartPanics base/full, expansión de dispositivos, módulos
+// configurables que opera SoftGuard) y eso no entra en un solo campo.
+//
+// Regla de ámbito: el abono base es POR CUENTA (cada instalación paga el
+// suyo), mientras que SmartPanics es POR TITULAR (un cliente con casa, chacra
+// y tres negocios administra TODAS sus cuentas desde UNA sola app). Las
+// contrataciones de ámbito TITULAR igual se registran contra una cuenta —la
+// "portadora", donde se cobra—; lo que cambia es la validación: la
+// exclusividad y los prerequisitos se evalúan mirando todas las cuentas del
+// titular, no solo la portadora.
+//
+// El bloque es ADITIVO y no cambia ningún importe por sí solo: mientras no
+// haya filas en `cuenta_servicios`, `conceptosDeCuenta` (src/lib/tarifario.ts)
+// devuelve el mismo concepto sintético de siempre y el sistema factura
+// exactamente igual que antes.
+
+enum TipoServicio {
+  ABONO_BASE // servicio y mantenimiento de la instalación (uno por cuenta)
+  ADDON // suma sobre el abono (expansión de dispositivos, etc.)
+  APP_MODULO // funcionalidad de la app SmartPanics o módulo operado por SoftGuard
+}
+
+enum AmbitoServicio {
+  CUENTA // se contrata y se cobra por instalación
+  TITULAR // se contrata una vez por cliente y cubre todas sus cuentas
+}
+
+enum EstadoContratacion {
+  SOLICITADA // pedida desde el portal, todavía sin confirmar por un admin
+  ACTIVA // vigente y facturable
+  CANCELADA // dada de baja (queda como historial, no se borra)
+}
+
+enum OrigenContratacion {
+  ADMIN // alta manual desde el back office
+  PORTAL // autogestión del cliente
+  MIGRACION // generada por el script de migración del modelo viejo
+}
+
+// Catálogo comercial. Una fila por producto vendible; el precio NO vive acá
+// (ver `ServicioPrecio`) para poder cambiar tarifas sin perder el historial.
+model Servicio {
+  id                 String         @id @default(uuid())
+  codigo             String         @unique // "ABONO_BASE", "SP_FULL", "SP_EXP_15", …
+  nombre             String
+  descripcion        String?
+  tipo               TipoServicio
+  ambito             AmbitoServicio @default(CUENTA)
+  // Dos servicios del mismo grupo no pueden estar vigentes a la vez: SP_BASE y
+  // SP_FULL comparten "SMARTPANICS" (o uno u otro, nunca los dos).
+  grupo_exclusivo    String?
+  // Prerequisito: código de otro servicio que debe estar vigente para poder
+  // contratar éste (SP_EXP_15 requiere SP_FULL).
+  requiere_codigo    String?
+  // false = incluido o promocional: se lista en el detalle del pago y de la
+  // factura, pero suma $0 al importe.
+  facturable         Boolean        @default(true)
+  contratable_online Boolean        @default(false)
+  permite_cantidad   Boolean        @default(false)
+  // JSON con límites y features para la ficha comercial (cantidad de
+  // dispositivos, funciones incluidas). String plano igual que
+  // `AuditLog.detalle`: no se consulta por contenido, solo se muestra.
+  metadata           String?
+  orden              Int            @default(0) // orden de presentación en la ficha
+  activo             Boolean        @default(true)
+  created_at         DateTime       @default(now())
+  updated_at         DateTime       @updatedAt
+
+  precios        ServicioPrecio[]
+  contrataciones CuentaServicio[]
+  items_pago     PagoItem[]
+
+  @@index([activo, tipo])
+  @@map("servicios")
+}
+
+// Historial de precios de lista, espejo de `TarifaHistorico` pero por servicio.
+// Un servicio SIN filas acá es "a cotizar" (SP_ACCESOS, SP_FLOTA): se
+// comercializa desde el portal pero el precio se acuerda caso por caso y se
+// guarda en `CuentaServicio.precio_pactado`.
+model ServicioPrecio {
+  id            String   @id @default(uuid())
+  servicio_id   String
+  servicio      Servicio @relation(fields: [servicio_id], references: [id], onDelete: Cascade)
+  monto         Decimal  @db.Decimal(10, 2)
+  vigente_desde DateTime @db.Date
+  creado_por    String
+  created_at    DateTime @default(now())
+
+  @@unique([servicio_id, vigente_desde])
+  @@index([servicio_id, vigente_desde])
+  @@map("servicio_precios")
+}
+
+// Contratación de un servicio. `cuenta_id` es la cuenta PORTADORA: la
+// instalación donde se cobra el concepto. Para servicios de ámbito CUENTA es
+// la cuenta que lo usa; para los de ámbito TITULAR es cualquiera de las
+// cuentas del cliente (SmartPanics se cobra una sola vez, en una sola).
+//
+// Regla de unicidad: "un servicio vigente por cuenta" — no se puede expresar
+// en Prisma porque necesita un índice único PARCIAL (`WHERE vigente_hasta IS
+// NULL AND estado <> 'CANCELADA'`), igual que pasa con `CandidatoSuspension`.
+// Se enforce a nivel de aplicación (`validarContratacion` en
+// src/lib/tarifario.ts) y se refuerza con el índice manual
+// `cuenta_servicios_vigente_key` — ver
+// prisma/sql-manual/2026-08-07_servicios-catalogo.sql.
+//
+// Ojo con el alcance: ese índice cubre (cuenta, servicio) y CUENTA las filas
+// SOLICITADA (su predicado es `estado <> 'CANCELADA'`, no `= 'ACTIVA'`). La
+// unicidad por TITULAR (SmartPanics es una app por cliente, no por
+// instalación) y la exclusividad por `grupo_exclusivo` cruzan a `cuentas` y no
+// son expresables como índice: las enforcea el trigger
+// `cuenta_servicios_valida_ambito_trg` del mismo archivo SQL.
+model CuentaServicio {
+  id             String             @id @default(uuid())
+  cuenta_id      String
+  cuenta         Cuenta             @relation(fields: [cuenta_id], references: [id], onDelete: Cascade)
+  servicio_id    String
+  servicio       Servicio           @relation(fields: [servicio_id], references: [id])
+  cantidad       Int                @default(1)
+  // null = usa el precio vigente del catálogo (mismo patrón que
+  // `Cuenta.costo_mensual` con la tarifa estándar). Con valor = precio pactado
+  // que pisa la lista (descuentos, servicios a cotizar).
+  precio_pactado Decimal?           @db.Decimal(10, 2)
+  estado         EstadoContratacion @default(ACTIVA)
+  origen         OrigenContratacion @default(ADMIN)
+  vigente_desde  DateTime           @db.Date
+  vigente_hasta  DateTime?          @db.Date // null = sigue vigente; con fecha, es exclusiva
+  solicitado_por String? // perfil_id del cliente que la pidió desde el portal
+  confirmado_por String? // admin_id que la aprobó
+  notas          String?
+  created_at     DateTime           @default(now())
+  updated_at     DateTime           @updatedAt
+
+  @@index([cuenta_id, vigente_hasta])
+  @@index([servicio_id])
+  @@index([estado])
+  @@map("cuenta_servicios")
+}
+
+// Desglose del importe de un pago: una fila por concepto facturado. Es un
+// SNAPSHOT — `descripcion` y `precio_unit` se congelan al crear el pago, así
+// un cambio de precio posterior no reescribe la historia. La suma de los
+// subtotales de un pago es igual a `Pago.importe`.
+model PagoItem {
+  id          String    @id @default(uuid())
+  pago_id     String
+  pago        Pago      @relation(fields: [pago_id], references: [id], onDelete: Cascade)
+  servicio_id String? // null en el ítem del abono legacy (cuenta sin contrataciones)
+  servicio    Servicio? @relation(fields: [servicio_id], references: [id])
+  descripcion String
+  cantidad    Int       @default(1)
+  precio_unit Decimal   @db.Decimal(10, 2)
+  subtotal    Decimal   @db.Decimal(10, 2)
+
+  @@index([pago_id])
+  @@map("pago_items")
 }
