@@ -37,6 +37,12 @@ export interface ConfigAudiencia {
    * alguna audiencia futura necesita apagarla.
    */
   mostrarTutorial: boolean;
+  /**
+   * El área monta una barra de navegación inferior fija en mobile (`AreaNav
+   * mobile`), así que todo elemento flotante anclado abajo tiene que subir para
+   * no quedar tapado. El panel admin usa sidebar/drawer, sin barra inferior.
+   */
+  navInferiorMobile: boolean;
 }
 
 export const CONFIG_AUDIENCIA: Record<AudienciaTesoreria, ConfigAudiencia> = {
@@ -48,6 +54,7 @@ export const CONFIG_AUDIENCIA: Record<AudienciaTesoreria, ConfigAudiencia> = {
     conciliacionHref: "/admin/conciliacion",
     facturacionHref: "/admin/facturacion",
     mostrarTutorial: true,
+    navInferiorMobile: false,
   },
   COBROS: {
     basePath: "/cobros",
@@ -58,6 +65,7 @@ export const CONFIG_AUDIENCIA: Record<AudienciaTesoreria, ConfigAudiencia> = {
     conciliacionHref: "/cobros/conciliacion",
     facturacionHref: null,
     mostrarTutorial: true,
+    navInferiorMobile: true,
   },
 };
 

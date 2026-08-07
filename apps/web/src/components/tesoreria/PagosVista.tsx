@@ -431,6 +431,7 @@ export async function PagosVista({
           section="pagos"
           titulo="Guía rápida — Pagos"
           steps={TUTORIAL_PAGOS}
+          sobreNavInferior={cfg.navInferiorMobile}
         />
       )}
     </section>

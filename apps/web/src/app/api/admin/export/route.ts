@@ -48,6 +48,8 @@ export async function GET(req: NextRequest) {
   const mes  = mesRaw;
   const anio = anioRaw;
 
+  const esAdmin = actor.rol === "ADMIN";
+
   let rows: Record<string, unknown>[] = [];
   let nombre = "";
 
@@ -125,17 +127,21 @@ export async function GET(req: NextRequest) {
       orderBy: { cuenta: { perfil: { nombre: "asc" } } },
     });
 
+    // El export de pagos incluye una fila por cuenta activa (el cierre mensual
+    // genera una cuota para todas), así que las columnas de contacto e
+    // identificación equivalen al padrón completo. Un agente de cobranza no ve
+    // ese dato en pantalla; tampoco lo baja en la planilla.
     rows = pagos.map((p) => ({
       Período: `${MESES[p.mes]} ${p.anio}`,
       Cliente: p.cuenta.perfil.nombre,
-      Teléfono: p.cuenta.perfil.telefono ?? "",
+      ...(esAdmin ? { Teléfono: p.cuenta.perfil.telefono ?? "" } : {}),
       Cuenta: p.cuenta.descripcion,
-      "Ref. Softguard": p.cuenta.softguard_ref,
+      ...(esAdmin ? { "Ref. Softguard": p.cuenta.softguard_ref } : {}),
       Estado: p.estado,
       Importe: Number(p.importe),
       Método: p.metodo ?? "",
       "Acreditado en": p.acreditado_en ? new Date(p.acreditado_en).toLocaleDateString("es-AR") : "",
-      "Registrado por": p.registrado_por ?? "",
+      ...(esAdmin ? { "Registrado por": p.registrado_por ?? "" } : {}),
     }));
     nombre = `pagos_${mes}_${anio}`;
   }
@@ -148,6 +154,11 @@ export async function GET(req: NextRequest) {
 
     const pagosVencidos = await prisma.pago.findMany({
       where: {
+        // Mismo universo que la pantalla de morosidad: los pagos de una cuenta
+        // dada de baja nunca se saldan ni se borran, así que sin este filtro la
+        // planilla arrastra ex-clientes para siempre y su total no coincide con
+        // el que muestra la vista.
+        cuenta: { estado: { not: "BAJA_DEFINITIVA" } },
         OR: [
           { estado: "VENCIDO" },
           {
@@ -166,6 +177,8 @@ export async function GET(req: NextRequest) {
       take: 10_000,
     });
 
+    // Acá el contacto SÍ va para las dos audiencias: son los morosos que el
+    // agente tiene que llamar, y ya los ve en pantalla con su botón de WhatsApp.
     rows = pagosVencidos.map((p) => ({
       Cliente: p.cuenta.perfil.nombre,
       Teléfono: p.cuenta.perfil.telefono ?? "",

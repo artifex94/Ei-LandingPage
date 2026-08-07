@@ -1,5 +1,7 @@
 import Link from "next/link";
+import { CheckCircle2 } from "lucide-react";
 import { prisma } from "@/lib/prisma/client";
+import { EmptyState } from "@/components/ui/EmptyState";
 import { getSesionReal } from "@/lib/auth/session";
 import { BotonEnviarWhatsApp } from "@/components/admin/BotonEnviarWhatsApp";
 import { ColaSuspensionHoy } from "@/components/admin/ColaSuspensionHoy";
@@ -123,7 +125,13 @@ export async function MorosidadVista({ audiencia }: { audiencia: AudienciaTesore
     deudaTotal: Number(c.deuda_total),
   }));
 
-  const morosas = cuentasVencidas.filter((c) => c.pagos.length >= 1);
+  // Criterio por MONTO, igual que `rankingDeudores` del hub: una cuenta
+  // bonificada genera cuotas de $0 que vencen igual, y deber $0 no es adeudar.
+  // Compartir el criterio es lo que impide que el contador "al día" del hub y
+  // este listado se contradigan.
+  const morosas = cuentasVencidas.filter(
+    (c) => c.pagos.reduce((s, p) => s + Number(p.importe), 0) > 0,
+  );
 
   // Agrupar por cliente
   const porCliente = new Map<string, {
@@ -181,10 +189,12 @@ export async function MorosidadVista({ audiencia }: { audiencia: AudienciaTesore
       <ColaSuspensionHoy candidatos={filasColaSuspension} />
 
       {grupos.length === 0 ? (
-        <div className="bg-green-900/20 border border-green-800 rounded-xl p-8 text-center">
-          <p className="text-green-400 font-semibold text-lg">Sin cuentas en morosidad</p>
-          <p className="text-green-400/60 text-sm mt-1">Todas las cuentas tienen sus pagos al día.</p>
-        </div>
+        <EmptyState
+          tone="success"
+          icon={CheckCircle2}
+          title="Sin cuentas en morosidad"
+          description="Todas las cuentas tienen sus pagos al día."
+        />
       ) : (
         <div className="space-y-6">
           {grupos.map(({ perfil, cuentas }) => {
@@ -254,7 +264,7 @@ export async function MorosidadVista({ audiencia }: { audiencia: AudienciaTesore
                       <p className="text-orange-300 font-bold text-lg">
                         ${totalVencido.toLocaleString("es-AR")}
                       </p>
-                      <p className="text-orange-400/60 text-xs">Total vencido</p>
+                      <p className="text-orange-400 text-xs">Total vencido</p>
                     </div>
                     <BotonEnviarWhatsApp
                       destinatario={{ nombre: perfil.nombre, telefono: perfil.telefono }}
@@ -320,6 +330,7 @@ export async function MorosidadVista({ audiencia }: { audiencia: AudienciaTesore
           section="morosidad"
           titulo="Guía rápida — Morosidad"
           steps={TUTORIAL_MOROSIDAD}
+          sobreNavInferior={cfg.navInferiorMobile}
         />
       )}
     </div>

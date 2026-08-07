@@ -115,8 +115,15 @@ export async function TesoreriaVista({ audiencia }: { audiencia: AudienciaTesore
       where: { anio: anioActual },
       select: { estado: true, importe: true, mes: true, anio: true, acreditado_en: true },
     }),
+    // Mismo universo que el bloque "Adeudan" de más abajo: solo períodos ya
+    // cerrados y cuentas vivas. Sin esto el aging contaría la cuota del mes en
+    // curso (que todavía no venció) y la deuda de ex-clientes, y los dos
+    // totales de esta misma pantalla se contradirían.
     prisma.pago.findMany({
-      where: { estado: { in: ["PENDIENTE", "VENCIDO"] } },
+      where: {
+        ...filtroPagoVencido,
+        cuenta: { estado: { not: "BAJA_DEFINITIVA" } },
+      },
       select: { mes: true, anio: true, importe: true },
     }),
     // Universo de titulares con al menos una cuenta viva, con su deuda vencida
@@ -280,7 +287,7 @@ export async function TesoreriaVista({ audiencia }: { audiencia: AudienciaTesore
               </div>
               <Link
                 href={cfg.morosidadHref}
-                className="text-xs font-semibold text-orange-400 hover:text-orange-300 transition-colors shrink-0 pt-1"
+                className="text-xs font-semibold text-orange-400 hover:text-orange-300 transition-colors shrink-0 px-2 py-2 min-h-[44px] flex items-center"
               >
                 Ver morosidad →
               </Link>
@@ -407,7 +414,10 @@ export async function TesoreriaVista({ audiencia }: { audiencia: AudienciaTesore
                   href={cfg.morosidadHref}
                   aria-label={`${c.label}: ${pesos(bucket.monto)} en ${bucket.cantidad} pagos. Ir a morosidad.`}
                   title={`${c.label}: ${pesos(bucket.monto)} (${bucket.cantidad})`}
-                  className={`${c.bar} h-full transition-opacity hover:opacity-80`}
+                  // El offset negativo dibuja el anillo de foco DENTRO del
+                  // segmento: el contenedor recorta (overflow-hidden) y con el
+                  // offset positivo global el indicador quedaba invisible.
+                  className={`${c.bar} h-full transition-opacity hover:opacity-80 focus-visible:[outline-offset:-4px]`}
                   style={{ width: `${pct}%` }}
                 />
               );
