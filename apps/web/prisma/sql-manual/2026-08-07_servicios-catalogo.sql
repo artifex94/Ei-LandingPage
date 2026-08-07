@@ -150,11 +150,94 @@ CREATE INDEX IF NOT EXISTS "cuenta_servicios_estado_idx"
 -- Índice único PARCIAL: un mismo servicio no puede estar vigente dos veces en
 -- la misma cuenta. No es representable en schema.prisma (necesita WHERE), igual
 -- que pasa con candidatos_suspension — ver el comentario del modelo
--- CuentaServicio. El chequeo de aplicación vive en `validarContratacion`
--- (src/lib/tarifario.ts); este índice es la red de seguridad.
+-- CuentaServicio.
+--
+-- ALCANCE EXACTO (no es "la misma regla" que `validarContratacion`, es una
+-- parte): cubre UNA cuenta y UN servicio, y cuenta también las filas
+-- SOLICITADA — su predicado es `estado <> 'CANCELADA'`, así que una solicitud
+-- pendiente ocupa el lugar aunque todavía no cobre. `validarContratacion`
+-- (src/lib/tarifario.ts) rechaza ese caso con un mensaje de negocio para que
+-- el cliente no se coma un 500.
+-- Lo que el índice NO puede cubrir (cruza a `cuentas` para llegar al titular)
+-- lo enforcea el trigger de más abajo.
 CREATE UNIQUE INDEX IF NOT EXISTS "cuenta_servicios_vigente_key"
   ON "cuenta_servicios" ("cuenta_id", "servicio_id")
   WHERE "vigente_hasta" IS NULL AND "estado" <> 'CANCELADA';
+
+-- Red de seguridad del ÁMBITO TITULAR y del GRUPO EXCLUSIVO.
+--
+-- SmartPanics es una sola app por cliente, pero se registra contra una cuenta
+-- portadora: sin este trigger, SP_FULL puede quedar vigente en la cuenta "Casa"
+-- Y en la cuenta "Local" del mismo titular (dos índices distintos, ninguno se
+-- entera) y el cierre mensual lo cobra dos veces. Lo mismo con
+-- `grupo_exclusivo`: nada impedía SP_BASE en una cuenta y SP_FULL en otra.
+-- `validarContratacion` ya lo valida en la app, pero sólo protege a quien pasa
+-- por ahí: un script de migración, un SQL a mano o dos altas concurrentes que
+-- le ganan la carrera al read-then-write llegan igual al estado inválido.
+--
+-- Las cuentas dadas de BAJA_DEFINITIVA no bloquean: sus contrataciones ya no se
+-- cobran (el cron sólo recorre ACTIVA) y tienen que dejar re-contratar el
+-- servicio en otra cuenta viva del mismo titular.
+CREATE OR REPLACE FUNCTION "cuenta_servicios_valida_ambito"() RETURNS trigger AS $$
+DECLARE
+  v_ambito    TEXT;
+  v_grupo     TEXT;
+  v_perfil_id TEXT;
+  v_choque    TEXT;
+BEGIN
+  -- Sólo las filas que ocupan una vigencia abierta pueden chocar.
+  IF NEW."vigente_hasta" IS NOT NULL OR NEW."estado"::text = 'CANCELADA' THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT s."ambito"::text, s."grupo_exclusivo"
+    INTO v_ambito, v_grupo
+    FROM "servicios" s
+   WHERE s."id" = NEW."servicio_id";
+
+  -- Servicio de ámbito CUENTA y sin grupo: alcanza con el índice único.
+  IF v_ambito <> 'TITULAR' AND v_grupo IS NULL THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT c."perfil_id" INTO v_perfil_id FROM "cuentas" c WHERE c."id" = NEW."cuenta_id";
+
+  SELECT s2."nombre" INTO v_choque
+    FROM "cuenta_servicios" cs
+    JOIN "cuentas"   c2 ON c2."id" = cs."cuenta_id"
+    JOIN "servicios" s2 ON s2."id" = cs."servicio_id"
+   WHERE cs."id" <> NEW."id"
+     AND cs."vigente_hasta" IS NULL
+     AND cs."estado"::text <> 'CANCELADA'
+     -- Universo a mirar: todas las cuentas vivas del titular si el servicio es
+     -- de ámbito TITULAR; sólo esta cuenta si es de ámbito CUENTA.
+     AND (
+       (v_ambito =  'TITULAR' AND c2."perfil_id" = v_perfil_id AND c2."estado"::text <> 'BAJA_DEFINITIVA')
+       OR
+       (v_ambito <> 'TITULAR' AND cs."cuenta_id" = NEW."cuenta_id")
+     )
+     -- Choque: el MISMO servicio en otra cuenta del titular, u otro servicio
+     -- del mismo grupo exclusivo.
+     AND (
+       (v_ambito = 'TITULAR' AND s2."id" = NEW."servicio_id")
+       OR
+       (v_grupo IS NOT NULL AND s2."grupo_exclusivo" = v_grupo AND s2."id" <> NEW."servicio_id")
+     )
+   LIMIT 1;
+
+  IF v_choque IS NOT NULL THEN
+    RAISE EXCEPTION 'El titular ya tiene vigente "%": hay que darlo de baja antes de contratar este servicio.', v_choque
+      USING ERRCODE = 'unique_violation';
+  END IF;
+
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS "cuenta_servicios_valida_ambito_trg" ON "cuenta_servicios";
+CREATE TRIGGER "cuenta_servicios_valida_ambito_trg"
+  BEFORE INSERT OR UPDATE ON "cuenta_servicios"
+  FOR EACH ROW EXECUTE FUNCTION "cuenta_servicios_valida_ambito"();
 
 DO $$
 BEGIN

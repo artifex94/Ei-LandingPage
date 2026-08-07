@@ -1160,6 +1160,13 @@ model ServicioPrecio {
 // src/lib/tarifario.ts) y se refuerza con el índice manual
 // `cuenta_servicios_vigente_key` — ver
 // prisma/sql-manual/2026-08-07_servicios-catalogo.sql.
+//
+// Ojo con el alcance: ese índice cubre (cuenta, servicio) y CUENTA las filas
+// SOLICITADA (su predicado es `estado <> 'CANCELADA'`, no `= 'ACTIVA'`). La
+// unicidad por TITULAR (SmartPanics es una app por cliente, no por
+// instalación) y la exclusividad por `grupo_exclusivo` cruzan a `cuentas` y no
+// son expresables como índice: las enforcea el trigger
+// `cuenta_servicios_valida_ambito_trg` del mismo archivo SQL.
 model CuentaServicio {
   id             String             @id @default(uuid())
   cuenta_id      String
