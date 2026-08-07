@@ -18,7 +18,15 @@ import type { LineaResumen } from "@/lib/servicios/resumen";
 
 export type LineaDesglose = Pick<
   LineaResumen,
-  "servicio_codigo" | "descripcion" | "cantidad" | "precio_unit" | "subtotal" | "aCotizar" | "incluido"
+  | "servicio_codigo"
+  | "descripcion"
+  | "cantidad"
+  | "precio_unit"
+  | "subtotal"
+  | "aCotizar"
+  | "incluido"
+  | "cuentaId"
+  | "cuentaDescripcion"
 >;
 
 function EtiquetaLinea({ linea }: { linea: LineaDesglose }) {
@@ -57,14 +65,26 @@ export function DesgloseImporte({
   caption: string;
   etiquetaTotal?: string;
 }) {
+  // El abono de cada instalación produce una línea IDÉNTICA en descripción y en
+  // código (`conceptoLegacy` no tiene servicio y el ABONO_BASE migrado tiene
+  // siempre el mismo nombre del catálogo). Cuando el desglose junta líneas de
+  // varias cuentas —el total de /portal/servicios— hay que decir de cuál es
+  // cada una: si no, un titular con 9 instalaciones lee nueve filas iguales.
+  const variasInstalaciones = new Set(lineas.map((l) => l.cuentaId)).size > 1;
+
   const columnas: Column<LineaDesglose>[] = [
     {
       id: "concepto",
       header: "Concepto",
       cell: (l) => (
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <span className="text-slate-200">{nombreLimpio(l.descripcion)}</span>
-          <EtiquetaLinea linea={l} />
+        <div className="min-w-0">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <span className="text-slate-200">{nombreLimpio(l.descripcion)}</span>
+            <EtiquetaLinea linea={l} />
+          </div>
+          {variasInstalaciones && (
+            <span className="block text-xs text-slate-500">{l.cuentaDescripcion}</span>
+          )}
         </div>
       ),
     },
@@ -97,7 +117,7 @@ export function DesgloseImporte({
       <DataTable
         columns={columnas}
         rows={lineas}
-        keyExtractor={(l) => `${l.servicio_codigo ?? "abono"}-${l.descripcion}`}
+        keyExtractor={(l) => `${l.cuentaId}-${l.servicio_codigo ?? "abono"}-${l.descripcion}`}
         caption={caption}
         renderCard={(l) => (
           <div className="rounded-xl border border-slate-700 bg-slate-900/60 p-3">
@@ -105,6 +125,9 @@ export function DesgloseImporte({
               <span className="font-medium text-slate-200">{nombreLimpio(l.descripcion)}</span>
               <EtiquetaLinea linea={l} />
             </div>
+            {variasInstalaciones && (
+              <p className="mb-1 text-xs text-slate-500">{l.cuentaDescripcion}</p>
+            )}
             <p className="font-mono text-sm tabular-nums text-slate-400">
               {l.cantidad} × {pesos(l.precio_unit)} ={" "}
               <span className="font-semibold text-white">{pesos(l.subtotal)}</span>
