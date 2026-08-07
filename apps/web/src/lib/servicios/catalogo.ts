@@ -2,7 +2,12 @@ import "server-only";
 
 import { prisma } from "@/lib/prisma/client";
 import { TARIFA_FALLBACK_PESOS } from "@/lib/constants/billing";
-import { precioVigente, type ContratacionVigente, type ServicioCatalogo } from "@/lib/tarifario";
+import {
+  escalonVigente,
+  tarifaEstandarDeFuentes,
+  type ContratacionVigente,
+  type ServicioCatalogo,
+} from "@/lib/tarifario";
 
 /**
  * Capa de I/O del tarifario: lee el catálogo comercial y las contrataciones y
@@ -32,8 +37,10 @@ function aServicioCatalogo(row: {
   tipo: string;
   ambito: string;
   facturable: boolean;
+  activo: boolean;
   grupo_exclusivo: string | null;
   requiere_codigo: string | null;
+  permite_cantidad: boolean;
   precios: { monto: unknown; vigente_desde: Date }[];
 }): ServicioCatalogo {
   return {
@@ -43,19 +50,29 @@ function aServicioCatalogo(row: {
     tipo: row.tipo as ServicioCatalogo["tipo"],
     ambito: row.ambito as ServicioCatalogo["ambito"],
     facturable: row.facturable,
+    activo: row.activo,
     grupo_exclusivo: row.grupo_exclusivo,
     requiere_codigo: row.requiere_codigo,
+    permite_cantidad: row.permite_cantidad,
     // Decimal de Prisma → number explícito: sumar Decimals como strings da
     // resultados absurdos ("20000" + "10000" = "2000010000").
     precios: row.precios.map((p) => ({ monto: Number(p.monto), vigente_desde: p.vigente_desde })),
   };
 }
 
-/** Catálogo activo con su historial de precios, indexado por código. UNA query. */
+/**
+ * Catálogo con su historial de precios, indexado por código. UNA query.
+ *
+ * Trae TODOS los servicios, también los `activo = false`. `activo` es
+ * disponibilidad comercial (¿se puede vender?), NO baja de los contratos que
+ * ya existen: si el catálogo de cobro filtrara por ese flag, apagarlo dejaría
+ * de facturarle el servicio a todos los que ya lo tienen contratado, sin baja,
+ * sin log y sin aviso. El flag lo hace valer `validarContratacion` en el alta;
+ * para dejar de cobrar hay que cerrar la contratación (`vigente_hasta`).
+ */
 export async function cargarCatalogo(): Promise<Map<string, ServicioCatalogo>> {
   try {
     const servicios = await prisma.servicio.findMany({
-      where: { activo: true },
       select: {
         id: true,
         codigo: true,
@@ -63,8 +80,10 @@ export async function cargarCatalogo(): Promise<Map<string, ServicioCatalogo>> {
         tipo: true,
         ambito: true,
         facturable: true,
+        activo: true,
         grupo_exclusivo: true,
         requiere_codigo: true,
+        permite_cantidad: true,
         precios: { select: { monto: true, vigente_desde: true }, orderBy: { vigente_desde: "asc" } },
       },
       orderBy: [{ orden: "asc" }, { codigo: "asc" }],
@@ -98,11 +117,29 @@ function aContratacion(row: FilaContratacion): ContratacionVigente {
   };
 }
 
-/** Filtro de vigencia en SQL: [vigente_desde, vigente_hasta) y sólo ACTIVA. */
+/**
+ * Filtro de vigencia en SQL: [vigente_desde, vigente_hasta), sin las
+ * CANCELADA. Las SOLICITADA entran a propósito: no cobran (eso lo decide
+ * `contratacionAplica`, que exige ACTIVA) pero sí ocupan el índice único
+ * parcial de la base, así que `validarContratacion` tiene que verlas para
+ * poder explicar "ya hay una solicitud pendiente" en vez de reventar.
+ */
 function whereVigente(al: Date) {
   return {
-    estado: "ACTIVA" as const,
+    estado: { not: "CANCELADA" as const },
     vigente_desde: { lte: al },
+    OR: [{ vigente_hasta: null }, { vigente_hasta: { gt: al } }],
+  };
+}
+
+/**
+ * Filtro de las contrataciones que pueden CHOCAR con un alta: igual que
+ * `whereVigente` pero sin el piso de `vigente_desde`, porque una contratación
+ * futura también ocupa el índice único parcial.
+ */
+function whereEnConflicto(al: Date) {
+  return {
+    estado: { not: "CANCELADA" as const },
     OR: [{ vigente_hasta: null }, { vigente_hasta: { gt: al } }],
   };
 }
@@ -151,14 +188,23 @@ export async function contratacionesVigentes(
 }
 
 /**
- * Contrataciones vigentes de TODAS las cuentas de un titular. Es la lista que
- * hay que pasarle a `validarContratacion` cuando el servicio es de ámbito
- * TITULAR: SmartPanics se contrata una vez por cliente, no por instalación.
+ * Contrataciones de TODAS las cuentas vivas de un titular que pueden chocar
+ * con un alta. Es la lista que hay que pasarle a `validarContratacion` cuando
+ * el servicio es de ámbito TITULAR: SmartPanics se contrata una vez por
+ * cliente, no por instalación.
+ *
+ * Excluye las cuentas dadas de BAJA_DEFINITIVA: una contratación que quedó
+ * colgada de una instalación muerta ya no se cobra (el cron sólo recorre
+ * cuentas ACTIVA), así que tampoco puede bloquear el re-alta en otra cuenta
+ * del mismo titular.
  */
 export async function contratacionesDelTitular(perfilId: string, al: Date): Promise<ContratacionVigente[]> {
   try {
     const filas = await prisma.cuentaServicio.findMany({
-      where: { cuenta: { perfil_id: perfilId }, ...whereVigente(al) },
+      where: {
+        cuenta: { perfil_id: perfilId, estado: { not: "BAJA_DEFINITIVA" } },
+        ...whereEnConflicto(al),
+      },
       select: SELECT_CONTRATACION,
     });
     return filas.map(aContratacion);
@@ -169,18 +215,51 @@ export async function contratacionesDelTitular(perfilId: string, al: Date): Prom
 }
 
 /**
- * Tarifa estándar del abono, en cascada:
- *   1. precio vigente del servicio ABONO_BASE del catálogo nuevo;
- *   2. `TarifaHistorico` más reciente (lo que edita /admin/configuracion);
- *   3. TARIFA_FALLBACK_PESOS.
+ * Cierra (`vigente_hasta = al`) las contrataciones abiertas de una cuenta.
+ * Se llama cuando la instalación se da de BAJA_DEFINITIVA.
  *
- * La cascada es lo que deja convivir los dos mundos durante la transición: el
- * admin sigue cambiando la tarifa desde la pantalla de siempre hasta que el
- * catálogo tenga su propio precio de ABONO_BASE cargado.
+ * Por qué hace falta: el cierre mensual sólo recorre cuentas ACTIVA, así que
+ * una contratación que queda abierta en una cuenta muerta deja de cobrarse
+ * para siempre sin que nadie lo registre — y encima, si era de ámbito TITULAR
+ * (SmartPanics es una sola app para todas las cuentas del cliente), bloquea el
+ * re-alta en otra cuenta del mismo titular. Cerrarlas deja el estado explícito:
+ * si el cliente sigue usando la app, se vuelve a contratar en una cuenta viva.
  *
- * El paso 2 replica el `findFirst` sin filtro de fecha que ya usaban el cron y
- * los borradores de factura: se mantiene tal cual a propósito para no cambiar
- * ningún importe en este PR.
+ * Best-effort: mientras el SQL del catálogo no esté aplicado la tabla no
+ * existe y la baja de la cuenta ya se guardó igual.
+ */
+export async function cerrarContratacionesDeCuenta(cuentaId: string, al: Date): Promise<number> {
+  try {
+    const { count } = await prisma.cuentaServicio.updateMany({
+      where: { cuenta_id: cuentaId, vigente_hasta: null, estado: { not: "CANCELADA" } },
+      data: { vigente_hasta: al },
+    });
+    return count;
+  } catch (err) {
+    console.warn("[servicios/catalogo] no se pudieron cerrar las contrataciones de la cuenta:", err);
+    return 0;
+  }
+}
+
+/**
+ * Tarifa estándar del abono a una fecha. Hay DOS fuentes conviviendo durante
+ * la transición y gana la que empezó a regir más tarde (ver
+ * `tarifaEstandarDeFuentes`):
+ *   - el escalón vigente de ABONO_BASE en el catálogo nuevo;
+ *   - la `TarifaHistorico` vigente, que es lo que edita /admin/configuracion.
+ * Si no hay ninguna, TARIFA_FALLBACK_PESOS.
+ *
+ * Por qué NO es una cascada con el catálogo primero: el seed
+ * (prisma/sql-manual/2026-08-07_servicios-seed.sql, paso 3) copia todo
+ * `tarifas_historico` como escalones de ABONO_BASE con fechas pasadas. Con
+ * precedencia incondicional del catálogo, desde el minuto en que se aplica el
+ * seed el panel de tarifas quedaría desconectado del cobro: el admin subiría
+ * la tarifa, la pantalla mostraría el número nuevo y el cierre mensual seguiría
+ * cobrando el viejo.
+ *
+ * El lado del panel se resuelve a `al` igual que el del catálogo, así los
+ * borradores de factura del período y el pago del período usan el mismo número
+ * aunque la tarifa se haya editado a mitad de mes.
  *
  * `catalogo` es opcional para que quien ya lo cargó (el cron, los borradores)
  * no pague una segunda query.
@@ -191,11 +270,20 @@ export async function tarifaEstandarVigente(
 ): Promise<number> {
   const catalogo = catalogoPrecargado ?? (await cargarCatalogo());
   const abono = catalogo.get(CODIGO_ABONO_BASE);
-  if (abono) {
-    const precio = precioVigente(abono.precios, al);
-    if (precio !== null) return precio;
+  const delCatalogo = abono ? escalonVigente(abono.precios, al) : null;
+
+  const tarifa = await prisma.tarifaHistorico.findFirst({
+    where: { vigente_desde: { lte: al } },
+    orderBy: { vigente_desde: "desc" },
+  });
+  const delPanel = tarifa ? { monto: Number(tarifa.monto), vigente_desde: tarifa.vigente_desde } : null;
+
+  if (delCatalogo || delPanel) {
+    return tarifaEstandarDeFuentes(delCatalogo, delPanel, TARIFA_FALLBACK_PESOS);
   }
 
-  const tarifa = await prisma.tarifaHistorico.findFirst({ orderBy: { vigente_desde: "desc" } });
-  return tarifa ? Number(tarifa.monto) : TARIFA_FALLBACK_PESOS;
+  // `al` es anterior a TODA la historia de precios (backfill de un período
+  // viejo): se mantiene el criterio de siempre, la tarifa más reciente.
+  const ultima = await prisma.tarifaHistorico.findFirst({ orderBy: { vigente_desde: "desc" } });
+  return ultima ? Number(ultima.monto) : TARIFA_FALLBACK_PESOS;
 }

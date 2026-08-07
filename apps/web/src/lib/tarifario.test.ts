@@ -1,6 +1,8 @@
 import { describe, it, expect } from "vitest";
 import {
   precioVigente,
+  escalonVigente,
+  tarifaEstandarDeFuentes,
   contratacionAplica,
   conceptosDeCuenta,
   importeMensual,
@@ -18,8 +20,10 @@ function servicio(parcial: Partial<ServicioCatalogo> & { codigo: string }): Serv
     tipo: "ADDON",
     ambito: "CUENTA",
     facturable: true,
+    activo: true,
     grupo_exclusivo: null,
     requiere_codigo: null,
+    permite_cantidad: false,
     precios: [],
     ...parcial,
   };
@@ -226,6 +230,48 @@ describe("conceptosDeCuenta — retrocompatibilidad", () => {
     expect(conceptos[0].descripcion).toBe(DESCRIPCION_ABONO_LEGACY);
   });
 
+  it("el addon contratado SUMA sobre el abono legacy, no lo reemplaza", () => {
+    // Cuenta NO migrada (su abono vive en costo_mensual) que contrata un addon
+    // con precio: si el addon reemplazara el abono, el cliente que COMPRA algo
+    // pasaría a pagar MENOS que antes (10000 en vez de 25000).
+    const conceptos = conceptosDeCuenta({
+      costoMensual: 15000,
+      contrataciones: [contratacion({ servicio_codigo: "SP_BASE" })],
+      catalogo: CATALOGO,
+      tarifaEstandar: 15000,
+      al: AL,
+    });
+    expect(conceptos.map((c) => c.servicio_codigo)).toEqual([null, "SP_BASE"]);
+    expect(conceptos[0].descripcion).toBe(DESCRIPCION_ABONO_LEGACY);
+    expect(importeMensual(conceptos)).toBe(25000);
+  });
+
+  it("sin costo propio, el addon suma sobre la tarifa estándar", () => {
+    const conceptos = conceptosDeCuenta({
+      costoMensual: null,
+      contrataciones: [contratacion({ servicio_codigo: "SP_FULL" })],
+      catalogo: CATALOGO,
+      tarifaEstandar: 15000,
+      al: AL,
+    });
+    expect(importeMensual(conceptos)).toBe(40000);
+  });
+
+  it("con ABONO_BASE contratado (cuenta migrada) el concepto legacy desaparece", () => {
+    const conceptos = conceptosDeCuenta({
+      costoMensual: 15000,
+      contrataciones: [
+        contratacion({ servicio_codigo: "ABONO_BASE" }),
+        contratacion({ servicio_codigo: "SP_BASE" }),
+      ],
+      catalogo: CATALOGO,
+      tarifaEstandar: 15000,
+      al: AL,
+    });
+    expect(conceptos.map((c) => c.servicio_codigo)).toEqual(["ABONO_BASE", "SP_BASE"]);
+    expect(importeMensual(conceptos)).toBe(30000);
+  });
+
   it("con SOLO servicios no facturables (incluidos) también sigue el camino legacy", () => {
     const catalogoConRegalo = new Map(CATALOGO);
     catalogoConRegalo.set("SP_BASE", { ...SP_BASE, facturable: false });
@@ -300,14 +346,14 @@ describe("conceptosDeCuenta — precio compuesto", () => {
       costoMensual: null,
       contrataciones: [
         contratacion({ servicio_codigo: "ABONO_BASE" }),
-        contratacion({ servicio_codigo: "SP_EXP_15", cantidad: 3 }),
+        contratacion({ servicio_codigo: "SP_ACCESOS", cantidad: 3, precio_pactado: 4500 }),
       ],
       catalogo: CATALOGO,
       tarifaEstandar: 15000,
       al: AL,
     });
-    const expansion = conceptos.find((c) => c.servicio_codigo === "SP_EXP_15");
-    expect(expansion).toMatchObject({ cantidad: 3, precio_unit: 4500, subtotal: 13500 });
+    const accesos = conceptos.find((c) => c.servicio_codigo === "SP_ACCESOS");
+    expect(accesos).toMatchObject({ cantidad: 3, precio_unit: 4500, subtotal: 13500 });
     expect(importeMensual(conceptos)).toBe(33500);
   });
 
@@ -335,8 +381,11 @@ describe("conceptosDeCuenta — precio compuesto", () => {
       tarifaEstandar: 15000,
       al: AL,
     });
-    expect(importeMensual(conceptos)).toBe(37000);
-    expect(conceptos[0].descripcion).toBe("Control de accesos");
+    const accesos = conceptos.find((c) => c.servicio_codigo === "SP_ACCESOS");
+    expect(accesos?.descripcion).toBe("Control de accesos");
+    expect(accesos?.subtotal).toBe(37000);
+    // La cuenta no está migrada: el módulo cotizado suma sobre el abono.
+    expect(importeMensual(conceptos)).toBe(52000);
   });
 
   it("el servicio no facturable se lista en 0 y se marca como incluido", () => {
@@ -391,6 +440,56 @@ describe("conceptosDeCuenta — precio compuesto", () => {
     expect(importeMensual(conceptos)).toBe(20000);
   });
 
+  it("el servicio discontinuado (activo = false) se le sigue cobrando al que ya lo tenía", () => {
+    // `activo` es disponibilidad comercial, NO baja de los contratos vigentes:
+    // apagar el flag no puede dejar de facturarle a quien ya lo contrató.
+    const catalogoDiscontinuado = new Map(CATALOGO);
+    catalogoDiscontinuado.set("SP_BASE", { ...SP_BASE, activo: false });
+
+    const conceptos = conceptosDeCuenta({
+      costoMensual: null,
+      contrataciones: [
+        contratacion({ servicio_codigo: "ABONO_BASE" }),
+        contratacion({ servicio_codigo: "SP_BASE" }),
+      ],
+      catalogo: catalogoDiscontinuado,
+      tarifaEstandar: 15000,
+      al: AL,
+    });
+    expect(importeMensual(conceptos)).toBe(30000);
+  });
+
+  it("la expansión huérfana (su prerequisito ya no está vigente) deja de cobrarse", () => {
+    const conceptos = conceptosDeCuenta({
+      costoMensual: null,
+      contrataciones: [
+        contratacion({ servicio_codigo: "ABONO_BASE" }),
+        contratacion({ servicio_codigo: "SP_FULL", vigente_hasta: new Date("2026-08-15") }),
+        contratacion({ servicio_codigo: "SP_EXP_15" }),
+      ],
+      catalogo: CATALOGO,
+      tarifaEstandar: 15000,
+      al: AL,
+    });
+    expect(conceptos.map((c) => c.servicio_codigo)).toEqual(["ABONO_BASE"]);
+    expect(importeMensual(conceptos)).toBe(20000);
+  });
+
+  it("la expansión con su prerequisito vigente se sigue cobrando", () => {
+    const conceptos = conceptosDeCuenta({
+      costoMensual: null,
+      contrataciones: [
+        contratacion({ servicio_codigo: "SP_FULL" }),
+        contratacion({ servicio_codigo: "SP_EXP_15" }),
+      ],
+      catalogo: CATALOGO,
+      tarifaEstandar: 15000,
+      al: AL,
+    });
+    // 15000 (abono legacy: la cuenta no migró) + 25000 + 4500.
+    expect(importeMensual(conceptos)).toBe(44500);
+  });
+
   it("cada línea cumple precio_unit × cantidad === subtotal (requisito de la factura)", () => {
     const conceptos = conceptosDeCuenta({
       costoMensual: null,
@@ -422,13 +521,16 @@ describe("importeMensual — decimales exactos", () => {
     });
 
     const conceptos = conceptosDeCuenta({
-      costoMensual: null,
+      // costo 0: la cuenta no está migrada, así que el abono legacy se lista
+      // igual (ver "el addon SUMA"); acá sólo interesan los centavos del addon.
+      costoMensual: 0,
       contrataciones: [contratacion({ servicio_codigo: "SP_EXP_15", cantidad: 3 })],
       catalogo: catalogoConCentavos,
       tarifaEstandar: 15000,
       al: AL,
     });
-    expect(conceptos[0].subtotal).toBe(30000.3);
+    const expansion = conceptos.find((c) => c.servicio_codigo === "SP_EXP_15");
+    expect(expansion?.subtotal).toBe(30000.3);
     expect(importeMensual(conceptos)).toBe(30000.3);
   });
 
@@ -536,5 +638,104 @@ describe("validarContratacion", () => {
   it("rechaza cantidad menor a 1", () => {
     const r = validarContratacion(contratacion({ servicio_codigo: "SP_BASE", cantidad: 0 }), [], CATALOGO);
     expect(r.ok).toBe(false);
+  });
+
+  it("rechaza cantidad > 1 en un servicio que no se vende por unidad", () => {
+    // SmartPanics full es una app por titular: un typo en el alta no puede
+    // multiplicar la factura por 5.
+    const r = validarContratacion(contratacion({ servicio_codigo: "SP_FULL", cantidad: 5 }), [], CATALOGO);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain("de a uno");
+  });
+
+  it("acepta cantidad > 1 en un servicio que sí se vende por unidad", () => {
+    const catalogoPorUnidad = new Map(CATALOGO);
+    catalogoPorUnidad.set("SP_ACCESOS", { ...SP_ACCESOS, permite_cantidad: true });
+
+    const r = validarContratacion(
+      contratacion({ servicio_codigo: "SP_ACCESOS", cantidad: 5 }),
+      [],
+      catalogoPorUnidad,
+    );
+    expect(r).toEqual({ ok: true });
+  });
+
+  it("rechaza un servicio dado de baja comercialmente (activo = false)", () => {
+    const catalogoDiscontinuado = new Map(CATALOGO);
+    catalogoDiscontinuado.set("SP_BASE", { ...SP_BASE, activo: false });
+
+    const r = validarContratacion(
+      contratacion({ servicio_codigo: "SP_BASE" }),
+      [],
+      catalogoDiscontinuado,
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain("no se comercializa");
+  });
+
+  it("rechaza el alta cuando ya hay una solicitud pendiente del mismo servicio", () => {
+    // La fila SOLICITADA no cobra pero ocupa el índice único parcial: sin este
+    // chequeo la app diría OK y el INSERT reventaría con un 500.
+    const r = validarContratacion(
+      contratacion({ servicio_codigo: "SP_FULL", vigente_desde: new Date("2026-09-01") }),
+      [contratacion({ servicio_codigo: "SP_FULL", estado: "SOLICITADA" })],
+      CATALOGO,
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain("solicitud pendiente");
+  });
+
+  it("una solicitud ya cerrada (con vigente_hasta) no bloquea el alta", () => {
+    const r = validarContratacion(
+      contratacion({ servicio_codigo: "SP_FULL", vigente_desde: new Date("2026-09-01") }),
+      [contratacion({ servicio_codigo: "SP_FULL", estado: "SOLICITADA", vigente_hasta: new Date("2026-08-20") })],
+      CATALOGO,
+    );
+    expect(r).toEqual({ ok: true });
+  });
+});
+
+// ── tarifaEstandarDeFuentes ─────────────────────────────────────────────────
+
+describe("tarifaEstandarDeFuentes", () => {
+  const catalogo = { monto: 20000, vigente_desde: new Date("2026-09-01") };
+  const panel = { monto: 18000, vigente_desde: new Date("2026-08-20") };
+
+  it("sin ninguna fuente devuelve el fallback", () => {
+    expect(tarifaEstandarDeFuentes(null, null, 15000)).toBe(15000);
+  });
+
+  it("con una sola fuente devuelve esa", () => {
+    expect(tarifaEstandarDeFuentes(catalogo, null, 15000)).toBe(20000);
+    expect(tarifaEstandarDeFuentes(null, panel, 15000)).toBe(18000);
+  });
+
+  it("gana el escalón que empezó a regir más tarde", () => {
+    expect(tarifaEstandarDeFuentes(catalogo, panel, 15000)).toBe(20000);
+  });
+
+  it("una edición POSTERIOR del panel vuelve a mandar sobre el catálogo", () => {
+    // Es el caso que rompía: el seed migra el historial de tarifas al catálogo,
+    // y sin esta regla el admin editaba la tarifa y el cobro no se enteraba.
+    const edicion = { monto: 19000, vigente_desde: new Date("2026-10-05") };
+    expect(tarifaEstandarDeFuentes(catalogo, edicion, 15000)).toBe(19000);
+  });
+
+  it("con la misma fecha en las dos fuentes desempata el catálogo", () => {
+    const mismoDia = { monto: 17000, vigente_desde: new Date("2026-09-01") };
+    expect(tarifaEstandarDeFuentes(catalogo, mismoDia, 15000)).toBe(20000);
+  });
+});
+
+// ── escalonVigente ──────────────────────────────────────────────────────────
+
+describe("escalonVigente", () => {
+  it("devuelve el escalón completo, no sólo el monto (hace falta su fecha)", () => {
+    const escalones = [
+      { monto: 15000, vigente_desde: new Date("2026-01-01") },
+      { monto: 20000, vigente_desde: new Date("2026-08-01") },
+    ];
+    expect(escalonVigente(escalones, new Date("2026-09-01"))).toEqual(escalones[1]);
+    expect(escalonVigente(escalones, new Date("2025-01-01"))).toBeNull();
   });
 });
