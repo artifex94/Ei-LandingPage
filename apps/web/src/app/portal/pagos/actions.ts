@@ -5,6 +5,7 @@ import { MercadoPagoConfig, Preference } from "mercadopago";
 import { requireSesion } from "@/lib/actions/auth";
 import { prisma } from "@/lib/prisma/client";
 import { UUID_RE } from "@/lib/constants/validation";
+import { refCuotas } from "@/lib/pagos/referencia-externa";
 
 // ─── Mercado Pago ─────────────────────────────────────────────────────────────
 
@@ -55,7 +56,7 @@ export async function crearPreferenciaMercadoPago(
           },
         ],
         notification_url: `${process.env.NEXT_PUBLIC_APP_URL}/api/webhooks/mercadopago`,
-        external_reference: pago.id,
+        external_reference: refCuotas([pago.id]),
         back_urls: {
           success: `${process.env.NEXT_PUBLIC_APP_URL}/portal/pagos?status=ok`,
           failure: `${process.env.NEXT_PUBLIC_APP_URL}/portal/pagos?status=error`,
@@ -121,7 +122,7 @@ export async function crearIntencionTalo(
         user_id: process.env.TALO_USER_ID,
         price: { amount: Number(pago.importe), currency: "ARS" },
         description: `Monitoreo ${mesNombre} — Escobar Instalaciones`,
-        external_id: pago.id,
+        external_id: refCuotas([pago.id]),
         payment_methods: ["transfer"],
       }),
     });
@@ -152,6 +153,7 @@ export async function crearIntencionTalo(
       estado: "PROCESANDO",
       metodo: "TALO_CVU",
       ref_externa: taloId,
+      procesando_desde: new Date(),
     },
   });
 
@@ -192,6 +194,7 @@ export async function avisarTransferencia(
       estado: "PROCESANDO",
       metodo: "TRANSFERENCIA_BANCARIA",
       ref_externa: refCode,
+      procesando_desde: new Date(),
     },
   });
 
@@ -256,7 +259,7 @@ export async function crearPreferenciaTodoMP(
       body: {
         items,
         notification_url: `${process.env.NEXT_PUBLIC_APP_URL}/api/webhooks/mercadopago`,
-        external_reference: pagoIds.join(","),
+        external_reference: refCuotas(pagoIds),
         back_urls: {
           success: `${process.env.NEXT_PUBLIC_APP_URL}/portal/pagos?status=ok`,
           failure: `${process.env.NEXT_PUBLIC_APP_URL}/portal/pagos?status=error`,
@@ -298,20 +301,29 @@ export async function avisarTransferenciaTodo(
     return { error: "No tenés permiso sobre alguno de estos pagos." };
   }
 
-  const refCodes: string[] = [];
-  for (const p of pagos) {
-    const refCode = `EI-${p.id.replace(/-/g, "").slice(0, 12).toUpperCase()}`;
-    refCodes.push(refCode);
-    await prisma.pago.update({
-      where: { id: p.id },
-      data: {
-        estado: "PROCESANDO",
-        metodo: "TRANSFERENCIA_BANCARIA",
-        ref_externa: refCode,
-      },
-    });
-  }
+  // H8: todos los avisos en UNA transacción — antes era un loop de updates
+  // suelto y un fallo a mitad de camino dejaba la mitad de las cuotas
+  // PROCESANDO y la otra mitad sin aviso.
+  const ahora = new Date();
+  const avisos = pagos.map((p) => ({
+    id: p.id,
+    refCode: `EI-${p.id.replace(/-/g, "").slice(0, 12).toUpperCase()}`,
+  }));
+
+  await prisma.$transaction(
+    avisos.map((aviso) =>
+      prisma.pago.update({
+        where: { id: aviso.id },
+        data: {
+          estado: "PROCESANDO",
+          metodo: "TRANSFERENCIA_BANCARIA",
+          ref_externa: aviso.refCode,
+          procesando_desde: ahora,
+        },
+      }),
+    ),
+  );
 
   revalidatePath("/portal/pagos");
-  return { ok: true, refCodes };
+  return { ok: true, refCodes: avisos.map((a) => a.refCode) };
 }
