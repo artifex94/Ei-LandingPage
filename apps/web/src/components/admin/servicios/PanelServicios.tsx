@@ -74,13 +74,13 @@ export function PanelServicios({
   const [alta, setAlta] = useState(false);
   const [baja, setBaja] = useState<ContratacionDetalle | null>(null);
 
-  const vigentes = contrataciones.filter(
-    (c) => c.estado !== "CANCELADA" && c.vigenteHasta === null,
-  );
+  // Al historial se va lo que YA no se cobra, no lo que tiene fecha de baja: el
+  // intervalo es [desde, hasta), así que una baja programada para el 1° del mes
+  // que viene sigue sumando al desglose de arriba. Mandarla al `<details>` con
+  // el badge "Cerrado" mostraba dos cosas contradictorias en la misma pantalla.
+  const vigentes = contrataciones.filter((c) => c.estado !== "CANCELADA" && !c.terminada);
   const enRevision = contrataciones.filter((c) => c.estado === "SOLICITADA");
-  const historial = contrataciones.filter(
-    (c) => c.estado === "CANCELADA" || c.vigenteHasta !== null,
-  );
+  const historial = contrataciones.filter((c) => c.estado === "CANCELADA" || c.terminada);
 
   return (
     <div className="space-y-5">
@@ -185,8 +185,11 @@ function FilaContratacion({
   onBaja?: () => void;
 }) {
   const estado = estadoContratacion(contratacion.estado);
-  const cerrada = contratacion.vigenteHasta !== null;
-  const programada = !cerrada && contratacion.comienzaEnElFuturo && contratacion.estado === "ACTIVA";
+  const cerrada = contratacion.terminada;
+  // Con fecha de baja pero todavía cobrando: ni "Activo" ni "Cerrado".
+  const seCobraHasta = cerrada ? null : contratacion.vigenteHasta;
+  const programada =
+    !cerrada && !seCobraHasta && contratacion.comienzaEnElFuturo && contratacion.estado === "ACTIVA";
   const precio = contratacion.precioPactado ?? contratacion.precioLista;
 
   return (
@@ -198,15 +201,21 @@ function FilaContratacion({
             <span className="text-sm text-slate-400">× {contratacion.cantidad}</span>
           )}
           <Badge
-            variant={cerrada ? "neutral" : programada ? "info" : estado.variant}
+            variant={
+              cerrada ? "neutral" : seCobraHasta ? "warning" : programada ? "info" : estado.variant
+            }
             className="gap-1"
           >
-            <span aria-hidden="true">{cerrada ? "×" : programada ? "→" : estado.icono}</span>
+            <span aria-hidden="true">
+              {cerrada ? "×" : seCobraHasta ? "◷" : programada ? "→" : estado.icono}
+            </span>
             {cerrada
               ? "Cerrado"
-              : programada
-                ? `Empieza el ${fechaCorta(contratacion.vigenteDesde)}`
-                : estado.etiqueta}
+              : seCobraHasta
+                ? `Se cobra hasta el ${fechaCorta(seCobraHasta)}`
+                : programada
+                  ? `Empieza el ${fechaCorta(contratacion.vigenteDesde)}`
+                  : estado.etiqueta}
           </Badge>
         </div>
         <p className="mt-1 text-xs text-slate-400">
@@ -230,7 +239,9 @@ function FilaContratacion({
         <span className="font-mono text-sm tabular-nums text-slate-200">
           {precio === null ? <span className="text-amber-300">{TEXTO_A_COTIZAR}</span> : pesos(precio)}
         </span>
-        {onBaja && contratacion.estado === "ACTIVA" && !cerrada && (
+        {/* Con fecha de baja ya cargada no se ofrece el botón: la acción la
+            rechazaría ("ya tiene fecha de baja") y el admin no entendería. */}
+        {onBaja && contratacion.estado === "ACTIVA" && contratacion.vigenteHasta === null && (
           <button
             type="button"
             onClick={onBaja}
@@ -479,20 +490,30 @@ function DialogoBaja({
       onClose={onClose}
       size="md"
       title={`Dar de baja ${contratacion.servicioNombre}`}
-      description="La contratación se cierra con fecha: se cobra hasta ese día inclusive del período y después deja de sumar. Queda en el historial, no se borra."
+      description="La contratación se cierra con fecha: deja de sumar DESDE ese día, sin cobrarlo. Queda en el historial, no se borra."
     >
       <form action={accion} className="space-y-4">
         <input type="hidden" name="id" value={contratacion.id} />
         <MensajeAccion estado={estado} />
 
         <FormField
-          label="Se cobra hasta"
-          hint="El 1° del mes que viene corta al cierre del período en curso."
+          label="Deja de cobrarse el"
+          hint="Con el 1° del mes que viene, el período en curso se cobra entero y el siguiente ya no."
         >
           {(field) => (
             <Input {...field} name="vigente_hasta" type="date" defaultValue={fechaSugerida} />
           )}
         </FormField>
+
+        {contratacion.tipo === "ABONO_BASE" && (
+          <p className="rounded-lg border border-amber-800/60 bg-amber-950/30 px-3 py-2.5 text-sm text-amber-100">
+            Dar de baja el abono base NO deja la instalación en $0: vuelve a facturar el abono
+            anterior de la cuenta
+            {contratacion.abonoLegacy !== null && ` (${pesos(contratacion.abonoLegacy)})`}. Para
+            cambiarle el precio, contratá el abono de nuevo con precio pactado; para dejar de
+            cobrarle, hay que dar de baja la instalación.
+          </p>
+        )}
 
         {arrastra && (
           <label className="flex min-h-[44px] cursor-pointer items-start gap-3 rounded-lg border border-amber-800/60 bg-amber-950/30 px-3 py-2.5">

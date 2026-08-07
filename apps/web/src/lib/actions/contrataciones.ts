@@ -11,9 +11,10 @@ import {
   cargarCatalogo,
   contratacionesDelTitular,
   contratacionesVigentes,
+  tarifaEstandarVigente,
 } from "@/lib/servicios/catalogo";
 import { cuentaPortadoraSugerida } from "@/lib/servicios/resumen";
-import { parsearFechaISO, proximoInicioDeMes } from "@/lib/constants/servicios";
+import { fechaCorta, parsearFechaISO, pesos, proximoInicioDeMes } from "@/lib/constants/servicios";
 
 /**
  * Alta, confirmación, rechazo y baja de contrataciones.
@@ -268,7 +269,7 @@ export const contratarServicio = accionAdmin(
     revalidarContratacion(contexto.cuenta.id, contexto.cuenta.perfil_id);
     return {
       ok: true,
-      mensaje: `${contexto.servicio.nombre} queda vigente desde el ${vigenteDesde.toISOString().slice(0, 10)}.`,
+      mensaje: `${contexto.servicio.nombre} queda vigente desde el ${fechaCorta(vigenteDesde)}.`,
     };
   },
 );
@@ -608,8 +609,8 @@ export const darDeBajaContratacion = accionAdmin(
         id: true,
         estado: true,
         vigente_hasta: true,
-        cuenta: { select: { id: true, perfil_id: true } },
-        servicio: { select: { id: true, codigo: true, nombre: true, ambito: true } },
+        cuenta: { select: { id: true, perfil_id: true, costo_mensual: true } },
+        servicio: { select: { id: true, codigo: true, nombre: true, ambito: true, tipo: true } },
       },
     });
     if (!contratacion) return { error: "La contratación ya no existe." };
@@ -694,6 +695,24 @@ export const darDeBajaContratacion = accionAdmin(
     revalidarContratacion(contratacion.cuenta.id, contratacion.cuenta.perfil_id);
 
     const extra = dependientes.length > 0 ? ` (junto con ${dependientes.map((d) => d.servicio.nombre).join(", ")})` : "";
-    return { ok: true, mensaje: `${contratacion.servicio.nombre} se cobra hasta el ${iso}${extra}.` };
+
+    // Cerrar el ABONO_BASE no deja la instalación en $0: `conceptosDeCuenta`
+    // vuelve al concepto legacy (`costo_mensual` de la cuenta, o la tarifa
+    // estándar), que es justamente el importe que la migración vino a corregir.
+    // Decirlo acá evita el "la doy de baja y la vuelvo a contratar el mes que
+    // viene" que se cobra al precio viejo sin que nadie lo note.
+    let vuelveA = "";
+    if (contratacion.servicio.tipo === "ABONO_BASE") {
+      const legacy =
+        contratacion.cuenta.costo_mensual === null
+          ? await tarifaEstandarVigente(vigenteHasta)
+          : Number(contratacion.cuenta.costo_mensual);
+      vuelveA = ` Desde esa fecha la instalación vuelve a facturar el abono anterior de ${pesos(legacy)}.`;
+    }
+
+    return {
+      ok: true,
+      mensaje: `${contratacion.servicio.nombre} se cobra hasta el ${fechaCorta(vigenteHasta)}${extra}.${vuelveA}`,
+    };
   },
 );

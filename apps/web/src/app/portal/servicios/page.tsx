@@ -41,8 +41,11 @@ export default async function ServiciosPortalPage() {
   // misma que elige `solicitarContratacion`).
   const opcionesTitular = panel.opcionesTitular.filter((o) => o.contratableOnline);
 
+  // Una baja PROGRAMADA (el default de la baja es el 1° del mes que viene)
+  // sigue cobrándose hasta esa fecha: sacarla de la pantalla mientras suma al
+  // total dejaba la página contradiciéndose sola. Se va cuando ya no se cobra.
   const contratacionesVivas = panel.contrataciones.filter(
-    (c) => c.estado !== "CANCELADA" && c.vigenteHasta === null,
+    (c) => c.estado !== "CANCELADA" && !c.terminada,
   );
   const appContratada = contratacionesVivas.filter((c) => c.ambito === "TITULAR");
 
@@ -202,6 +205,8 @@ function TarjetaContratada({ contratacion }: { contratacion: ContratacionDetalle
   // Confirmado pero todavía no vigente: no se cobra ni entra en el total hasta
   // esa fecha, así que decir "Activo" sería mentirle al cliente.
   const programada = contratacion.comienzaEnElFuturo && contratacion.estado === "ACTIVA";
+  // Baja ya cargada pero todavía cobrando: el intervalo es [desde, hasta).
+  const seCobraHasta = contratacion.terminada ? null : contratacion.vigenteHasta;
   const precio = contratacion.precioPactado ?? contratacion.precioLista;
 
   return (
@@ -219,9 +224,16 @@ function TarjetaContratada({ contratacion }: { contratacion: ContratacionDetalle
           </p>
         </div>
         <div className="flex flex-col items-end gap-1.5">
-          <Badge variant={programada ? "info" : estado.variant} className="gap-1">
-            <span aria-hidden="true">{programada ? "→" : estado.icono}</span>
-            {programada ? `Empieza el ${fechaCorta(contratacion.vigenteDesde)}` : estado.etiqueta}
+          <Badge
+            variant={seCobraHasta ? "warning" : programada ? "info" : estado.variant}
+            className="gap-1"
+          >
+            <span aria-hidden="true">{seCobraHasta ? "◷" : programada ? "→" : estado.icono}</span>
+            {seCobraHasta
+              ? `Se cobra hasta el ${fechaCorta(seCobraHasta)}`
+              : programada
+                ? `Empieza el ${fechaCorta(contratacion.vigenteDesde)}`
+                : estado.etiqueta}
           </Badge>
           <span className="font-mono text-sm tabular-nums text-slate-300">
             {precio === null ? <span className="text-amber-300">{TEXTO_A_COTIZAR}</span> : `${pesos(precio)} / mes`}
@@ -237,6 +249,12 @@ function TarjetaContratada({ contratacion }: { contratacion: ContratacionDetalle
         <p className="mt-2 text-xs text-sky-300">
           Ya está confirmado. Se suma a tu abono a partir del{" "}
           {fechaCorta(contratacion.vigenteDesde)}.
+        </p>
+      )}
+      {seCobraHasta && (
+        <p className="mt-2 text-xs text-amber-300">
+          Tiene fecha de baja: sigue en tu abono hasta el {fechaCorta(seCobraHasta)} y después deja
+          de sumar.
         </p>
       )}
     </div>

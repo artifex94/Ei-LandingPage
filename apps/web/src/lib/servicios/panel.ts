@@ -33,6 +33,8 @@ export interface ContratacionDetalle {
   servicioCodigo: string;
   servicioNombre: string;
   ambito: string;
+  /** `TipoServicio` del catálogo. "" si el servicio ya no está en el catálogo. */
+  tipo: string;
   cantidad: number;
   precioPactado: number | null;
   /** Precio de lista a la fecha. null = a cotizar. */
@@ -49,6 +51,20 @@ export interface ContratacionDetalle {
    * un servicio activo que no aparece en su total.
    */
   comienzaEnElFuturo: boolean;
+  /**
+   * true = ya no se cobra (`vigente_hasta <= al`). Con fecha de baja pero
+   * TODAVÍA cobrando es false: el intervalo es [desde, hasta) y hasta ese día la
+   * contratación sigue sumando al importe. La UI no puede mandarla al historial
+   * mientras esto sea false — el cliente leería "Cerrado" sobre algo que paga.
+   */
+  terminada: boolean;
+  /**
+   * Sólo para las de tipo ABONO_BASE: importe al que vuelve la instalación si
+   * se da de baja (`costo_mensual` de la cuenta, o la tarifa estándar). Cerrar
+   * el abono NO deja la cuenta en $0: `conceptosDeCuenta` vuelve al concepto
+   * legacy de siempre.
+   */
+  abonoLegacy: number | null;
   cuentaId: string;
   cuentaDescripcion: string;
   /** Ficha comercial (JSON de `Servicio.metadata`) para mostrar qué incluye. */
@@ -180,17 +196,21 @@ export async function cargarPanelServicios(
     vigentesPorCuenta.set(fila.cuenta_id, porCuenta);
   }
 
+  const costoPorCuenta = new Map(cuentas.map((c) => [c.id, c.costo_mensual]));
+
   const contrataciones: ContratacionDetalle[] = filas.map((fila) => {
     const servicio = catalogo.get(fila.servicio.codigo);
     const ambito = fila.servicio.ambito;
     const universo =
       ambito === "TITULAR" ? vigentesTitular : vigentesPorCuenta.get(fila.cuenta_id) ?? [];
+    const costoMensual = costoPorCuenta.get(fila.cuenta_id) ?? null;
 
     return {
       id: fila.id,
       servicioCodigo: fila.servicio.codigo,
       servicioNombre: fila.servicio.nombre,
       ambito,
+      tipo: servicio?.tipo ?? "",
       cantidad: fila.cantidad,
       precioPactado: fila.precio_pactado === null ? null : Number(fila.precio_pactado),
       // A la fecha desde la que RIGE la contratación, no a hoy: una confirmada
@@ -207,6 +227,13 @@ export async function cargarPanelServicios(
       vigenteDesde: iso(fila.vigente_desde),
       vigenteHasta: fila.vigente_hasta ? iso(fila.vigente_hasta) : null,
       comienzaEnElFuturo: fila.vigente_desde.getTime() > al.getTime(),
+      terminada: fila.vigente_hasta !== null && fila.vigente_hasta.getTime() <= al.getTime(),
+      abonoLegacy:
+        servicio?.tipo === "ABONO_BASE"
+          ? costoMensual === null
+            ? tarifaEstandar
+            : Number(costoMensual)
+          : null,
       cuentaId: fila.cuenta_id,
       cuentaDescripcion: descripcionPorCuenta.get(fila.cuenta_id) ?? "—",
       metadata: servicio?.metadata ?? null,
