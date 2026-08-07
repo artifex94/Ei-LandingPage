@@ -1,6 +1,13 @@
 import type { Metadata } from "next";
 import { prisma } from "@/lib/prisma/client";
 import { TutorialContextual } from "@/components/admin/TutorialContextual";
+import {
+  ACCION_INCIDENTE_RESUELTO,
+  ACCIONES_INCIDENTE_PAGO,
+  incidentesAbiertos,
+} from "@/lib/pedidos/incidentes-pago";
+import { IncidentesPago, type IncidenteFila } from "./IncidentesPago";
+import { LiberarReservasBoton } from "./LiberarReservasBoton";
 import { PedidosAdmin } from "./PedidosAdmin";
 import type { PedidoAdminFila } from "./tipos";
 
@@ -27,9 +34,71 @@ const TUTORIAL_PEDIDOS = [
     descripcion:
       "Pagado → En preparación → Completado. La factura de una venta es un borrador aparte del abono mensual: se genera desde acá o desde la pestaña “Pedidos a facturar”.",
   },
+  {
+    titulo: "Cobros sin aplicar",
+    descripcion:
+      "Si aparece el panel rojo arriba de todo, entró plata que el sistema no pudo aplicar a un pedido (monto que no cuadra, pago de un pedido ya cancelado, acreditación caída). Resolvelo en la pasarela y dejá la nota: hasta entonces la venta no existe.",
+  },
 ];
 
+/**
+ * Cobros que entraron y no se pudieron aplicar. El rastro vive en `AuditLog` (no
+ * hay tabla nueva) y `incidentesAbiertos` decide cuáles siguen sin resolver.
+ * La ventana de 300 filas es la misma escala que el listado de pedidos.
+ */
+async function cargarIncidentes(): Promise<IncidenteFila[]> {
+  const filas = await prisma.auditLog.findMany({
+    where: {
+      entidad: "pedido",
+      accion: { in: [...ACCIONES_INCIDENTE_PAGO, ACCION_INCIDENTE_RESUELTO] },
+    },
+    select: {
+      accion: true,
+      entidad_id: true,
+      admin_nombre: true,
+      detalle: true,
+      created_at: true,
+    },
+    orderBy: { created_at: "desc" },
+    take: 300,
+  });
+
+  const abiertos = incidentesAbiertos(filas);
+  if (abiertos.length === 0) return [];
+
+  const pedidos = await prisma.pedido.findMany({
+    where: { id: { in: abiertos.map((i) => i.pedidoId) } },
+    select: {
+      id: true,
+      numero: true,
+      estado: true,
+      total: true,
+      perfil: { select: { nombre: true } },
+    },
+  });
+  const porId = new Map(pedidos.map((p) => [p.id, p]));
+
+  return abiertos.map((incidente) => {
+    const pedido = porId.get(incidente.pedidoId);
+    const informado = incidente.detalle.montoInformado;
+    return {
+      pedidoId: incidente.pedidoId,
+      numero: pedido?.numero ?? null,
+      cliente: pedido?.perfil.nombre ?? null,
+      estado: pedido?.estado ?? null,
+      total: pedido ? Number(pedido.total) : null,
+      etiqueta: incidente.etiqueta,
+      queHacer: incidente.queHacer,
+      origen: incidente.origen,
+      ocurridoEl: incidente.ocurridoEl,
+      montoInformado: typeof informado === "number" ? informado : null,
+    };
+  });
+}
+
 export default async function PedidosAdminPage() {
+  const incidentes = await cargarIncidentes();
+
   const pedidos = await prisma.pedido.findMany({
     orderBy: { created_at: "desc" },
     take: 300,
@@ -102,7 +171,12 @@ export default async function PedidosAdminPage() {
           Las compras que hacen los clientes en la tienda del portal. Un pedido sin pagar tiene
           mercadería apartada; uno pagado ya salió del depósito.
         </p>
+        <div className="mt-4">
+          <LiberarReservasBoton />
+        </div>
       </div>
+
+      <IncidentesPago incidentes={incidentes} />
 
       <PedidosAdmin pedidos={filas} />
 

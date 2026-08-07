@@ -6,6 +6,7 @@ import { prisma } from "@/lib/prisma/client";
 import { registrarAudit, registrarAuditTx } from "@/lib/audit";
 import { getSesionReal, requireCapacidad, requireSesion } from "@/lib/auth/session";
 import { UUID_RE } from "@/lib/constants/validation";
+import { pesos } from "@/lib/constants/servicios";
 import { getParam } from "@/lib/parametros";
 import { refPedido } from "@/lib/pagos/referencia-externa";
 import { RUTAS_REVALIDAR_TIENDA } from "@/lib/pagos/rutas-revalidacion";
@@ -21,11 +22,14 @@ import {
 } from "@/lib/pedidos/estado";
 import {
   calcularVencimientoReserva,
+  MAX_PEDIDOS_ABIERTOS,
   MINUTOS_RESERVA_STOCK,
   normalizarItemsPedido,
   reservaVencida,
+  validarPedidosAbiertos,
 } from "@/lib/pedidos/reserva";
 import { acreditarPedido, ErrorAcreditacionPedido } from "@/lib/pedidos/acreditar-pedido";
+import { ACCION_INCIDENTE_RESUELTO } from "@/lib/pedidos/incidentes-pago";
 import { liberarReservasVencidas as liberarReservasVencidasLib } from "@/lib/pedidos/liberar-reservas";
 import { DIAS_VENCE_AVISO_TRANSFERENCIA } from "@/lib/constants/billing";
 import type { MetodoPago } from "@/generated/prisma/client";
@@ -150,6 +154,27 @@ export async function crearPedido(input: {
 
   const minutosReserva = await getParam("MINUTOS_RESERVA_STOCK", MINUTOS_RESERVA_STOCK);
   const ahora = new Date();
+
+  // ── Barrido oportunista ANTES de reservar ──────────────────────────────────
+  // La reserva dura una hora, pero el único proceso que la libera es el barrido
+  // DIARIO: entre medio, un checkout abandonado deja unidades congeladas que no
+  // se le ofrecen a nadie (ni siquiera al propio cliente, que choca con su
+  // reserva zombi al rearmar el pedido). Liberar acá lo vencido de ESTE titular
+  // y de LOS PRODUCTOS del carrito cuesta un SELECT indexado y hace que el TTL
+  // signifique lo que dice.
+  await liberarReservasVencidasLib(prisma, ahora, {
+    perfilId: sesion.userId,
+    productoIds: normalizados.items.map((i) => i.productoId),
+  });
+
+  // Tope de pedidos abiertos: se cuenta DESPUÉS del barrido para no penalizar a
+  // quien sólo arrastra reservas ya vencidas.
+  const abiertos = await prisma.pedido.count({
+    where: { perfil_id: sesion.userId, estado: "PENDIENTE_PAGO" },
+  });
+  const maxAbiertos = await getParam("MAX_PEDIDOS_ABIERTOS", MAX_PEDIDOS_ABIERTOS);
+  const tope = validarPedidosAbiertos(abiertos, maxAbiertos);
+  if (!tope.ok) return { error: tope.error };
 
   try {
     const pedido = await prisma.$transaction(async (tx) => {
@@ -287,6 +312,10 @@ export async function crearPedido(input: {
  * Pedido del cliente listo para pagar: existe, es suyo, sigue esperando pago y
  * la reserva no venció. Los cuatro chequeos juntos porque los tres métodos de
  * pago necesitan exactamente lo mismo.
+ *
+ * NO es sólo una consulta: cuando encuentra la reserva vencida la LIBERA. Es el
+ * único momento en que alguien mira ese pedido, y sin eso las unidades quedaban
+ * retenidas por un pedido muerto hasta la corrida del cron.
  */
 async function pedidoPagable(pedidoId: string, userId: string) {
   const pedido = await prisma.pedido.findUnique({
@@ -314,6 +343,11 @@ async function pedidoPagable(pedidoId: string, userId: string) {
     };
   }
   if (reservaVencida(pedido.reserva_expira, new Date())) {
+    // El mensaje decía que la mercadería había vuelto a la tienda y era MENTIRA:
+    // hasta que corriera el barrido diario, la reserva zombi de este mismo
+    // pedido seguía reteniendo las unidades, así que "armá el pedido de nuevo"
+    // era imposible de cumplir. Se libera acá para que el texto sea verdad.
+    await liberarReservasVencidasLib(prisma, new Date(), { pedidoId: pedido.id });
     return {
       ok: false as const,
       error:
@@ -449,6 +483,9 @@ export async function iniciarPagoPedidoTalo(
  * caer un fin de semana, y con el TTL de una hora el barrido cancelaría una
  * compra por la que el cliente ya mandó la plata. Se extiende la misma ventana
  * que usa tesorería para verificar transferencias.
+ *
+ * Se toma UNA vez por pedido: repetirlo devuelve el mismo código sin volver a
+ * correr el vencimiento (ver más abajo).
  */
 export async function avisarTransferenciaPedido(
   pedidoId: string,
@@ -462,6 +499,15 @@ export async function avisarTransferenciaPedido(
   const { pedido } = resultado;
 
   const refCode = codigoTransferencia(pedido.id);
+
+  // El aviso se toma UNA sola vez. Cada llamada estira la reserva varios días y
+  // el `updateMany` sólo exigía PENDIENTE_PAGO: reclickeando el botón antes de
+  // cada vencimiento se podía retener mercadería para siempre sin haber
+  // transferido un peso. Repetido, devuelve el mismo código sin volver a estirar.
+  if (pedido.metodo === "TRANSFERENCIA_BANCARIA" && pedido.ref_externa === refCode) {
+    return { ok: true, refCode, total: Number(pedido.total) };
+  }
+
   const diasEspera = await getParam(
     "DIAS_VENCE_AVISO_TRANSFERENCIA",
     DIAS_VENCE_AVISO_TRANSFERENCIA,
@@ -539,6 +585,9 @@ export async function cancelarPedido(
       numero: true,
       perfil_id: true,
       estado: true,
+      total: true,
+      pagado_en: true,
+      metodo: true,
       items: { select: { producto_id: true, cantidad: true } },
     },
   });
@@ -552,6 +601,12 @@ export async function cancelarPedido(
   if (!permiso.ok) return { error: permiso.error };
 
   const estadoPrevio = pedido.estado;
+  // Cancelar un pedido YA COBRADO saca su importe de los ingresos del mes
+  // (`calcularIngresosPorOrigen` excluye los CANCELADO), pero la plata sigue en
+  // la cuenta hasta que alguien la devuelva por fuera del sistema: no hay
+  // reintegro automático. Queda marcado en la auditoría y avisado al operador,
+  // que es lo que permite cuadrar tesorería contra el extracto después.
+  const requiereDevolucionDinero = pedido.pagado_en !== null;
 
   try {
     const cancelado = await prisma.$transaction(async (tx) => {
@@ -613,6 +668,13 @@ export async function cancelarPedido(
           quien,
           devolvio_stock: tieneSalidaFisica(estadoPrevio),
           libero_reserva: tieneReservaViva(estadoPrevio),
+          // Marca contable: este importe deja de contarse como ingreso del mes
+          // y NO se devolvió solo. Es lo que hay que buscar cuando la caja no
+          // cuadra contra el extracto.
+          requiere_devolucion_dinero: requiereDevolucionDinero,
+          total: Number(pedido.total),
+          pagado_en: pedido.pagado_en?.toISOString() ?? null,
+          metodo_cobro: pedido.metodo,
         },
       });
 
@@ -624,11 +686,16 @@ export async function cancelarPedido(
     }
 
     revalidarTienda(pedido.id);
+
+    const mercaderia = tieneSalidaFisica(estadoPrevio)
+      ? `Se canceló el pedido #${pedido.numero} y la mercadería volvió al depósito.`
+      : `Se canceló el pedido #${pedido.numero} y las unidades reservadas volvieron a la tienda.`;
+
     return {
       ok: true,
-      mensaje: tieneSalidaFisica(estadoPrevio)
-        ? `Se canceló el pedido #${pedido.numero} y la mercadería volvió al depósito.`
-        : `Se canceló el pedido #${pedido.numero} y las unidades reservadas volvieron a la tienda.`,
+      mensaje: requiereDevolucionDinero
+        ? `${mercaderia} Ojo: este pedido estaba cobrado (${pesos(Number(pedido.total))}). Sale de los ingresos del mes, pero la devolución al cliente hay que hacerla a mano desde donde entró la plata.`
+        : mercaderia,
     };
   } catch (error) {
     if (error instanceof ErrorOperacionPedido) return { error: error.message };
@@ -668,6 +735,12 @@ export async function marcarPedidoPagadoManual(
 
     if (!resultado.acreditado) {
       if (resultado.motivo === "pedido_inexistente") return { error: "Pedido no encontrado." };
+      if (resultado.motivo === "pedido_cancelado") {
+        return {
+          error:
+            "Este pedido está cancelado y la mercadería volvió al depósito. Quedó registrado el cobro para revisar: armá un pedido nuevo o devolvé la plata.",
+        };
+      }
       return { error: "Este pedido ya figura como pagado. Actualizá la página." };
     }
 
@@ -729,6 +802,48 @@ export async function avanzarEstadoPedido(
 
   revalidarTienda(pedido.id);
   return { ok: true, mensaje: `El pedido #${pedido.numero} pasó a ${nuevoEstado}.` };
+}
+
+// ── Incidentes de cobro (operador) ──────────────────────────────────────────
+
+/**
+ * Cierra un incidente de cobro (plata que entró y no se pudo aplicar al pedido).
+ *
+ * No toca el estado del pedido a propósito: "ya lo miré y lo resolví" y "el
+ * pedido está pagado" son dos hechos distintos: un pago huérfano sobre un pedido
+ * cancelado se resuelve devolviendo la plata, y ese pedido nunca va a cambiar de
+ * estado. Lo único que cierra el caso es que una persona escriba qué hizo.
+ */
+export async function marcarIncidentePagoRevisado(
+  pedidoId: string,
+  nota: string,
+): Promise<{ ok: true; mensaje: string } | { error: string }> {
+  if (!UUID_RE.test(pedidoId)) return { error: "Pedido inválido." };
+  const actor = await requireCapacidad("puede_facturar");
+
+  const notaLimpia = (nota ?? "").trim();
+  if (notaLimpia.length < 3) return { error: "Contanos qué hiciste con ese cobro." };
+  if (notaLimpia.length > 500) return { error: "La nota no puede superar los 500 caracteres." };
+
+  const pedido = await prisma.pedido.findUnique({
+    where: { id: pedidoId },
+    select: { id: true, numero: true, estado: true },
+  });
+  if (!pedido) return { error: "Pedido no encontrado." };
+
+  await registrarAudit({
+    admin_id: actor.id,
+    admin_nombre: actor.nombre,
+    accion: ACCION_INCIDENTE_RESUELTO,
+    entidad: "pedido",
+    entidad_id: pedido.id,
+    state_transition: { prior_state: pedido.estado, new_state: pedido.estado },
+    justification: notaLimpia,
+    detalle: { numero: pedido.numero },
+  });
+
+  revalidarTienda(pedido.id);
+  return { ok: true, mensaje: `Listo: el cobro del pedido #${pedido.numero} queda como revisado.` };
 }
 
 // ── Liberar reservas vencidas (operador / cron) ─────────────────────────────

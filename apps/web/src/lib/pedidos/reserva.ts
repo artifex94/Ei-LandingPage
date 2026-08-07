@@ -13,6 +13,8 @@
  * `ahora` SIEMPRE entra por parámetro.
  */
 
+import type { ResultadoValidacion } from "@/lib/stock";
+
 /** Duración por defecto de la reserva, en minutos (ParametroNegocio MINUTOS_RESERVA_STOCK). */
 export const MINUTOS_RESERVA_STOCK = 60;
 
@@ -26,6 +28,33 @@ export const MINUTOS_RESERVA_STOCK = 60;
  */
 export const MAX_RENGLONES_PEDIDO = 20;
 export const MAX_UNIDADES_POR_RENGLON = 99;
+
+/**
+ * Pedidos sin pagar que un mismo titular puede tener abiertos a la vez.
+ *
+ * Los topes de arriba son POR PEDIDO y por eso no acotan nada: sin este límite,
+ * un cliente autenticado podía crear pedidos en loop —20 SKU × 99 unidades cada
+ * uno— y dejar todo el catálogo con `disponible = 0`, o sea la vitrina vacía
+ * para el resto. Tres compras a medio pagar al mismo tiempo ya es raro; el
+ * cliente honesto no lo nota y el abuso deja de escalar.
+ */
+export const MAX_PEDIDOS_ABIERTOS = 3;
+
+export const MENSAJE_TOPE_PEDIDOS_ABIERTOS =
+  "Ya tenés pedidos esperando pago. Pagá o cancelá alguno antes de armar otro.";
+
+/**
+ * ¿Puede este titular abrir un pedido más? Pura para poder testear el tope sin
+ * base: recibe cuántos tiene abiertos y devuelve el mensaje que ve el cliente.
+ */
+export function validarPedidosAbiertos(
+  abiertos: number,
+  max: number = MAX_PEDIDOS_ABIERTOS,
+): ResultadoValidacion {
+  const tope = Number.isFinite(max) && max >= 1 ? Math.floor(max) : MAX_PEDIDOS_ABIERTOS;
+  if (abiertos >= tope) return { ok: false, error: MENSAJE_TOPE_PEDIDOS_ABIERTOS };
+  return { ok: true };
+}
 
 export interface ItemPedidoCrudo {
   productoId: string;

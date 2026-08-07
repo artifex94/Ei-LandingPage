@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  MAX_PEDIDOS_ABIERTOS,
   MAX_RENGLONES_PEDIDO,
   MAX_UNIDADES_POR_RENGLON,
+  MENSAJE_TOPE_PEDIDOS_ABIERTOS,
   MINUTOS_RESERVA_STOCK,
   calcularVencimientoReserva,
   minutosRestantesReserva,
   normalizarItemsPedido,
   reservaVencida,
+  validarPedidosAbiertos,
 } from "./reserva";
 
 const AHORA = new Date("2026-08-09T12:00:00.000Z");
@@ -160,5 +163,33 @@ describe("minutosRestantesReserva", () => {
 
   it("devuelve null si el pedido no reserva nada", () => {
     expect(minutosRestantesReserva(null, AHORA)).toBeNull();
+  });
+});
+
+describe("validarPedidosAbiertos", () => {
+  it("deja pasar mientras esté por debajo del tope", () => {
+    expect(validarPedidosAbiertos(0)).toEqual({ ok: true });
+    expect(validarPedidosAbiertos(MAX_PEDIDOS_ABIERTOS - 1)).toEqual({ ok: true });
+  });
+
+  it("corta al llegar al tope: sin esto un cliente congela todo el catálogo", () => {
+    // Los topes de normalizarItemsPedido son POR PEDIDO, así que no acotan nada
+    // si se pueden abrir pedidos infinitos.
+    const r = validarPedidosAbiertos(MAX_PEDIDOS_ABIERTOS);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toBe(MENSAJE_TOPE_PEDIDOS_ABIERTOS);
+  });
+
+  it("respeta el tope configurado por parámetro de negocio", () => {
+    expect(validarPedidosAbiertos(1, 5).ok).toBe(true);
+    expect(validarPedidosAbiertos(5, 5).ok).toBe(false);
+  });
+
+  it("un tope inválido cae al de código en vez de bloquear la tienda entera", () => {
+    // Un 0 (o un texto que parsea a NaN) en ParametroNegocio dejaría a todos los
+    // clientes sin poder comprar nunca.
+    expect(validarPedidosAbiertos(0, 0).ok).toBe(true);
+    expect(validarPedidosAbiertos(0, Number.NaN).ok).toBe(true);
+    expect(validarPedidosAbiertos(MAX_PEDIDOS_ABIERTOS, 0).ok).toBe(false);
   });
 });

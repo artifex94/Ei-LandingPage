@@ -1,4 +1,4 @@
-import type { PrismaClient } from "@/generated/prisma/client";
+import type { Prisma, PrismaClient } from "@/generated/prisma/client";
 import { registrarAudit } from "@/lib/audit";
 import { ordenarParaReserva } from "@/lib/stock";
 
@@ -32,14 +32,42 @@ export interface ResumenLiberacion {
 
 const MOTIVO = "La reserva de stock venció sin recibir el pago.";
 
+/**
+ * A qué reservas vencidas apuntar. Sin filtro barre TODAS (es lo que hace el
+ * cron); con filtro se usa como barrido OPORTUNISTA desde la tienda, porque el
+ * TTL de la reserva es de una hora y el único cron corre una vez por día: entre
+ * medio, un checkout abandonado dejaba la mercadería congelada —invisible en la
+ * vitrina y sin poder rearmarla— hasta 24 horas.
+ *
+ * Los criterios se combinan con OR: "liberá lo vencido que toque cualquiera de
+ * estas cosas".
+ */
+export interface AlcanceLiberacion {
+  /** Un pedido puntual (el cliente volvió a su ficha con la reserva vencida). */
+  pedidoId?: string;
+  /** Todo lo vencido de un titular (antes de dejarlo crear otro pedido). */
+  perfilId?: string;
+  /** Lo vencido que retenga alguno de estos productos (antes de reservarlos). */
+  productoIds?: string[];
+}
+
 export async function liberarReservasVencidas(
   prisma: PrismaClient,
   ahora: Date = new Date(),
+  alcance: AlcanceLiberacion = {},
 ): Promise<ResumenLiberacion> {
+  const criterios: Prisma.PedidoWhereInput[] = [];
+  if (alcance.pedidoId) criterios.push({ id: alcance.pedidoId });
+  if (alcance.perfilId) criterios.push({ perfil_id: alcance.perfilId });
+  if (alcance.productoIds?.length) {
+    criterios.push({ items: { some: { producto_id: { in: alcance.productoIds } } } });
+  }
+
   const vencidos = await prisma.pedido.findMany({
     where: {
       estado: "PENDIENTE_PAGO",
       reserva_expira: { not: null, lt: ahora },
+      ...(criterios.length > 0 ? { OR: criterios } : {}),
     },
     select: {
       id: true,
