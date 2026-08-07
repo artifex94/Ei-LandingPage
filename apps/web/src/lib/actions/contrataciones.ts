@@ -105,13 +105,14 @@ async function cargarContextoAlta(
   cuentaId: string,
   servicioCodigo: string,
   vigenteDesde: Date,
+  catalogoPrecargado?: Awaited<ReturnType<typeof cargarCatalogo>>,
 ): Promise<ContextoAlta> {
   const [cuenta, catalogo] = await Promise.all([
     prisma.cuenta.findUnique({
       where: { id: cuentaId },
       select: { id: true, perfil_id: true, descripcion: true, estado: true },
     }),
-    cargarCatalogo(),
+    catalogoPrecargado ?? cargarCatalogo(),
   ]);
 
   if (!cuenta) return { ok: false, error: "La cuenta no existe." };
@@ -291,14 +292,16 @@ export async function solicitarContratacion(
     : undefined;
   if (input.data.cuenta_id && !pedida) return { error: "Esa instalación no es tuya." };
 
-  const catalogoPrevio = await cargarCatalogo();
-  const servicioPrevio = catalogoPrevio.get(input.data.servicio_codigo.toUpperCase());
-  if (!servicioPrevio) return { error: "Ese servicio no está disponible." };
+  // El catálogo se lee una sola vez: hace falta ANTES de elegir la cuenta
+  // portadora (para saber el ámbito del servicio) y después dentro del contexto.
+  const catalogo = await cargarCatalogo();
+  const servicioPedido = catalogo.get(input.data.servicio_codigo.toUpperCase());
+  if (!servicioPedido) return { error: "Ese servicio no está disponible." };
 
   const cuentaId =
-    servicioPrevio.ambito === "TITULAR" ? cuentas[0].id : pedida?.id ?? cuentas[0].id;
+    servicioPedido.ambito === "TITULAR" ? cuentas[0].id : pedida?.id ?? cuentas[0].id;
 
-  const contexto = await cargarContextoAlta(cuentaId, servicioPrevio.codigo, vigenteDesde);
+  const contexto = await cargarContextoAlta(cuentaId, servicioPedido.codigo, vigenteDesde, catalogo);
   if (!contexto.ok) return { error: contexto.error };
 
   // `contratable_online` no es parte de `validarContratacion` (el back office
