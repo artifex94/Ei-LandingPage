@@ -1,5 +1,6 @@
-import { AlertTriangle, CheckCircle2, PackageX } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Clock, PackageCheck, PackageX, XCircle } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
+import type { BadgeVariant } from "@/components/ui/Badge";
 import type { NivelStock } from "@/lib/stock";
 
 /**
@@ -73,6 +74,86 @@ export const ESTADO_PEDIDO_LABEL: Record<string, string> = {
   EN_PREPARACION: "En preparación",
   COMPLETADO: "Completado",
   CANCELADO: "Cancelado",
+};
+
+/**
+ * Estado del pedido con TRIPLE CANAL (color + icono + texto), igual que
+ * `NIVEL_STOCK`. El icono va siempre `aria-hidden`: quien usa lector de pantalla
+ * lee la etiqueta, que es la que lleva el significado.
+ *
+ * `ayudaCliente` está escrita para el titular ("qué me va a pasar") y
+ * `ayudaOperador` para quien atiende ("qué tengo que hacer"): es el mismo estado
+ * contado desde los dos lados del mostrador.
+ */
+export interface EstadoPedidoConfig {
+  label: string;
+  icon: LucideIcon;
+  variant: BadgeVariant;
+  cls: string;
+  ledCls: string;
+  ayudaCliente: string;
+  ayudaOperador: string;
+}
+
+export const ESTADO_PEDIDO: Record<string, EstadoPedidoConfig> = {
+  PENDIENTE_PAGO: {
+    label: "Esperando pago",
+    icon: Clock,
+    variant: "warning",
+    cls: "text-amber-300",
+    ledCls: "bg-amber-500",
+    ayudaCliente: "Te guardamos la mercadería hasta que se acredite el pago.",
+    ayudaOperador: "Tiene stock reservado. Si vence la reserva, el barrido lo cancela.",
+  },
+  PAGADO: {
+    label: "Pagado",
+    icon: CheckCircle2,
+    variant: "success",
+    cls: "text-emerald-300",
+    ledCls: "bg-emerald-500",
+    ayudaCliente: "Recibimos tu pago. Ya estamos preparando tu pedido.",
+    ayudaOperador: "La mercadería salió del depósito. Falta prepararlo o instalarlo.",
+  },
+  EN_PREPARACION: {
+    label: "En preparación",
+    icon: PackageCheck,
+    variant: "info",
+    cls: "text-sky-300",
+    ledCls: "bg-sky-500",
+    ayudaCliente: "Estamos armando tu pedido para entregártelo o instalarlo.",
+    ayudaOperador: "En curso. Cuando se entregue o se instale, pasalo a completado.",
+  },
+  COMPLETADO: {
+    label: "Completado",
+    icon: PackageCheck,
+    variant: "success",
+    cls: "text-emerald-400",
+    ledCls: "bg-emerald-600",
+    ayudaCliente: "Tu pedido ya está entregado.",
+    ayudaOperador: "Cerrado. Para revertirlo hay que registrar una devolución en el depósito.",
+  },
+  CANCELADO: {
+    label: "Cancelado",
+    icon: XCircle,
+    variant: "neutral",
+    cls: "text-slate-300",
+    ledCls: "bg-slate-500",
+    ayudaCliente: "Este pedido no sigue adelante. Podés armar uno nuevo cuando quieras.",
+    ayudaOperador: "Sin efecto: la mercadería volvió al depósito o a la vitrina.",
+  },
+};
+
+/** Defensivo ante un estado que esta versión del front no conoce. */
+export function estadoPedidoConfig(estado: string): EstadoPedidoConfig {
+  return ESTADO_PEDIDO[estado] ?? ESTADO_PEDIDO.PENDIENTE_PAGO;
+}
+
+export const METODO_PAGO_LABEL: Record<string, string> = {
+  MERCADOPAGO: "Mercado Pago",
+  TALO_CVU: "Talo",
+  EFECTIVO: "Efectivo",
+  CHEQUE: "Cheque",
+  TRANSFERENCIA_BANCARIA: "Transferencia",
 };
 
 /**
