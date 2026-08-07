@@ -1,8 +1,15 @@
 import type { PrismaClient } from "@/generated/prisma/client";
 import { enviarWhatsApp, enviarWhatsAppTemplate } from "@/lib/twilio";
 import { prepararBorradoresFactura } from "@/lib/facturacion/preparar-borradores";
-import { TARIFA_FALLBACK_PESOS, DIAS_SUSPENSION } from "@/lib/constants/billing";
+import { DIAS_SUSPENSION } from "@/lib/constants/billing";
 import { calcDPD } from "@/lib/billing-state";
+import {
+  conceptosDeCuenta,
+  importeMensual,
+  type ConceptoFacturable,
+  type ServicioCatalogo,
+} from "@/lib/tarifario";
+import { cargarCatalogo, contratacionesVigentes, tarifaEstandarVigente } from "@/lib/servicios/catalogo";
 import { decidirCandidatoSuspension } from "@/lib/candidato-suspension";
 import { getParam } from "@/lib/parametros";
 import { revertirOverridesSuspensionExpirados } from "./revertir-overrides";
@@ -16,7 +23,8 @@ import { revertirOverridesSuspensionExpirados } from "./revertir-overrides";
  *
  * Pasos:
  *   0. Revierte/limpia overrides de suspensión expirados.
- *   1. Crea pagos PENDIENTE del mes para cada cuenta ACTIVA (idempotente).
+ *   1. Crea pagos PENDIENTE del mes para cada cuenta ACTIVA, con su desglose
+ *      de conceptos (`PagoItem`) — idempotente.
  *   2. Marca VENCIDO los PENDIENTE de meses anteriores.
  *   3. Notifica por WhatsApp a morosos (idempotente: no re-avisa este mes).
  *   4. Genera/actualiza la cola "A suspender hoy" (CandidatoSuspension); la
@@ -40,6 +48,8 @@ export interface ResumenCierreMensual {
   overridesRevertidos: number;
   overridesLimpiados: number;
   pagosCreados: number;
+  /** Ítems de detalle creados para los pagos del período (ver `crearItemsDePagosDelPeriodo`). */
+  pagoItemsCreados: number;
   marcadosVencidos: number;
   notificados: number;
   yaAvisados: number;
@@ -71,23 +81,56 @@ export async function ejecutarCierreMensual(
   log(`🔒 Overrides expirados: ${overridesRevertidos + overridesLimpiados} (revertidos ${overridesRevertidos}, limpiados ${overridesLimpiados})`);
 
   // ── 1. Crear pagos PENDIENTE del mes (idempotente vía unique) ─────────────
-  const [cuentasActivas, tarifaRow] = await Promise.all([
+  // El importe ya no es un único número por cuenta: se compone de los
+  // servicios contratados (abono base + addons). El catálogo, las
+  // contrataciones y la tarifa estándar se cargan UNA vez, antes del loop —
+  // con ~200 cuentas un N+1 acá serían cientos de queries.
+  //
+  // Cuenta sin contrataciones vigentes = camino legacy: `conceptosDeCuenta`
+  // devuelve el mismo concepto sintético de siempre (`costo_mensual ?? tarifa
+  // estándar`), así que mientras `cuenta_servicios` esté vacía este paso
+  // calcula exactamente lo mismo que antes.
+  const [cuentasActivas, catalogo] = await Promise.all([
     prisma.cuenta.findMany({ where: { estado: "ACTIVA" }, select: { id: true, costo_mensual: true } }),
-    prisma.tarifaHistorico.findFirst({ orderBy: { vigente_desde: "desc" } }),
+    cargarCatalogo(),
   ]);
-  const tarifaEstandar = tarifaRow?.monto ?? TARIFA_FALLBACK_PESOS;
+  const [tarifaEstandar, contratacionesPorCuenta] = await Promise.all([
+    tarifaEstandarVigente(ahora, catalogo),
+    contratacionesVigentes(cuentasActivas.map((c) => c.id), ahora),
+  ]);
+
+  const conceptosPorCuenta = new Map<string, ConceptoFacturable[]>(
+    cuentasActivas.map((cuenta) => [
+      cuenta.id,
+      conceptosDeCuenta({
+        costoMensual: cuenta.costo_mensual === null ? null : Number(cuenta.costo_mensual),
+        contrataciones: contratacionesPorCuenta.get(cuenta.id) ?? [],
+        catalogo,
+        tarifaEstandar,
+        al: ahora,
+      }),
+    ]),
+  );
 
   const { count: pagosCreados } = await prisma.pago.createMany({
     data: cuentasActivas.map((cuenta) => ({
       cuenta_id: cuenta.id,
       mes,
       anio,
-      importe: cuenta.costo_mensual ?? tarifaEstandar,
+      importe: importeMensual(conceptosPorCuenta.get(cuenta.id) ?? []),
       estado: "PENDIENTE" as const,
     })),
     skipDuplicates: true,
   });
   log(`📋 Pagos creados: ${pagosCreados} (de ${cuentasActivas.length} cuentas activas)`);
+
+  const pagoItemsCreados = await crearItemsDePagosDelPeriodo(
+    prisma,
+    { mes, anio, cuentaIds: cuentasActivas.map((c) => c.id) },
+    conceptosPorCuenta,
+    catalogo,
+  );
+  log(`🧮 Detalle de pagos: ${pagoItemsCreados} ítems creados`);
 
   // ── 2. Marcar VENCIDO los PENDIENTE de meses anteriores ───────────────────
   // H12: las cuentas dadas de baja no siguen generando deuda vencida (sus
@@ -299,6 +342,7 @@ export async function ejecutarCierreMensual(
     overridesRevertidos,
     overridesLimpiados,
     pagosCreados,
+    pagoItemsCreados,
     marcadosVencidos,
     notificados,
     yaAvisados,
@@ -311,4 +355,94 @@ export async function ejecutarCierreMensual(
     facturasBorradores: facturas.creadas,
     facturasOmitidas: facturas.omitidas,
   };
+}
+
+/**
+ * Crea el desglose (`PagoItem`) de los pagos del período que todavía no lo
+ * tienen. La suma de los subtotales de un pago es igual a su `importe`, así el
+ * detalle que ve el cliente y lo que se le cobra nunca se despegan.
+ *
+ * IDEMPOTENCIA — `createMany` no devuelve los ids de lo que insertó, así que no
+ * se puede "crear los ítems de los pagos recién creados" a partir de su
+ * resultado. En vez de romper la idempotencia del paso (haciendo N `create`
+ * individuales o un upsert por cuenta), se invierte la pregunta: se buscan los
+ * pagos del período que están SIN ítems (`items: { none: {} }`) y se les crea
+ * el detalle. Consecuencias:
+ *
+ *   - re-correr el cron el mismo mes no duplica nada (los pagos ya tienen
+ *     ítems, la query no los devuelve);
+ *   - además repara pagos viejos del período que hubieran quedado sin detalle
+ *     (por ejemplo si el cron falló entre el `createMany` y este paso);
+ *   - NO reescribe el detalle de un pago que ya lo tiene: el ítem es un
+ *     snapshot y un cambio de precio a mitad de mes no debe reescribir lo ya
+ *     cobrado.
+ *
+ * Y no se le pega un detalle a un pago si los números no cierran: si el importe
+ * ya guardado no coincide con lo que dan los conceptos de hoy (contrataron algo
+ * después del cierre, se aplicó el SQL a mitad de mes), se saltea ese pago y se
+ * loguea. Es preferible un pago sin desglose a un desglose que contradice lo
+ * que se le cobra al cliente.
+ *
+ * No hay unique en `pago_items` que lo garantice a nivel de base: dos corridas
+ * EN PARALELO del mismo cron podrían duplicar. Es la misma ventana que ya tenía
+ * el `createMany` de pagos y el cron corre una sola vez por mes.
+ *
+ * Best-effort igual que el paso 4: si `pago_items` todavía no existe en la base
+ * (SQL manual pendiente), se loguea y se sigue — los pagos ya quedaron creados
+ * con el importe correcto.
+ */
+async function crearItemsDePagosDelPeriodo(
+  prisma: PrismaClient,
+  periodo: { mes: number; anio: number; cuentaIds: string[] },
+  conceptosPorCuenta: Map<string, ConceptoFacturable[]>,
+  catalogo: Map<string, ServicioCatalogo>,
+): Promise<number> {
+  if (periodo.cuentaIds.length === 0) return 0;
+
+  try {
+    const pagosSinDetalle = await prisma.pago.findMany({
+      where: {
+        mes: periodo.mes,
+        anio: periodo.anio,
+        cuenta_id: { in: periodo.cuentaIds },
+        items: { none: {} },
+      },
+      select: { id: true, cuenta_id: true, importe: true },
+    });
+    if (pagosSinDetalle.length === 0) return 0;
+
+    const idsPorCodigo = new Map<string, string>();
+    for (const servicio of catalogo.values()) {
+      if (servicio.id) idsPorCodigo.set(servicio.codigo, servicio.id);
+    }
+
+    const data = pagosSinDetalle.flatMap((pago) => {
+      const conceptos = conceptosPorCuenta.get(pago.cuenta_id) ?? [];
+      if (conceptos.length === 0) return [];
+
+      // Medio centavo de tolerancia: ambos lados son montos de 2 decimales.
+      if (Math.abs(importeMensual(conceptos) - Number(pago.importe)) > 0.005) {
+        console.warn(
+          `[cierre-mensual] el pago ${pago.id} tiene un importe distinto al de sus conceptos actuales; se omite su desglose`,
+        );
+        return [];
+      }
+
+      return conceptos.map((concepto) => ({
+        pago_id: pago.id,
+        servicio_id: concepto.servicio_codigo ? (idsPorCodigo.get(concepto.servicio_codigo) ?? null) : null,
+        descripcion: concepto.descripcion,
+        cantidad: concepto.cantidad,
+        precio_unit: concepto.precio_unit,
+        subtotal: concepto.subtotal,
+      }));
+    });
+    if (data.length === 0) return 0;
+
+    const { count } = await prisma.pagoItem.createMany({ data });
+    return count;
+  } catch (err) {
+    console.warn("[cierre-mensual] no se pudo crear el detalle de los pagos, se continúa:", err);
+    return 0;
+  }
 }

@@ -3,14 +3,8 @@
 import { prisma } from "@/lib/prisma/client";
 import { registrarAudit } from "@/lib/audit";
 import { siteConfig } from "@/config/site";
-import { TARIFA_FALLBACK_PESOS } from "@/lib/constants/billing";
-
-async function getTarifaVigente() {
-  const ultima = await prisma.tarifaHistorico.findFirst({
-    orderBy: { vigente_desde: "desc" },
-  });
-  return ultima?.monto ?? TARIFA_FALLBACK_PESOS;
-}
+import { conceptosDeCuenta } from "@/lib/tarifario";
+import { cargarCatalogo, contratacionesVigentes, tarifaEstandarVigente } from "@/lib/servicios/catalogo";
 
 export interface ResultadoBorradores {
   creadas: number;
@@ -22,31 +16,50 @@ export interface ResultadoBorradores {
  * Genera borradores de Factura C para todos los titulares con cuentas activas.
  * Idempotente: si ya existe un borrador para el período, lo omite.
  * Se llama desde cron-mensual.ts el día 1 de cada mes.
+ *
+ * Los ítems salen de `conceptosDeCuenta` (src/lib/tarifario.ts) — la MISMA
+ * función que calcula el importe del `Pago` del mes, así lo facturado y lo
+ * cobrado cuadran por construcción. Una cuenta sin contrataciones vigentes
+ * genera exactamente el ítem de siempre ("mantenimiento y servicio de alarma"
+ * al costo mensual o a la tarifa estándar).
  */
 export async function prepararBorradoresFactura(
   periodo_desde: Date,
   periodo_hasta: Date,
   admin_id = "system"
 ): Promise<ResultadoBorradores> {
-  const tarifaBase = await getTarifaVigente();
-
   // Solo perfiles marcados como requiere_factura con al menos una cuenta ACTIVA
-  const perfiles = await prisma.perfil.findMany({
-    where: {
-      activo: true,
-      requiere_factura: true,
-      cuentas: {
-        some: { estado: "ACTIVA" },
+  const [catalogo, perfiles] = await Promise.all([
+    cargarCatalogo(),
+    prisma.perfil.findMany({
+      where: {
+        activo: true,
+        requiere_factura: true,
+        cuentas: {
+          some: { estado: "ACTIVA" },
+        },
       },
-    },
-    include: {
-      cuentas: {
-        where: { estado: "ACTIVA" },
-        select: { id: true, descripcion: true, costo_mensual: true, softguard_ref: true },
+      include: {
+        cuentas: {
+          where: { estado: "ACTIVA" },
+          select: { id: true, descripcion: true, costo_mensual: true, softguard_ref: true },
+        },
       },
-    },
-    orderBy: { nombre: "asc" },
-  });
+      orderBy: { nombre: "asc" },
+    }),
+  ]);
+
+  // Catálogo, tarifa y contrataciones de TODAS las cuentas por adelantado: el
+  // loop de abajo no puede pegarle a la base una vez por cuenta.
+  const cuentaIds = perfiles.flatMap((p) => p.cuentas.map((c) => c.id));
+  const [tarifaBase, contratacionesPorCuenta] = await Promise.all([
+    tarifaEstandarVigente(periodo_desde, catalogo),
+    contratacionesVigentes(cuentaIds, periodo_desde),
+  ]);
+  const idsServicioPorCodigo = new Map<string, string>();
+  for (const servicio of catalogo.values()) {
+    if (servicio.id) idsServicioPorCodigo.set(servicio.codigo, servicio.id);
+  }
 
   const resultado: ResultadoBorradores = { creadas: 0, omitidas: 0, errores: [] };
 
@@ -66,22 +79,30 @@ export async function prepararBorradoresFactura(
         continue;
       }
 
-      // Armar ítems — uno por cuenta activa
-      const items = perfil.cuentas.map((cuenta) => {
-        const precio = cuenta.costo_mensual ?? tarifaBase;
-        return {
+      // Armar ítems — uno por concepto contratado de cada cuenta activa
+      const items = perfil.cuentas.flatMap((cuenta) =>
+        conceptosDeCuenta({
+          costoMensual: cuenta.costo_mensual === null ? null : Number(cuenta.costo_mensual),
+          contrataciones: contratacionesPorCuenta.get(cuenta.id) ?? [],
+          catalogo,
+          tarifaEstandar: tarifaBase,
+          al: periodo_desde,
+        }).map((concepto) => ({
           cuenta_id: cuenta.id,
-          descripcion: "mantenimiento y servicio de alarma",
-          cantidad: 1,
-          precio_unit: precio,
-          subtotal:    precio,
-        };
-      });
-
-      const subtotal = items.reduce(
-        (acc, it) => acc + Number(it.subtotal),
-        0
+          servicio_id: concepto.servicio_codigo
+            ? (idsServicioPorCodigo.get(concepto.servicio_codigo) ?? null)
+            : null,
+          descripcion: concepto.descripcion,
+          cantidad:    concepto.cantidad,
+          precio_unit: concepto.precio_unit,
+          subtotal:    concepto.subtotal,
+        })),
       );
+
+      // Redondeo a 2 decimales: con varios conceptos por cuenta la suma cruda
+      // puede arrastrar residuo binario y el total de la factura tiene que ser
+      // exactamente la suma de sus ítems.
+      const subtotal = Math.round(items.reduce((acc, it) => acc + it.subtotal, 0) * 100) / 100;
 
       const fecha_vto = new Date(periodo_desde);
       fecha_vto.setDate(siteConfig.fiscal.diaVtoPago);
