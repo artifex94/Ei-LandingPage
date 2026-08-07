@@ -1,5 +1,3 @@
-import "server-only";
-
 import { prisma } from "@/lib/prisma/client";
 import { TARIFA_FALLBACK_PESOS } from "@/lib/constants/billing";
 import {
@@ -16,6 +14,16 @@ import {
  *
  * Regla de performance: el cron mensual recorre ~200 cuentas, así que todo lo
  * que se necesita para el loop se trae ANTES en una sola query. Nada de N+1.
+ *
+ * SIN `import "server-only"` A PROPÓSITO: este módulo lo comparten el runtime de
+ * Next y los CLI que corren con `tsx` fuera del bundler —el cron mensual
+ * (scripts/cron-mensual.ts, vía src/lib/cron/cierre-mensual.ts) y la migración
+ * de tarifas (scripts/migrar-cuentas-a-servicios.ts)—. `server-only` es un
+ * marcador que sólo resuelve el bundler de Next: bajo Node es un paquete que no
+ * está instalado y el `require` muere con `Cannot find module 'server-only'`
+ * antes de ejecutar una sola línea. El guardián contra el cliente sigue estando
+ * donde importa (`src/lib/auth/*`, `src/lib/parametros.ts`) y acá lo cubre
+ * Prisma: un Client Component que importe esto no compila igual.
  *
  * PRE-MIGRACIÓN — las tablas `servicios`, `servicio_precios` y
  * `cuenta_servicios` recién existen cuando se aplica
@@ -34,26 +42,34 @@ function aServicioCatalogo(row: {
   id: string;
   codigo: string;
   nombre: string;
+  descripcion: string | null;
   tipo: string;
   ambito: string;
   facturable: boolean;
+  contratable_online: boolean;
   activo: boolean;
   grupo_exclusivo: string | null;
   requiere_codigo: string | null;
   permite_cantidad: boolean;
+  metadata: string | null;
+  orden: number;
   precios: { monto: unknown; vigente_desde: Date }[];
 }): ServicioCatalogo {
   return {
     id: row.id,
     codigo: row.codigo,
     nombre: row.nombre,
+    descripcion: row.descripcion,
     tipo: row.tipo as ServicioCatalogo["tipo"],
     ambito: row.ambito as ServicioCatalogo["ambito"],
     facturable: row.facturable,
+    contratable_online: row.contratable_online,
     activo: row.activo,
     grupo_exclusivo: row.grupo_exclusivo,
     requiere_codigo: row.requiere_codigo,
     permite_cantidad: row.permite_cantidad,
+    metadata: row.metadata,
+    orden: row.orden,
     // Decimal de Prisma → number explícito: sumar Decimals como strings da
     // resultados absurdos ("20000" + "10000" = "2000010000").
     precios: row.precios.map((p) => ({ monto: Number(p.monto), vigente_desde: p.vigente_desde })),
@@ -77,13 +93,17 @@ export async function cargarCatalogo(): Promise<Map<string, ServicioCatalogo>> {
         id: true,
         codigo: true,
         nombre: true,
+        descripcion: true,
         tipo: true,
         ambito: true,
         facturable: true,
+        contratable_online: true,
         activo: true,
         grupo_exclusivo: true,
         requiere_codigo: true,
         permite_cantidad: true,
+        metadata: true,
+        orden: true,
         precios: { select: { monto: true, vigente_desde: true }, orderBy: { vigente_desde: "asc" } },
       },
       orderBy: [{ orden: "asc" }, { codigo: "asc" }],
@@ -108,6 +128,7 @@ type FilaContratacion = {
 
 function aContratacion(row: FilaContratacion): ContratacionVigente {
   return {
+    cuenta_id: row.cuenta_id,
     servicio_codigo: row.servicio.codigo,
     cantidad: row.cantidad,
     precio_pactado: row.precio_pactado === null ? null : Number(row.precio_pactado),
@@ -215,8 +236,8 @@ export async function contratacionesDelTitular(perfilId: string, al: Date): Prom
 }
 
 /**
- * Cierra (`vigente_hasta = al`) las contrataciones abiertas de una cuenta.
- * Se llama cuando la instalación se da de BAJA_DEFINITIVA.
+ * Cierra las contrataciones abiertas de una cuenta. Se llama cuando la
+ * instalación se da de BAJA_DEFINITIVA.
  *
  * Por qué hace falta: el cierre mensual sólo recorre cuentas ACTIVA, así que
  * una contratación que queda abierta en una cuenta muerta deja de cobrarse
@@ -225,16 +246,27 @@ export async function contratacionesDelTitular(perfilId: string, al: Date): Prom
  * re-alta en otra cuenta del mismo titular. Cerrarlas deja el estado explícito:
  * si el cliente sigue usando la app, se vuelve a contratar en una cuenta viva.
  *
+ * Las SOLICITADA se CANCELAN en vez de cerrarse con fecha: nunca llegaron a
+ * cobrar, así que "estuvo vigente hasta el X" sería falso. Además, una fila
+ * SOLICITADA con `vigente_hasta` seguía apareciendo en la cola de
+ * /admin/servicios como si se pudiera confirmar.
+ *
  * Best-effort: mientras el SQL del catálogo no esté aplicado la tabla no
  * existe y la baja de la cuenta ya se guardó igual.
  */
 export async function cerrarContratacionesDeCuenta(cuentaId: string, al: Date): Promise<number> {
   try {
-    const { count } = await prisma.cuentaServicio.updateMany({
-      where: { cuenta_id: cuentaId, vigente_hasta: null, estado: { not: "CANCELADA" } },
-      data: { vigente_hasta: al },
-    });
-    return count;
+    const [canceladas, cerradas] = await prisma.$transaction([
+      prisma.cuentaServicio.updateMany({
+        where: { cuenta_id: cuentaId, vigente_hasta: null, estado: "SOLICITADA" },
+        data: { estado: "CANCELADA" },
+      }),
+      prisma.cuentaServicio.updateMany({
+        where: { cuenta_id: cuentaId, vigente_hasta: null, estado: "ACTIVA" },
+        data: { vigente_hasta: al },
+      }),
+    ]);
+    return canceladas.count + cerradas.count;
   } catch (err) {
     console.warn("[servicios/catalogo] no se pudieron cerrar las contrataciones de la cuenta:", err);
     return 0;

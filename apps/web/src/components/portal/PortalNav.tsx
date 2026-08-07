@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   ShieldCheck, CreditCard, Headphones, FolderOpen, User,
-  Bell, CalendarDays, Clock, MessageSquareWarning,
+  Bell, CalendarDays, Clock, MessageSquareWarning, PackageOpen,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { LogoutButton } from "@/components/ui/LogoutButton";
@@ -34,6 +34,12 @@ const NAV_CLIENTE: NavDef[] = [
     label: "Pagos",
     mobileLabel: "Pagos",
     icon: CreditCard,
+  },
+  {
+    href: "/portal/servicios",
+    label: "Mis servicios",
+    mobileLabel: "Servicios",
+    icon: PackageOpen,
   },
   {
     href: "/portal/soporte",
@@ -69,12 +75,18 @@ const ITEM_EVENTOS: NavDef = {
   icon: Bell,
 };
 
+// El bottom nav tiene un máximo de 5 destinos: más ítems achican el target
+// táctil por debajo del mínimo accesible y convierten la barra en una lista.
+//
 // En mobile, Eventos reemplaza a Documentos (consulta esporádica, accesible
 // desde los accesos rápidos del dashboard y el nav desktop). Sugerencias
-// queda afuera del bottom nav (5 destinos máximo): se accede desde los
-// accesos rápidos del dashboard y el nav desktop.
+// queda afuera, y "Mis servicios" TAMBIÉN: es una pantalla de consulta
+// ocasional (¿qué tengo contratado? ¿cuánto pago?) y entrar la costaría sacar
+// Actividad, que es lo que un cliente de monitoreo mira todos los días. Se
+// llega desde los accesos rápidos del dashboard, desde el desglose de
+// /portal/pagos y desde el nav desktop.
 const NAV_CLIENTE_MOBILE: NavDef[] = NAV_CLIENTE
-  .filter((nav) => nav.href !== "/portal/feedback")
+  .filter((nav) => nav.href !== "/portal/feedback" && nav.href !== "/portal/servicios")
   .map((nav) => (nav.href === "/portal/documentos" ? ITEM_EVENTOS : nav));
 
 const NAV_EMPLEADO_MOBILE: NavDef[] = [

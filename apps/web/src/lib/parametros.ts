@@ -1,4 +1,12 @@
-import "server-only";
+/**
+ * Parámetros de negocio configurables sin deploy.
+ *
+ * SIN `import "server-only"` A PROPÓSITO: lo consume el cierre mensual
+ * (src/lib/cron/cierre-mensual.ts), que corre tanto desde /api/cron como desde
+ * `npx tsx scripts/cron-mensual.ts`. `server-only` es un marcador que sólo
+ * resuelve el bundler de Next; bajo Node el paquete no existe y el CLI muere
+ * con `Cannot find module 'server-only'` antes de ejecutar nada.
+ */
 
 import { cache } from "react";
 import { prisma } from "@/lib/prisma/client";

@@ -14,6 +14,9 @@ import { BotonEnviarWhatsApp } from "@/components/admin/BotonEnviarWhatsApp";
 import { motivosDeCobranza, motivosGenerales, agruparPagosPorCuenta, UMBRAL_MORA } from "@/lib/mensajeria-motivos";
 import { getParam } from "@/lib/parametros";
 import { tarifaEstandarVigente } from "@/lib/servicios/catalogo";
+import { cargarPanelServicios } from "@/lib/servicios/panel";
+import { PanelServicios, type BloqueDesglose } from "@/components/admin/servicios/PanelServicios";
+import { aValorInputFecha, proximoInicioDeMes } from "@/lib/constants/servicios";
 
 const getClientePerfil = cache(async (id: string) => {
   return prisma.perfil.findUnique({
@@ -144,6 +147,31 @@ export default async function ClienteDetallePage({
     ...motivosDeCobranza(perfil.nombre, pagosMotivos, pagosPorCuenta, umbralMora),
     ...motivosGenerales(perfil.nombre),
   ];
+
+  // Servicios del titular. Los de ámbito TITULAR van en su propio bloque
+  // (valen para TODAS sus instalaciones aunque se cobren en una sola) y cada
+  // cuenta muestra aparte lo suyo: mezclarlos haría creer que SmartPanics se
+  // paga una vez por domicilio.
+  const panel = await cargarPanelServicios(perfil.id);
+  const bloquesServicios: BloqueDesglose[] = [
+    ...(panel.resumen.lineasTitular.length > 0
+      ? [
+          {
+            titulo: "Servicios del titular",
+            ayuda: "Valen para todas las instalaciones del cliente; se cobran en una sola.",
+            lineas: panel.resumen.lineasTitular,
+            total: panel.resumen.subtotalTitular,
+          },
+        ]
+      : []),
+    ...panel.resumen.cuentas.map((c) => ({
+      titulo: c.descripcion,
+      ayuda: "Abono y adicionales de esta instalación.",
+      lineas: c.lineas,
+      total: c.subtotal,
+    })),
+  ];
+  const cuentaPortadora = panel.cuentas[0];
 
   return (
     <div className="space-y-8">
@@ -312,6 +340,30 @@ export default async function ClienteDetallePage({
         {/* Agregar nueva cuenta */}
         <NuevaCuentaForm perfilId={id} />
       </section>
+
+      {/* Servicios contratados del titular */}
+      {cuentaPortadora && (
+        <section aria-labelledby="servicios-heading">
+          <h2 id="servicios-heading" className="text-lg font-semibold text-white mb-1">
+            Servicios contratados
+          </h2>
+          <p className="text-sm text-slate-400 mb-4">
+            Todo lo que el cliente paga por mes, agrupado por lo que vale para él y por lo que paga
+            cada instalación.
+          </p>
+          <PanelServicios
+            cuentaId={cuentaPortadora.id}
+            cuentaDescripcion={cuentaPortadora.descripcion}
+            cuentas={panel.cuentas}
+            contrataciones={panel.contrataciones}
+            opcionesPorCuenta={panel.opcionesPorCuenta}
+            bloques={bloquesServicios}
+            total={panel.resumen.total}
+            fechaSugerida={aValorInputFecha(proximoInicioDeMes())}
+            permiteElegirCuenta={panel.cuentas.length > 1}
+          />
+        </section>
+      )}
 
       {/* Solicitudes de cambio de datos pendientes */}
       {perfil.solicitudes_cambio.length > 0 && (

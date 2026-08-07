@@ -111,13 +111,32 @@ describe("AdminSidebar — sección Tesorería", () => {
     ]);
   });
 
-  it("Clientes deja de mezclar plata: solo padrón y mensajería", () => {
+  it("Clientes deja de mezclar plata: padrón, catálogo comercial y mensajería", () => {
     render(<AdminSidebar nombreAdmin="Ramiro" />);
     expect(hrefsDeSeccion("clientes")).toEqual([
       "/admin/clientes",
       "/admin/cuentas",
+      "/admin/servicios",
       "/admin/mensajeria",
     ]);
+  });
+
+  it("el badge de servicios cuenta las solicitudes que esperan confirmación", () => {
+    render(<AdminSidebar nombreAdmin="Ramiro" serviciosSolicitados={2} />);
+    const lista = document.getElementById("nav-section-clientes")!;
+    const link = within(lista)
+      .getAllByRole("link")
+      .find((l) => l.getAttribute("href") === "/admin/servicios");
+    expect(link).toHaveTextContent("Servicios");
+    expect(link).toHaveTextContent("2");
+  });
+
+  it("entrar directo a servicios abre la sección Clientes", () => {
+    pathname = "/admin/servicios";
+    render(<AdminSidebar nombreAdmin="Ramiro" />);
+    expect(
+      within(navDesktop()).getByRole("button", { name: /Clientes/ })
+    ).toHaveAttribute("aria-expanded", "true");
   });
 
   it("el badge de morosidad viaja con el item a su nueva sección", () => {

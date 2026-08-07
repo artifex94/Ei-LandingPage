@@ -66,6 +66,23 @@ export interface ServicioCatalogo {
    * lo mira (por eso es opcional y los tests no lo pasan).
    */
   id?: string;
+  /**
+   * Campos COMERCIALES: los completa la capa de I/O y los consumen las
+   * pantallas (catálogo del portal, ficha del servicio, CRUD del admin). El
+   * cálculo del importe NO los mira — igual que `id`, viajan acá para que
+   * exista un solo `Map<codigo, servicio>` en todo el sistema en vez de dos
+   * estructuras que hay que mantener sincronizadas.
+   *
+   * Son opcionales porque los tests del cálculo no los necesitan. Ojo con
+   * `contratable_online`: al leerlo como `!servicio.contratable_online` un
+   * catálogo que no lo cargó deja de ofrecer TODO en el portal, que es el
+   * default seguro (nunca se vende de más por un dato faltante).
+   */
+  contratable_online?: boolean;
+  descripcion?: string | null;
+  /** JSON plano con la ficha comercial. Ver `parseMetadataServicio`. */
+  metadata?: string | null;
+  orden?: number;
 }
 
 /** Contratación de un servicio por parte de una cuenta portadora. */
@@ -78,6 +95,14 @@ export interface ContratacionVigente {
   vigente_desde: Date;
   /** null = sigue vigente. Con fecha, el límite es EXCLUSIVO. */
   vigente_hasta: Date | null;
+  /**
+   * Cuenta PORTADORA (donde se cobra). Lo completa la capa de I/O; el cálculo
+   * del importe no lo mira —`conceptosDeCuenta` ya recibe las contrataciones de
+   * UNA cuenta— pero `validarContratacion` sí, para exigir que una expansión se
+   * cobre donde está su prerequisito. Opcional para no obligar a los tests del
+   * cálculo a inventar ids.
+   */
+  cuenta_id?: string;
 }
 
 /** Línea de cobro resultante. Alimenta `PagoItem` y `FacturaItem` sin transformar. */
@@ -300,7 +325,8 @@ export function importeMensual(conceptos: ConceptoFacturable[]): number {
  *    `cuenta_servicios_vigente_key` (su predicado es `estado <> 'CANCELADA'`),
  *    así que sin este chequeo la app diría OK y la base tiraría un 500;
  *  - exclusividad por `grupo_exclusivo` (SP_BASE vs SP_FULL);
- *  - prerequisito por `requiere_codigo` (SP_EXP_15 requiere SP_FULL vigente).
+ *  - prerequisito por `requiere_codigo` (SP_EXP_15 requiere SP_FULL vigente) y,
+ *    cuando se conoce la cuenta portadora, en la MISMA instalación que él.
  */
 export function validarContratacion(
   nueva: ContratacionVigente,
@@ -355,12 +381,28 @@ export function validarContratacion(
   }
 
   if (servicio.requiere_codigo) {
-    const tienePrerequisito = enConflicto.some((c) => c.servicio_codigo === servicio.requiere_codigo);
-    if (!tienePrerequisito) {
-      const requerido = catalogo.get(servicio.requiere_codigo);
+    const requerido = catalogo.get(servicio.requiere_codigo);
+    const soportes = enConflicto.filter((c) => c.servicio_codigo === servicio.requiere_codigo);
+    if (soportes.length === 0) {
       return {
         ok: false,
         error: `${servicio.nombre} requiere tener ${requerido?.nombre ?? servicio.requiere_codigo} vigente.`,
+      };
+    }
+
+    // MISMA cuenta portadora, no sólo el mismo titular. `conceptosDeCuenta`
+    // resuelve el prerequisito DENTRO de la cuenta que factura (es la única
+    // lista de contrataciones que ve), así que una expansión registrada en otra
+    // instalación del titular pasaría el alta y después no se cobraría nunca:
+    // el cliente la vería "Activo" en el portal sin pagarla ni un mes. Con los
+    // dos ámbitos siendo TITULAR el trigger de la base tampoco lo frena.
+    const enLaMismaCuenta =
+      nueva.cuenta_id === undefined ||
+      soportes.some((c) => c.cuenta_id === undefined || c.cuenta_id === nueva.cuenta_id);
+    if (!enLaMismaCuenta) {
+      return {
+        ok: false,
+        error: `${servicio.nombre} se cobra en la misma instalación que ${requerido?.nombre ?? servicio.requiere_codigo}: contratalo ahí.`,
       };
     }
   }
