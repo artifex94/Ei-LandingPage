@@ -42,6 +42,9 @@ export interface ContratacionDetalle {
   vigenteHasta: string | null;
   cuentaId: string;
   cuentaDescripcion: string;
+  /** Ficha comercial (JSON de `Servicio.metadata`) para mostrar qué incluye. */
+  metadata: string | null;
+  descripcion: string | null;
   /** Nombres de los servicios vigentes que caerían con éste (prerequisito). */
   dependientes: string[];
 }
@@ -50,6 +53,8 @@ export interface OpcionPanel {
   codigo: string;
   nombre: string;
   descripcion: string | null;
+  /** Ficha comercial (JSON de `Servicio.metadata`). */
+  metadata: string | null;
   ambito: string;
   precio: number | null;
   permiteCantidad: boolean;
@@ -169,6 +174,8 @@ export async function cargarPanelServicios(
       vigenteHasta: fila.vigente_hasta ? iso(fila.vigente_hasta) : null,
       cuentaId: fila.cuenta_id,
       cuentaDescripcion: descripcionPorCuenta.get(fila.cuenta_id) ?? "—",
+      metadata: servicio?.metadata ?? null,
+      descripcion: servicio?.descripcion ?? null,
       dependientes:
         fila.vigente_hasta === null && fila.estado !== "CANCELADA"
           ? dependientesDe(fila.servicio.codigo, universo, catalogo).map(
@@ -210,6 +217,7 @@ export async function cargarPanelServicios(
       codigo: o.servicio.codigo,
       nombre: o.servicio.nombre,
       descripcion: o.servicio.descripcion ?? null,
+      metadata: o.servicio.metadata ?? null,
       ambito: o.servicio.ambito,
       precio: o.precio,
       permiteCantidad: o.servicio.permite_cantidad,
