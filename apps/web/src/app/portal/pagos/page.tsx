@@ -1,12 +1,30 @@
 import type { Metadata } from "next";
 import { requireSesion } from "@/lib/auth/session";
 import { prisma } from "@/lib/prisma/client";
+import type { Prisma } from "@/generated/prisma/client";
 import { CalendarioPagos, type PagoPlano } from "@/components/portal/CalendarioPagos";
 import { BannerDeudaTotal } from "@/components/portal/BannerDeudaTotal";
 import { PortalPageHeader } from "@/components/portal/PortalPageHeader";
 import Select from "@/components/ui/Select";
 
 export const metadata: Metadata = { title: "Mis pagos" };
+
+type PagoConItems = Prisma.PagoGetPayload<{ include: { items: true } }>;
+
+/** Decimal → number en el borde, tanto en el importe como en cada ítem. */
+function aPagoPlano(pago: PagoConItems): PagoPlano {
+  return {
+    ...pago,
+    importe: Number(pago.importe),
+    items: pago.items.map((item) => ({
+      id: item.id,
+      descripcion: item.descripcion,
+      cantidad: item.cantidad,
+      precio_unit: Number(item.precio_unit),
+      subtotal: Number(item.subtotal),
+    })),
+  };
+}
 
 export default async function PagosPage({
   searchParams,
@@ -34,6 +52,9 @@ export default async function PagosPage({
         pagos: {
           where: { anio },
           orderBy: { mes: "asc" },
+          // El desglose viaja con el pago: son ~12 pagos por cuenta y un
+          // include evita una segunda vuelta por mes.
+          include: { items: { orderBy: { descripcion: "asc" } } },
         },
       },
       orderBy: { descripcion: "asc" },
@@ -51,7 +72,7 @@ export default async function PagosPage({
     for (const p of cuenta.pagos) {
       if (p.estado === "PENDIENTE" || p.estado === "VENCIDO") {
         deudas.push({
-          pago: { ...p, importe: Number(p.importe) },
+          pago: aPagoPlano(p),
           descripcionCuenta: cuenta.descripcion,
         });
       }
@@ -118,7 +139,7 @@ export default async function PagosPage({
                 </span>
               </div>
               <CalendarioPagos
-                pagos={cuenta.pagos.map((p) => ({ ...p, importe: Number(p.importe) }))}
+                pagos={cuenta.pagos.map(aPagoPlano)}
                 anio={anio}
                 cuentaId={cuenta.id}
               />

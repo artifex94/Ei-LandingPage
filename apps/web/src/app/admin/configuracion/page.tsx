@@ -9,11 +9,11 @@ import { TutorialContextual } from "@/components/admin/TutorialContextual";
 const TUTORIAL_CONFIGURACION = [
   {
     titulo: "Tarifa estándar",
-    descripcion: "Es el importe mensual que se aplica a nuevas cuentas. Las cuentas existentes mantienen su tarifa individual hasta que la actualices.",
+    descripcion: "Es el precio del abono base del catálogo: lo pagan todas las cuentas que no tengan un precio propio. Las que tienen un acuerdo particular no se ven afectadas.",
   },
   {
     titulo: "Historial de tarifas",
-    descripcion: "Cada cambio queda registrado con fecha. Permite ver la evolución de precios y auditar cuándo se actualizó.",
+    descripcion: "Cada cambio queda registrado con fecha, acá y como escalón del abono base en Servicios. Para programar una suba a futuro usá Servicios: acá el cambio rige desde hoy.",
   },
   {
     titulo: "Datos fiscales",
