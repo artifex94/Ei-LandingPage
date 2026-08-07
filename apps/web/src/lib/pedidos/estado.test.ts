@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  ESTADOS_CON_STOCK_EN_JUEGO,
   ESTADOS_PEDIDO,
   esEstadoFinalPedido,
   esEstadoPedido,
@@ -8,6 +9,7 @@ import {
   siguienteAvanceManual,
   tieneReservaViva,
   tieneSalidaFisica,
+  tieneStockEnJuego,
   validarAvanceManual,
   validarTransicionPedido,
   type EstadoPedido,
@@ -190,5 +192,38 @@ describe("cobertura del enum", () => {
         );
       }
     }
+  });
+});
+
+describe("tieneStockEnJuego", () => {
+  it("es true mientras el pedido pueda mover stock", () => {
+    // Reservado (PENDIENTE_PAGO) o ya salido y devolvible (PAGADO / EN_PREPARACION).
+    expect(tieneStockEnJuego("PENDIENTE_PAGO")).toBe(true);
+    expect(tieneStockEnJuego("PAGADO")).toBe(true);
+    expect(tieneStockEnJuego("EN_PREPARACION")).toBe(true);
+  });
+
+  it("es false en los estados que ya no mueven nada", () => {
+    // COMPLETADO entregó, CANCELADO devolvió: ninguno vuelve a tocar el depósito.
+    expect(tieneStockEnJuego("COMPLETADO")).toBe(false);
+    expect(tieneStockEnJuego("CANCELADO")).toBe(false);
+  });
+
+  it("es exactamente la unión de reserva viva y salida física", () => {
+    for (const estado of ESTADOS_PEDIDO) {
+      expect(tieneStockEnJuego(estado)).toBe(
+        tieneReservaViva(estado) || tieneSalidaFisica(estado),
+      );
+    }
+  });
+
+  it("ESTADOS_CON_STOCK_EN_JUEGO lista justo esos estados", () => {
+    // Es lo que congela la receta de un kit: si la receta cambiara con pedidos
+    // en curso, se liberarían cantidades distintas de las apartadas.
+    expect([...ESTADOS_CON_STOCK_EN_JUEGO]).toEqual([
+      "PENDIENTE_PAGO",
+      "PAGADO",
+      "EN_PREPARACION",
+    ]);
   });
 });

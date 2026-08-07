@@ -1298,8 +1298,9 @@ model Producto {
   imagen_url           String?
   activo               Boolean           @default(true)
 
-  // Puente OPCIONAL con el catálogo de insumos de OT. Declarado sin lógica
-  // todavía: lo va a usar el descuento automático al cerrar una OT.
+  // Puente OPCIONAL con el catálogo de insumos de OT: cuando el técnico carga
+  // este material al cerrar una orden, la mercadería sale del depósito y se
+  // descuenta de este SKU (ver src/lib/ot-consumo-stock.ts).
   material_id String?           @unique
   material    MaterialCatalogo? @relation(fields: [material_id], references: [id])
 
@@ -1309,8 +1310,43 @@ model Producto {
   movimientos MovimientoStock[]
   items       PedidoItem[]
 
+  /// Partes que componen este producto cuando es un KIT VIRTUAL. Si la lista
+  /// tiene filas, el producto NO tiene stock propio: su disponibilidad se
+  /// calcula desde los componentes y venderlo los descuenta a ellos.
+  componentes ProductoComponente[] @relation("KitComponentes")
+  /// Kits que incluyen este producto como parte.
+  integra_kits ProductoComponente[] @relation("ComponenteDeKit")
+
   @@index([activo, categoria])
   @@map("productos")
+}
+
+/// Receta de un KIT: qué productos lo componen y en qué cantidad.
+///
+/// Un `Producto` con filas acá es VIRTUAL: no tiene existencias propias, se
+/// arma en el momento de la venta. Su disponibilidad es
+/// `min(floor(disponible(componente) / cantidad))` y venderlo descuenta los
+/// componentes, nunca al kit. La alternativa —kit con stock propio— cuenta las
+/// mismas cámaras dos veces (como stock de cámara Y como stock de kit) y deja
+/// vender mercadería que no existe.
+///
+/// Un kit no puede ser componente de sí mismo (CHECK en la base) ni de otro
+/// kit: los componentes son siempre productos FÍSICOS, así la fórmula es de un
+/// solo nivel y no hay ciclos posibles (trigger `producto_componentes_valida`).
+model ProductoComponente {
+  id            String   @id @default(uuid())
+  kit_id        String
+  kit           Producto @relation("KitComponentes", fields: [kit_id], references: [id], onDelete: Cascade)
+  componente_id String
+  componente    Producto @relation("ComponenteDeKit", fields: [componente_id], references: [id])
+  /// Unidades del componente que entran en UN kit. Siempre >= 1.
+  cantidad      Int
+  created_at    DateTime @default(now())
+
+  @@unique([kit_id, componente_id])
+  @@index([kit_id])
+  @@index([componente_id])
+  @@map("producto_componentes")
 }
 
 /// Kardex del stock FÍSICO. Una fila por movimiento, con el stock ANTES y

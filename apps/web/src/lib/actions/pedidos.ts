@@ -11,7 +11,8 @@ import { getParam } from "@/lib/parametros";
 import { refPedido } from "@/lib/pagos/referencia-externa";
 import { RUTAS_REVALIDAR_TIENDA } from "@/lib/pagos/rutas-revalidacion";
 import { estadoFinancieroTitular, MENSAJE_CHECKOUT_BLOQUEADO } from "@/lib/billing-titular";
-import { ordenarParaReserva, totalPedido } from "@/lib/stock";
+import { totalPedido } from "@/lib/stock";
+import { expandirRenglonesDePedido, kitsQueContienen } from "@/lib/tienda/kits";
 import { esConflictoStock, MENSAJE_CONFLICTO_STOCK, moverStockEnTx } from "@/lib/stock-tx";
 import {
   esEstadoPedido,
@@ -32,6 +33,7 @@ import { acreditarPedido, ErrorAcreditacionPedido } from "@/lib/pedidos/acredita
 import { ACCION_INCIDENTE_RESUELTO } from "@/lib/pedidos/incidentes-pago";
 import { liberarReservasVencidas as liberarReservasVencidasLib } from "@/lib/pedidos/liberar-reservas";
 import { DIAS_VENCE_AVISO_TRANSFERENCIA } from "@/lib/constants/billing";
+import { Prisma } from "@/generated/prisma/client";
 import type { MetodoPago } from "@/generated/prisma/client";
 
 /**
@@ -162,9 +164,37 @@ export async function crearPedido(input: {
   // reserva zombi al rearmar el pedido). Liberar acá lo vencido de ESTE titular
   // y de LOS PRODUCTOS del carrito cuesta un SELECT indexado y hace que el TTL
   // signifique lo que dice.
+  //
+  // La reserva zombi que congela un sensor puede venir de un pedido viejo que
+  // pidió el sensor SUELTO o de uno que pidió un KIT que lo lleva, y el criterio
+  // del barrido mira los renglones del pedido ajeno (donde figura lo que el
+  // cliente eligió), no el contador de reservado. O sea que hay que barrer en
+  // las DOS direcciones:
+  //
+  //   hacia abajo  kit del carrito  → sus componentes (el pedido viejo pidió la
+  //                                   parte suelta y nosotros venimos por el combo)
+  //   hacia arriba producto del carrito → los kits que lo llevan (el pedido viejo
+  //                                   pidió el combo y nosotros venimos por la parte)
+  //
+  // Sin la segunda, las unidades quedaban congeladas hasta la corrida del cron
+  // DIARIO: hasta 24 h de venta perdida sobre mercadería que está en el estante.
+  const idsDelCarrito = normalizados.items.map((i) => i.productoId);
+  const [expandidoParaBarrido, kitsQueLosLlevan] = await Promise.all([
+    expandirRenglonesDePedido(
+      prisma,
+      normalizados.items.map((i) => ({ producto_id: i.productoId, cantidad: i.cantidad })),
+    ),
+    kitsQueContienen(prisma, idsDelCarrito),
+  ]);
   await liberarReservasVencidasLib(prisma, ahora, {
     perfilId: sesion.userId,
-    productoIds: normalizados.items.map((i) => i.productoId),
+    productoIds: [
+      ...new Set([
+        ...idsDelCarrito,
+        ...expandidoParaBarrido.map((i) => i.producto_id),
+        ...kitsQueLosLlevan,
+      ]),
+    ],
   });
 
   // Tope de pedidos abiertos: se cuenta DESPUÉS del barrido para no penalizar a
@@ -185,6 +215,8 @@ export async function crearPedido(input: {
           nombre: true,
           precio_venta: true,
           requiere_instalacion: true,
+          // Sólo para poder nombrar el kit si falla la reserva de una parte.
+          componentes: { select: { componente_id: true } },
         },
       });
       const porId = new Map(productos.map((p) => [p.id, p]));
@@ -196,6 +228,19 @@ export async function crearPedido(input: {
         );
       }
 
+      // Componente → kit que lo trajo al pedido. El cliente eligió el kit, no
+      // la parte: si nos quedamos sin sensores, lo que se agotó "para él" es el
+      // combo. Un componente que además está suelto en el carrito ya tiene su
+      // propio nombre en `porId`, que gana.
+      const nombreDelKitQueLoLleva = new Map<string, string>();
+      for (const producto of productos) {
+        for (const parte of producto.componentes) {
+          if (!nombreDelKitQueLoLleva.has(parte.componente_id)) {
+            nombreDelKitQueLoLleva.set(parte.componente_id, producto.nombre);
+          }
+        }
+      }
+
       const requiereInstalacion = normalizados.items.some(
         (i) => porId.get(i.productoId)!.requiere_instalacion,
       );
@@ -205,11 +250,49 @@ export async function crearPedido(input: {
         );
       }
 
+      // ── Congelar la receta ANTES de leerla ──────────────────────────────────
+      // La receta de un kit se puede editar desde /admin/productos, y esa
+      // edición se niega a correr si hay pedidos con stock en juego. Pero ese
+      // chequeo es un `count` sobre `pedidos`, y este pedido todavía no existe:
+      // sin el lock, el admin puede subir la receta de 2 a 3 sensores JUSTO
+      // entre esta lectura y el INSERT de más abajo, y el pedido quedaría
+      // habiendo apartado 2 con una receta que dice 3. Al vencer, el barrido
+      // liberaría 3 — una unidad robada a otro pedido, y ese otro pedido después
+      // no se puede acreditar.
+      //
+      // El lock va sobre las filas de los productos del carrito Y de sus
+      // componentes, en un solo statement y ordenado por id (mismo criterio
+      // anti-deadlock que la reserva). `guardarComponenteKit` toma el mismo lock
+      // sobre la fila del kit, así que uno de los dos espera al otro.
+      // `Prisma.join` y no un array como parámetro: con el driver adapter, un
+      // `= ANY($1)` depende de cómo el driver serialice el array de JS, y esta
+      // consulta está en el camino crítico de toda compra. `normalizarItemsPedido`
+      // ya garantizó que la lista no viene vacía.
+      const idsSql = Prisma.join(normalizados.items.map((i) => i.productoId));
+      await tx.$queryRaw`
+        SELECT p.id
+          FROM productos p
+         WHERE p.id IN (${idsSql})
+            OR p.id IN (
+                 SELECT pc.componente_id
+                   FROM producto_componentes pc
+                  WHERE pc.kit_id IN (${idsSql})
+               )
+         ORDER BY p.id
+           FOR UPDATE
+      `;
+
       // ── Reserva, renglón por renglón, EN ORDEN ──────────────────────────────
-      // `ordenarParaReserva` es anti-deadlock: dos pedidos concurrentes que
-      // tocan los mismos productos toman los locks de fila en el MISMO orden, así
-      // el segundo espera en vez de abrazarse con el primero (ver src/lib/stock.ts).
-      const enOrden = ordenarParaReserva(
+      // Antes de reservar, los KITS se explotan en sus componentes: un kit
+      // virtual no tiene existencias propias, así que lo que se aparta son las
+      // partes. `expandirRenglonesDePedido` además SUMA las cantidades por
+      // producto (un pedido con el kit "Casa segura" y un sensor suelto reserva
+      // los tres sensores) y ordena con el criterio anti-deadlock: dos pedidos
+      // concurrentes que tocan los mismos productos toman los locks de fila en
+      // el MISMO orden, así el segundo espera en vez de abrazarse con el
+      // primero (ver src/lib/stock.ts y src/lib/tienda/kits.ts).
+      const enOrden = await expandirRenglonesDePedido(
+        tx,
         normalizados.items.map((i) => ({ producto_id: i.productoId, cantidad: i.cantidad })),
       );
 
@@ -227,7 +310,13 @@ export async function crearPedido(input: {
         `;
 
         if (filas === 0) {
-          const nombre = porId.get(item.producto_id)?.nombre ?? "un producto";
+          // El renglón que falló puede ser un COMPONENTE que el cliente nunca
+          // vio en el carrito, así que el mensaje nombra lo que él pidió: el
+          // kit que lo contiene, o el producto suelto si no es parte de ninguno.
+          const nombre =
+            porId.get(item.producto_id)?.nombre ??
+            nombreDelKitQueLoLleva.get(item.producto_id) ??
+            "un producto";
           throw new ErrorOperacionPedido(
             `Nos quedamos sin stock de ${nombre} mientras armabas el pedido. Sacalo del carrito o bajá la cantidad y volvé a intentar.`,
           );
@@ -623,7 +712,11 @@ export async function cancelarPedido(
       // una situación distinta.
       if (claim.count === 0) return false;
 
-      const enOrden = ordenarParaReserva(pedido.items);
+      // Los kits se explotan igual que al reservar: lo que se apartó (o lo que
+      // salió del depósito) fueron los COMPONENTES, así que es lo que hay que
+      // devolver. Liberar por el kit dejaría el contador de reservado inflado
+      // para siempre.
+      const enOrden = await expandirRenglonesDePedido(tx, pedido.items);
 
       if (tieneReservaViva(estadoPrevio)) {
         for (const item of enOrden) {

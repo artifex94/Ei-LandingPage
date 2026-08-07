@@ -96,6 +96,35 @@ export function puedeTransicionar(actual: EstadoPedido, siguiente: EstadoPedido)
   return TRANSICIONES_PEDIDO[actual].includes(siguiente);
 }
 
+/**
+ * ¿Este pedido todavía puede provocar un movimiento de stock?
+ *
+ * Es la unión de los dos de arriba: o tiene mercadería apartada, o la sacó del
+ * depósito y una cancelación tendría que devolverla. COMPLETADO y CANCELADO ya
+ * no mueven nada — el primero entregó, el segundo devolvió.
+ *
+ * Existe por los KITS. Un kit no tiene stock propio: lo que se reserva, se
+ * vende y se devuelve son sus COMPONENTES, expandidos con la receta VIGENTE en
+ * cada momento (ver src/lib/tienda/kits.ts). Si la receta cambiara entre la
+ * reserva y la cancelación, se liberarían cantidades distintas de las que se
+ * apartaron y el contador quedaría desbalanceado para siempre: mercadería
+ * congelada, o peor, liberada de más y prometida dos veces.
+ *
+ * La receta no tiene snapshot (a diferencia del precio, que se congela en
+ * `PedidoItem`) porque el snapshot correcto sería el renglón EXPANDIDO, y eso
+ * cambiaría lo que el cliente ve en su pedido: compró "un kit", no seis piezas.
+ * La alternativa que sí conserva las dos cosas es congelar la RECETA mientras
+ * haya pedidos en juego, que es lo que este predicado habilita.
+ */
+export function tieneStockEnJuego(estado: EstadoPedido): boolean {
+  return tieneReservaViva(estado) || tieneSalidaFisica(estado);
+}
+
+/** Estados en los que un pedido bloquea la edición de la receta de un kit. */
+export const ESTADOS_CON_STOCK_EN_JUEGO: readonly EstadoPedido[] = ESTADOS_PEDIDO.filter(
+  tieneStockEnJuego,
+);
+
 /** Etiquetas para los mensajes de error (el vocabulario visible vive en constants/stock.ts). */
 const NOMBRE_ESTADO: Record<EstadoPedido, string> = {
   PENDIENTE_PAGO: "esperando pago",

@@ -1,16 +1,23 @@
 import { describe, expect, it } from "vitest";
 import {
+  MAX_CANTIDAD_COMPONENTE,
   MAX_UNIDADES,
   disponible,
+  disponibleDeKit,
+  esVirtual,
   estaDisponible,
+  expandirParaStock,
   necesitaReposicion,
   nivelStock,
   ordenarParaReserva,
   resolverConteoStock,
   totalPedido,
   validarAjusteStock,
+  validarComponenteKit,
   validarDevolucion,
   validarSalidaReservada,
+  validarVinculoMaterial,
+  type RecetaKit,
 } from "./stock";
 
 describe("disponible", () => {
@@ -329,5 +336,356 @@ describe("validarDevolucion", () => {
   it("rechaza una cantidad por encima del techo de seguridad", () => {
     expect(validarDevolucion(MAX_UNIDADES).ok).toBe(true);
     expect(validarDevolucion(MAX_UNIDADES + 1).ok).toBe(false);
+  });
+});
+
+// ── Kits ────────────────────────────────────────────────────────────────────
+
+const parte = (cantidad: number, stock: number, reservado = 0) => ({
+  cantidad,
+  componente: { stock, stock_reservado: reservado },
+});
+
+describe("esVirtual", () => {
+  it("un producto sin componentes es físico", () => {
+    expect(esVirtual({ componentes: [] })).toBe(false);
+    expect(esVirtual({ componentes: null })).toBe(false);
+    expect(esVirtual({})).toBe(false);
+  });
+
+  it("un producto con componentes es virtual", () => {
+    expect(esVirtual({ componentes: [parte(1, 5)] })).toBe(true);
+  });
+});
+
+describe("disponibleDeKit", () => {
+  it("el componente más escaso marca el techo", () => {
+    // 10 sensores de a 2 → 5 kits; 3 cámaras de a 1 → 3 kits. Gana el 3.
+    expect(disponibleDeKit([parte(2, 10), parte(1, 3)])).toBe(3);
+  });
+
+  it("redondea para abajo: medio kit no se vende", () => {
+    expect(disponibleDeKit([parte(2, 7)])).toBe(3);
+  });
+
+  it("un componente sin stock deja el kit en cero", () => {
+    expect(disponibleDeKit([parte(1, 8), parte(1, 0)])).toBe(0);
+  });
+
+  it("mira el DISPONIBLE del componente, no su stock físico", () => {
+    // 10 en el depósito pero 9 reservadas por otros pedidos: alcanza para 1 kit.
+    expect(disponibleDeKit([parte(1, 10, 9)])).toBe(1);
+  });
+
+  it("un componente con todo reservado deja el kit en cero", () => {
+    expect(disponibleDeKit([parte(1, 6, 6)])).toBe(0);
+  });
+
+  it("lista vacía es cero: sin receta no hay nada que armar", () => {
+    expect(disponibleDeKit([])).toBe(0);
+  });
+
+  it("una cantidad de cero NO hace infinito el kit: fail-closed", () => {
+    // Dividir por cero daría Infinity y el kit se ofrecería sin límite.
+    expect(disponibleDeKit([parte(0, 10)])).toBe(0);
+    expect(disponibleDeKit([parte(1, 5), parte(0, 10)])).toBe(0);
+  });
+
+  it("una cantidad negativa o con decimales deja el kit sin vender", () => {
+    expect(disponibleDeKit([parte(-1, 10)])).toBe(0);
+    expect(disponibleDeKit([parte(1.5, 10)])).toBe(0);
+  });
+
+  it("un solo componente que alcanza justo para un kit", () => {
+    expect(disponibleDeKit([parte(3, 3)])).toBe(1);
+    expect(disponibleDeKit([parte(4, 3)])).toBe(0);
+  });
+});
+
+describe("disponible con kits", () => {
+  it("sin componentes se comporta EXACTAMENTE como antes", () => {
+    expect(disponible({ stock: 10, stock_reservado: 3 })).toBe(7);
+    expect(disponible({ stock: 10, stock_reservado: 3, componentes: [] })).toBe(7);
+    expect(disponible({ stock: 10, stock_reservado: 3, componentes: null })).toBe(7);
+  });
+
+  it("con componentes ignora el stock propio y calcula desde las partes", () => {
+    // El stock propio de un kit virtual es 0 por invariante; aunque estuviera
+    // sucio, la disponibilidad sale de los componentes.
+    expect(
+      disponible({ stock: 99, stock_reservado: 0, componentes: [parte(2, 10), parte(1, 3)] }),
+    ).toBe(3);
+  });
+
+  it("estaDisponible usa la disponibilidad del kit", () => {
+    const kit = { stock: 0, stock_reservado: 0, componentes: [parte(2, 10)] };
+    expect(estaDisponible(kit, 5)).toBe(true);
+    expect(estaDisponible(kit, 6)).toBe(false);
+  });
+});
+
+describe("nivelStock con kits", () => {
+  it("un kit que se puede armar es NORMAL aunque su stock propio sea 0", () => {
+    // Sin esta regla todo kit figuraría con faltante para siempre: no se repone
+    // un kit, se reponen sus partes.
+    expect(
+      nivelStock({ stock: 0, stock_reservado: 0, stock_minimo: 5, componentes: [parte(1, 9)] }),
+    ).toBe("NORMAL");
+  });
+
+  it("un kit que no se puede armar es SIN_STOCK", () => {
+    expect(
+      nivelStock({ stock: 0, stock_reservado: 0, stock_minimo: 0, componentes: [parte(1, 0)] }),
+    ).toBe("SIN_STOCK");
+  });
+
+  it("los productos físicos no cambian de comportamiento", () => {
+    expect(nivelStock({ stock: 2, stock_reservado: 0, stock_minimo: 2 })).toBe("BAJO");
+    expect(nivelStock({ stock: 9, stock_reservado: 1, stock_minimo: 3 })).toBe("NORMAL");
+  });
+});
+
+describe("expandirParaStock", () => {
+  const KIT = "kit-casa";
+  const SENSOR = "sensor";
+  const CAMARA = "camara";
+  const recetas = new Map<string, RecetaKit[]>([
+    [
+      KIT,
+      [
+        { componente_id: SENSOR, cantidad: 2 },
+        { componente_id: CAMARA, cantidad: 1 },
+      ],
+    ],
+  ]);
+
+  it("sin recetas devuelve lo mismo que entró, ordenado", () => {
+    expect(
+      expandirParaStock(
+        [
+          { producto_id: "z", cantidad: 1 },
+          { producto_id: "a", cantidad: 2 },
+        ],
+        new Map(),
+      ),
+    ).toEqual([
+      { producto_id: "a", cantidad: 2 },
+      { producto_id: "z", cantidad: 1 },
+    ]);
+  });
+
+  it("explota un kit en sus componentes multiplicando por la cantidad pedida", () => {
+    expect(expandirParaStock([{ producto_id: KIT, cantidad: 3 }], recetas)).toEqual([
+      { producto_id: CAMARA, cantidad: 3 },
+      { producto_id: SENSOR, cantidad: 6 },
+    ]);
+  });
+
+  it("SUMA el kit y el mismo componente pedido suelto (no se pisan)", () => {
+    // 1 kit (2 sensores) + 1 sensor suelto = 3 sensores reservados.
+    expect(
+      expandirParaStock(
+        [
+          { producto_id: KIT, cantidad: 1 },
+          { producto_id: SENSOR, cantidad: 1 },
+        ],
+        recetas,
+      ),
+    ).toEqual([
+      { producto_id: CAMARA, cantidad: 1 },
+      { producto_id: SENSOR, cantidad: 3 },
+    ]);
+  });
+
+  it("dos kits que comparten componente suman sus partes en un solo renglón", () => {
+    const dosKits = new Map<string, RecetaKit[]>([
+      [KIT, [{ componente_id: SENSOR, cantidad: 2 }]],
+      ["kit-local", [{ componente_id: SENSOR, cantidad: 3 }]],
+    ]);
+    expect(
+      expandirParaStock(
+        [
+          { producto_id: KIT, cantidad: 1 },
+          { producto_id: "kit-local", cantidad: 2 },
+        ],
+        dosKits,
+      ),
+    ).toEqual([{ producto_id: SENSOR, cantidad: 8 }]);
+  });
+
+  it("devuelve claves ÚNICAS: es lo que sostiene el orden anti-deadlock", () => {
+    const salida = expandirParaStock(
+      [
+        { producto_id: KIT, cantidad: 1 },
+        { producto_id: SENSOR, cantidad: 4 },
+        { producto_id: SENSOR, cantidad: 1 },
+      ],
+      recetas,
+    );
+    expect(new Set(salida.map((r) => r.producto_id)).size).toBe(salida.length);
+    expect(salida).toEqual(ordenarParaReserva(salida));
+  });
+
+  it("una receta vacía trata al producto como físico", () => {
+    expect(
+      expandirParaStock([{ producto_id: KIT, cantidad: 2 }], new Map([[KIT, []]])),
+    ).toEqual([{ producto_id: KIT, cantidad: 2 }]);
+  });
+
+  it("ignora renglones y partes de cantidad no positiva en vez de escribirlos", () => {
+    expect(
+      expandirParaStock(
+        [
+          { producto_id: SENSOR, cantidad: 0 },
+          { producto_id: CAMARA, cantidad: 2 },
+        ],
+        new Map(),
+      ),
+    ).toEqual([{ producto_id: CAMARA, cantidad: 2 }]);
+
+    expect(
+      expandirParaStock(
+        [{ producto_id: KIT, cantidad: 1 }],
+        new Map([[KIT, [{ componente_id: SENSOR, cantidad: 0 }]]]),
+      ),
+    ).toEqual([]);
+  });
+
+  it("lista vacía devuelve lista vacía", () => {
+    expect(expandirParaStock([], recetas)).toEqual([]);
+  });
+});
+
+describe("validarComponenteKit", () => {
+  const base = {
+    kit: { id: "kit", stock: 0, stock_reservado: 0, integraKits: 0, materialVinculado: null },
+    componente: { id: "sensor", tieneComponentes: false },
+    cantidad: 2,
+  };
+
+  it("acepta el caso normal", () => {
+    expect(validarComponenteKit(base)).toEqual({ ok: true });
+  });
+
+  it("rechaza que un kit se lleve a sí mismo", () => {
+    const r = validarComponenteKit({ ...base, componente: { id: "kit", tieneComponentes: false } });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain("sí mismo");
+  });
+
+  it("rechaza cantidades que no son enteros positivos", () => {
+    for (const cantidad of [0, -1, 1.5, Number.NaN]) {
+      expect(validarComponenteKit({ ...base, cantidad }).ok).toBe(false);
+    }
+  });
+
+  it("rechaza una cantidad por encima del techo", () => {
+    expect(validarComponenteKit({ ...base, cantidad: MAX_CANTIDAD_COMPONENTE }).ok).toBe(true);
+    expect(validarComponenteKit({ ...base, cantidad: MAX_CANTIDAD_COMPONENTE + 1 }).ok).toBe(false);
+  });
+
+  it("rechaza cargarle receta a un producto CON stock propio", () => {
+    // Es la regla central: con stock propio Y componentes, la misma mercadería
+    // se contaría dos veces.
+    const r = validarComponenteKit({ ...base, kit: { ...base.kit, stock: 5 } });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain("no tiene stock propio");
+  });
+
+  it("rechaza cargarle receta a un producto con unidades reservadas", () => {
+    expect(
+      validarComponenteKit({ ...base, kit: { ...base.kit, stock_reservado: 1 } }).ok,
+    ).toBe(false);
+  });
+
+  it("rechaza anidar un kit dentro de otro", () => {
+    const r = validarComponenteKit({
+      ...base,
+      componente: { id: "otro-kit", tieneComponentes: true },
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain("ya es un kit");
+  });
+
+  it("rechaza convertir en kit a un producto que ya integra otro kit", () => {
+    // Es el anidamiento por la puerta de atrás.
+    const r = validarComponenteKit({ ...base, kit: { ...base.kit, integraKits: 1 } });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain("componente de otro kit");
+  });
+
+  it("rechaza convertir en kit a un producto vinculado a un insumo de OT", () => {
+    // `validarVinculoMaterial` prohíbe vincular un insumo a un kit; sin esta
+    // regla la misma prohibición se esquivaba invirtiendo el orden, y el vínculo
+    // quedaba muerto: cerrar la OT no movería el depósito y dejaría un faltante
+    // que ningún ajuste puede cerrar.
+    const r = validarComponenteKit({
+      ...base,
+      kit: { ...base.kit, materialVinculado: "Sensor PIR" },
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toContain("Sensor PIR");
+      expect(r.error).toContain("Desvinculalo");
+    }
+  });
+});
+
+describe("validarVinculoMaterial", () => {
+  const base = {
+    producto: { id: "prod", materialIdActual: null, esVirtual: false },
+    material: { id: "mat", unidad: "unidad", productoIdActual: null },
+    unidadAdmiteDecimales: false,
+  };
+
+  it("acepta vincular un insumo contable con un producto libre", () => {
+    expect(validarVinculoMaterial(base)).toEqual({ ok: true });
+  });
+
+  it("acepta re-guardar el vínculo que ya existe", () => {
+    expect(
+      validarVinculoMaterial({
+        producto: { id: "prod", materialIdActual: "mat", esVirtual: false },
+        material: { id: "mat", unidad: "unidad", productoIdActual: "prod" },
+        unidadAdmiteDecimales: false,
+      }),
+    ).toEqual({ ok: true });
+  });
+
+  it("rechaza un producto ya vinculado a OTRO insumo", () => {
+    const r = validarVinculoMaterial({
+      ...base,
+      producto: { id: "prod", materialIdActual: "otro-mat", esVirtual: false },
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain("otro insumo");
+  });
+
+  it("rechaza un insumo ya vinculado a OTRO producto: el vínculo es 1:1", () => {
+    const r = validarVinculoMaterial({
+      ...base,
+      material: { id: "mat", unidad: "unidad", productoIdActual: "otro-prod" },
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain("uno a uno");
+  });
+
+  it("rechaza un insumo medido en metros: el stock es entero", () => {
+    const r = validarVinculoMaterial({
+      ...base,
+      material: { id: "mat", unidad: "metros", productoIdActual: null },
+      unidadAdmiteDecimales: true,
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain("metros");
+  });
+
+  it("rechaza vincular un KIT virtual: no tiene stock propio que descontar", () => {
+    const r = validarVinculoMaterial({
+      ...base,
+      producto: { id: "prod", materialIdActual: null, esVirtual: true },
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain("kit");
   });
 });

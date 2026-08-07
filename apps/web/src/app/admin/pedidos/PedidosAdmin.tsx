@@ -434,6 +434,29 @@ function DialogoDetalle({
                     {item.requiereInstalacion && (
                       <span className="ml-2 text-xs text-sky-300">· con instalación</span>
                     )}
+                    {/*
+                      Qué juntar del depósito. Un kit se arma al prepararlo: sin
+                      esta lista, quien va al estante con el celular lee "1 × Kit
+                      Casa segura" y tiene que salir a /admin/productos a buscar
+                      la receta. Las unidades ya vienen multiplicadas por la
+                      cantidad del renglón.
+                    */}
+                    {item.componentes.length > 0 && (
+                      <div className="mt-1.5 border-l-2 border-slate-700 pl-2.5">
+                        <p className="text-xs text-slate-400">Para armarlo, juntá:</p>
+                        <ul role="list" className="mt-0.5 space-y-0.5">
+                          {item.componentes.map((parte) => (
+                            <li key={parte.sku} className="text-xs text-slate-300">
+                              <span className="font-mono tabular-nums text-white">
+                                {parte.cantidad}×
+                              </span>{" "}
+                              {parte.nombre}{" "}
+                              <span className="font-mono text-slate-500">{parte.sku}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
                   </td>
                   <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-200">
                     {item.cantidad}

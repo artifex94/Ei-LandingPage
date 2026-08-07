@@ -125,7 +125,27 @@ export default async function PedidosAdminPage() {
           cantidad: true,
           precio_unit: true,
           subtotal: true,
-          producto: { select: { requiere_instalacion: true } },
+          producto: {
+            select: {
+              requiere_instalacion: true,
+              // Qué hay que juntar del depósito cuando el renglón es un KIT.
+              // Sin esto, quien prepara el pedido leía "1 × Kit Casa segura" y
+              // tenía que salir a /admin/productos a buscar la receta para
+              // saber que son 1 panel + 2 sensores + 1 sirena.
+              //
+              // Es la receta VIGENTE, no la del momento de la compra: mientras
+              // el pedido tenga stock en juego la receta está congelada (ver
+              // `pedidosQueCongelanLaReceta`), así que para los que se están
+              // preparando es exactamente la que se apartó.
+              componentes: {
+                select: {
+                  cantidad: true,
+                  componente: { select: { sku: true, nombre: true } },
+                },
+                orderBy: { componente: { nombre: "asc" } },
+              },
+            },
+          },
         },
       },
     },
@@ -160,6 +180,13 @@ export default async function PedidosAdminPage() {
       precioUnit: Number(i.precio_unit),
       subtotal: Number(i.subtotal),
       requiereInstalacion: i.producto.requiere_instalacion,
+      // Ya multiplicado por las unidades del renglón: quien arma la caja
+      // necesita cuántos sensores juntar en total, no cuántos trae UN kit.
+      componentes: i.producto.componentes.map((c) => ({
+        sku: c.componente.sku,
+        nombre: c.componente.nombre,
+        cantidad: c.cantidad * i.cantidad,
+      })),
     })),
   }));
 

@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { PackageSearch, Wrench } from "lucide-react";
+import { Package, PackageSearch, Wrench } from "lucide-react";
 import { requireSesion } from "@/lib/auth/session";
 import { estadoFinancieroTitular, MENSAJE_CHECKOUT_BLOQUEADO } from "@/lib/billing-titular";
 import { cargarCuentasElegibles, cargarVitrina } from "@/lib/tienda/vitrina";
@@ -97,6 +97,35 @@ export default async function ProductoPage({ params }: { params: Promise<{ sku: 
             </div>
           )}
 
+          {/*
+            Qué trae el kit. Es la información que decide la compra —"¿el combo
+            incluye la sirena o la tengo que sumar aparte?"— y sin ella el
+            cliente tiene que llamar para preguntar. La cantidad va delante del
+            nombre, como en un remito.
+          */}
+          {ficha.componentes.length > 0 && (
+            <div className="portal-panel p-5">
+              <h2 className="mb-3 text-xs font-black uppercase tracking-[0.14em] text-slate-400">
+                Qué incluye
+              </h2>
+              <ul role="list" className="space-y-2">
+                {ficha.componentes.map((parte) => (
+                  <li
+                    key={parte.productoId}
+                    className="flex items-baseline gap-2.5 text-sm text-slate-200"
+                  >
+                    <Package className="h-4 w-4 shrink-0 translate-y-0.5 text-slate-400" aria-hidden="true" />
+                    <span className="font-mono tabular-nums text-white">{parte.cantidad}×</span>
+                    <span className="min-w-0">{parte.nombre}</span>
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-3 text-xs text-slate-400">
+                El kit se arma con estos productos al momento de prepararlo.
+              </p>
+            </div>
+          )}
+
           {ficha.requiereInstalacion && (
             <p className="flex items-start gap-2 rounded-xl border border-sky-800/50 bg-sky-950/30 px-4 py-3 text-sm text-sky-100">
               <Wrench className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
@@ -118,7 +147,7 @@ export default async function ProductoPage({ params }: { params: Promise<{ sku: 
             <SelectorCantidad
               productoId={ficha.id}
               nombre={ficha.nombre}
-              disponible={ficha.disponible}
+              catalogo={vitrina}
               precio={ficha.precio}
             />
           )}

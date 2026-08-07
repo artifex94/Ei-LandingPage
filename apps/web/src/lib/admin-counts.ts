@@ -89,10 +89,30 @@ export async function contarPendientesAdmin(): Promise<PendientesAdmin> {
         -- pendiente, es una decisión comercial ya tomada. Es el mismo criterio
         -- del filtro "Solo con faltante" de /admin/productos, para que el badge
         -- y la pantalla no digan números distintos.
+        --
+        -- Los KITS van por la otra rama del CASE, no afuera. Un kit no tiene
+        -- stock propio (es 0 por invariante), así que las condiciones de arriba
+        -- le darían true SIEMPRE — pero excluirlos del todo rompía el mismo
+        -- invariante por el otro lado: nivelStock evalúa el DISPONIBLE antes de
+        -- la salida temprana de los virtuales, así que un kit que no se puede
+        -- armar SI es SIN_STOCK y la pantalla lo listaba en rojo mientras el
+        -- badge no contaba nada. Un kit no se arma cuando alguna de sus partes
+        -- no alcanza para una unidad: es exactamente disponibleDeKit() = 0.
+        -- BAJO no aplica: un kit no se repone, se reponen sus partes, que ya
+        -- cuentan por su cuenta.
         -- OJO: nada de backticks en estos comentarios — cierran el template.
-        (SELECT count(*) FROM productos
-          WHERE activo = true
-            AND (stock - stock_reservado <= 0 OR stock <= stock_minimo))::int AS stock_bajo,
+        (SELECT count(*) FROM productos p
+          WHERE p.activo = true
+            AND CASE
+              WHEN EXISTS (SELECT 1 FROM producto_componentes pc WHERE pc.kit_id = p.id)
+                THEN EXISTS (
+                  SELECT 1 FROM producto_componentes pc
+                    JOIN productos c ON c.id = pc.componente_id
+                   WHERE pc.kit_id = p.id
+                     AND c.stock - c.stock_reservado < pc.cantidad
+                )
+              ELSE (p.stock - p.stock_reservado <= 0 OR p.stock <= p.stock_minimo)
+            END)::int AS stock_bajo,
         -- Pedidos de la tienda que esperan una acción del negocio: los ya
         -- cobrados que todavía no se prepararon ni se entregaron. Los
         -- PENDIENTE_PAGO quedan afuera a propósito — ahí la pelota la tiene el

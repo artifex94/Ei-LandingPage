@@ -14,6 +14,11 @@ export interface RenglonPedidoAdmin {
   precioUnit: number;
   subtotal: number;
   requiereInstalacion: boolean;
+  /**
+   * Qué hay que juntar del depósito si el renglón es un KIT, con las unidades
+   * YA multiplicadas por la cantidad del renglón. Vacío en un producto suelto.
+   */
+  componentes: { sku: string; nombre: string; cantidad: number }[];
 }
 
 export interface PedidoAdminFila {

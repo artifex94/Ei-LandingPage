@@ -1,7 +1,7 @@
 import type { MetodoPago } from "@/generated/prisma/client";
 import { registrarAuditTx } from "@/lib/audit";
-import { ordenarParaReserva } from "@/lib/stock";
 import { moverStockEnTx, type TxStock } from "@/lib/stock-tx";
+import { expandirRenglonesDePedido } from "@/lib/tienda/kits";
 import { calcularVencimientoReserva } from "@/lib/pedidos/reserva";
 
 /**
@@ -218,12 +218,16 @@ export async function acreditarPedido(
   }
 
   // ── 2. La reserva se convierte en salida física ────────────────────────────
-  // Ordenados por producto: mismo criterio anti-deadlock que la creación del
-  // pedido (dos acreditaciones concurrentes que comparten productos toman los
-  // locks de fila en el mismo orden).
-  const itemsOrdenados = ordenarParaReserva(
-    pedido.items.map((i) => ({ ...i, producto_id: i.producto_id })),
-  );
+  // Los KITS se explotan en sus componentes, igual que al reservar: lo que está
+  // apartado son las partes, así que es de las partes que sale la mercadería.
+  // Expandir con la misma función que la reserva es lo que garantiza que se
+  // consuma EXACTAMENTE lo que se apartó — un kit descontado como si tuviera
+  // stock propio dejaría los componentes reservados para siempre.
+  //
+  // Viene ordenado por producto: mismo criterio anti-deadlock que la creación
+  // del pedido (dos acreditaciones concurrentes que comparten productos toman
+  // los locks de fila en el mismo orden).
+  const itemsOrdenados = await expandirRenglonesDePedido(tx, pedido.items);
 
   for (const item of itemsOrdenados) {
     const movimiento = await moverStockEnTx(tx, {
