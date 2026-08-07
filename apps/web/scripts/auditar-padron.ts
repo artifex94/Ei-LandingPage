@@ -1,0 +1,803 @@
+/**
+ * auditar-padron.ts
+ * -----------------
+ * Cruza el export de deudas de Treinta (la plataforma donde se factura) contra
+ * el padrón de clientes del portal, y emite un informe.
+ *
+ * Uso:
+ *   npx tsx --env-file=.env.local scripts/auditar-padron.ts
+ *   npx tsx --env-file=.env.local scripts/auditar-padron.ts --xlsx=/ruta/al/export.xlsx
+ *   npx tsx --env-file=.env.local scripts/auditar-padron.ts --periodo=2026-08
+ *
+ * ES SÓLO LECTURA. No existe `--aplicar` ni ninguna otra bandera de escritura:
+ * este script no crea, no modifica y no da de baja nada. Toda decisión sobre el
+ * padrón la toma un humano en la pantalla de la Fase 2; acá sólo se expone la
+ * brecha entre los dos sistemas.
+ *
+ * QUÉ ES EL ARCHIVO — Y QUÉ NO ES
+ * Es un export de DEUDAS, no de facturación. La primera hoja se titula "Deudas"
+ * y encabeza con "Por cobrar"; la segunda es el "Consolidado de deudas". El que
+ * PAGÓ desaparece del archivo, y se nota en la antigüedad de los abonos que
+ * quedan: 104 de agosto, 19 de julio, 7 de junio, 4 de mayo, 2 de abril. Si
+ * fuera "lo facturado", julio tendría tantas filas como agosto.
+ *
+ * CONSECUENCIA, Y ES LA MÁS CARA DE ESTE INFORME: la columna de Treinta es un
+ * PISO de lo que Treinta factura, no lo que factura. Que un titular no aparezca
+ * NO prueba que Treinta no le factura — puede haber pagado. El informe lo repite
+ * en cada sección donde alguien podría leerlo al revés, porque de ese error se
+ * sigue dar de baja a un cliente que está al día.
+ *
+ * POR QUÉ LA HOJA "Consolidado de deudas" Y NO "Deudas"
+ * El consolidado trae la columna `Cant.` desglosada. En la otra hoja habría que
+ * inferir la cantidad de cuentas dividiendo el importe por el unitario, y
+ * cualquier acuerdo particular rompe esa cuenta en silencio.
+ *
+ * QUÉ CUENTA COMO ABONO
+ * Sólo las líneas cuyo producto se llama igual que el mes del período
+ * ("Agosto"). Las ventas sueltas ("Carga de chip", "Agroinsumos Victoria") se
+ * listan aparte para que Rami las confirme, pero NO suman cuentas.
+ */
+
+import { readFileSync } from "node:fs";
+import * as XLSX from "xlsx";
+import { prisma } from "@/lib/prisma/client";
+import { tarifaEstandarVigente, cargarCatalogo, contratacionesVigentes } from "@/lib/servicios/catalogo";
+// Aliaseado: `cargarPadron` tiene un acumulador local llamado `importeMensual`
+// que si no lo tapa.
+import { conceptosDeCuenta, importeMensual as importeDeConceptos } from "@/lib/tarifario";
+import {
+  agruparPorContacto,
+  filasDeAbono,
+  filasNoAbono,
+  parsearConsolidado,
+  productosDelPeriodo,
+  type FilaDescartada,
+  type FilaTreinta,
+  type PeriodoAuditoria,
+} from "@/lib/padron/parseo-treinta";
+import { proponerVinculos } from "@/lib/padron/matcheo";
+import {
+  distribuirPrecios,
+  esTitularDelPadron,
+  reconciliarBrecha,
+  titularesSinVinculo,
+  PREFIJO_PADRON,
+  type BrechaConciliada,
+  type CuentaConPrecio,
+  type DistribucionPrecios,
+  type TitularSinVinculo,
+} from "@/lib/padron/informe";
+import type { PropuestaVinculo, TitularBase } from "@/lib/padron/tipos";
+
+const XLSX_POR_DEFECTO =
+  "/mnt/c/Users/rami_/Downloads/61656331-3066-5433-b565-636139623139-070826155736.xlsx";
+
+// ── Argumentos ───────────────────────────────────────────────────────────────
+
+function argTexto(nombre: string): string | null {
+  const arg = process.argv.find((a) => a.startsWith(`--${nombre}=`));
+  return arg ? arg.slice(nombre.length + 3) : null;
+}
+
+function argPeriodo(): PeriodoAuditoria | null {
+  const raw = argTexto("periodo");
+  if (!raw) return null;
+  const m = /^(\d{4})-(\d{1,2})$/.exec(raw.trim());
+  if (!m) return null;
+  const mes = Number(m[2]);
+  return mes >= 1 && mes <= 12 ? { mes, anio: Number(m[1]) } : null;
+}
+
+// ── Formato ──────────────────────────────────────────────────────────────────
+
+const pesos = (n: number) => `$${Math.round(n).toLocaleString("es-AR")}`;
+const linea = (char = "─", largo = 100) => char.repeat(largo);
+
+function recortar(texto: string, largo: number): string {
+  return texto.length <= largo ? texto.padEnd(largo) : `${texto.slice(0, largo - 1)}…`;
+}
+
+function titulo(numero: number, texto: string) {
+  console.log(`\n${linea("═")}`);
+  console.log(`  ${numero}. ${texto.toUpperCase()}`);
+  console.log(linea("═"));
+}
+
+function conSigno(n: number): string {
+  return n > 0 ? `+${n}` : String(n);
+}
+
+const pesosConSigno = (n: number) => `${n >= 0 ? "+" : "-"}${pesos(Math.abs(n))}`;
+
+/** Parte una lista en grupos de `tamano`, para poder envolver columnas largas. */
+function enGrupos<T>(items: T[], tamano: number): T[][] {
+  const grupos: T[][] = [];
+  for (let i = 0; i < items.length; i += tamano) grupos.push(items.slice(i, i + tamano));
+  return grupos.length > 0 ? grupos : [[]];
+}
+
+const NOMBRES_MES = [
+  "enero",
+  "febrero",
+  "marzo",
+  "abril",
+  "mayo",
+  "junio",
+  "julio",
+  "agosto",
+  "septiembre",
+  "octubre",
+  "noviembre",
+  "diciembre",
+];
+
+const etiquetaPeriodo = (p: PeriodoAuditoria) => `${NOMBRES_MES[p.mes - 1]} ${p.anio}`;
+const clavePeriodo = (fecha: Date) => `${fecha.getUTCFullYear()}-${String(fecha.getUTCMonth() + 1).padStart(2, "0")}`;
+
+// ── Lectura del archivo ──────────────────────────────────────────────────────
+
+/**
+ * Elige la hoja del consolidado por CONTENIDO, no por nombre ni por posición:
+ * la primera cuyo encabezado tenga Contacto, Producto, Cant. y Total. La hoja
+ * "Deudas" no tiene Producto ni Cant., así que queda descartada sola.
+ */
+function leerConsolidado(ruta: string): { hoja: string; filas: FilaTreinta[]; descartadas: FilaDescartada[] } {
+  const libro = XLSX.read(readFileSync(ruta), { type: "buffer" });
+  const errores: string[] = [];
+
+  for (const hoja of libro.SheetNames) {
+    const matriz = XLSX.utils.sheet_to_json<unknown[]>(libro.Sheets[hoja], {
+      header: 1,
+      raw: true,
+      blankrows: true,
+    });
+    try {
+      const { filas, descartadas } = parsearConsolidado(matriz);
+      return { hoja, filas, descartadas };
+    } catch (err) {
+      errores.push(`  · ${hoja}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  throw new Error(`Ninguna hoja del archivo es un consolidado de Treinta.\n${errores.join("\n")}`);
+}
+
+// ── Padrón del portal ────────────────────────────────────────────────────────
+
+/** Lo que el portal EMITIÓ de verdad para el período, leído de `pagos`. */
+interface CuotasEmitidas {
+  cuotas: number;
+  importe: number;
+}
+
+interface PadronPortal {
+  /** Clientes reales: los que tienen alguna cuenta con ref de SoftGuard. */
+  titulares: TitularBase[];
+  /** Perfiles de prueba y semillas: no son clientes, no entran en la brecha. */
+  fueraDelPadron: TitularBase[];
+  /**
+   * Todos, en el orden de la base. El matcheo los recibe completos a propósito:
+   * si un contacto de Treinta se pareciera a un perfil de prueba, es mejor
+   * verlo en el informe que dejarlo suelto pretendiendo que no existe.
+   */
+  todos: TitularBase[];
+  totalCuentas: number;
+  importeMensual: number;
+  /** Padrón + fuera del padrón: es lo comparable contra las cuotas emitidas. */
+  importeMensualTodos: number;
+  /** Cuentas vivas que NO están ACTIVA — el cierre mensual no las cobra. */
+  noActivas: number;
+  cuentasFueraDelPadron: number;
+  importeFueraDelPadron: number;
+  porEstado: Map<string, number>;
+  /** Importe mensual por titular, para el listado de los que no están en Treinta. */
+  importePorTitular: Map<string, number>;
+  precios: DistribucionPrecios;
+}
+
+async function cargarPadron(tarifaEstandar: number, al: Date): Promise<PadronPortal> {
+  const perfiles = await prisma.perfil.findMany({
+    where: { rol: "CLIENTE", cuentas: { some: { estado: { not: "BAJA_DEFINITIVA" } } } },
+    select: {
+      id: true,
+      nombre: true,
+      telefono: true,
+      cuentas: {
+        where: { estado: { not: "BAJA_DEFINITIVA" } },
+        select: { id: true, softguard_ref: true, estado: true, costo_mensual: true },
+        orderBy: { softguard_ref: "asc" },
+      },
+    },
+    orderBy: { nombre: "asc" },
+  });
+
+  // El importe del portal se calcula con LA MISMA función que usa el cierre
+  // mensual, no con `costo_mensual`. Ese campo quedó como override legacy y hoy
+  // dice $15.000 en 184 cuentas a las que la contratación de ABONO_BASE les
+  // cobra $20.000: leerlo directo subestimaba el padrón en ~$920.000 e invertía
+  // el signo de la brecha contra Treinta.
+  const idsCuenta = perfiles.flatMap((p) => p.cuentas.map((c) => c.id));
+  const [catalogo, contratacionesPorCuenta] = await Promise.all([
+    cargarCatalogo(),
+    contratacionesVigentes(idsCuenta, al),
+  ]);
+
+  const importeDeCuenta = (cuenta: { id: string; costo_mensual: unknown }) =>
+    importeDeConceptos(
+      conceptosDeCuenta({
+        costoMensual: cuenta.costo_mensual === null ? null : Number(cuenta.costo_mensual),
+        contrataciones: contratacionesPorCuenta.get(cuenta.id) ?? [],
+        catalogo,
+        tarifaEstandar,
+        al,
+      }),
+    );
+
+  const titulares: TitularBase[] = [];
+  const fueraDelPadron: TitularBase[] = [];
+  const todos: TitularBase[] = [];
+  const porEstado = new Map<string, number>();
+  const importePorTitular = new Map<string, number>();
+  const cuentasConPrecio: CuentaConPrecio[] = [];
+  let totalCuentas = 0;
+  let importeMensual = 0;
+  let cuentasFueraDelPadron = 0;
+  let importeFueraDelPadron = 0;
+
+  for (const perfil of perfiles) {
+    let importe = 0;
+
+    for (const cuenta of perfil.cuentas) {
+      importe += importeDeCuenta(cuenta);
+    }
+
+    const titular: TitularBase = {
+      perfil_id: perfil.id,
+      nombre: perfil.nombre,
+      telefono: perfil.telefono,
+      refs: perfil.cuentas.map((c) => c.softguard_ref),
+      cuentas: perfil.cuentas.length,
+    };
+
+    importePorTitular.set(perfil.id, importe);
+    todos.push(titular);
+
+    // Los estados y la tabla de precios describen el PADRÓN REAL. Mezclar ahí
+    // las cuentas de prueba es lo que hacía que el informe pidiera confirmar
+    // "acuerdos particulares" que sólo existen en datos de test.
+    if (esTitularDelPadron(titular)) {
+      titulares.push(titular);
+      totalCuentas += titular.cuentas;
+      importeMensual += importe;
+      for (const cuenta of perfil.cuentas) {
+        porEstado.set(cuenta.estado, (porEstado.get(cuenta.estado) ?? 0) + 1);
+        cuentasConPrecio.push({
+          ref: cuenta.softguard_ref,
+          titular: perfil.nombre,
+          costo: cuenta.costo_mensual === null ? null : Number(cuenta.costo_mensual),
+        });
+      }
+    } else {
+      fueraDelPadron.push(titular);
+      cuentasFueraDelPadron += titular.cuentas;
+      importeFueraDelPadron += importe;
+    }
+  }
+
+  return {
+    titulares,
+    fueraDelPadron,
+    todos,
+    totalCuentas,
+    importeMensual,
+    importeMensualTodos: importeMensual + importeFueraDelPadron,
+    noActivas: perfiles.reduce(
+      (acc, p) => acc + p.cuentas.filter((c) => c.estado !== "ACTIVA").length,
+      0,
+    ),
+    cuentasFueraDelPadron,
+    importeFueraDelPadron,
+    porEstado,
+    importePorTitular,
+    precios: distribuirPrecios(cuentasConPrecio),
+  };
+}
+
+/**
+ * Cuotas que el portal emitió para el período. Es el contraste independiente
+ * del cálculo: si `conceptosDeCuenta` y lo emitido no coinciden, el informe lo
+ * dice en vez de elegir un número y presentarlo como verdad.
+ */
+async function cargarCuotasEmitidas(periodo: PeriodoAuditoria): Promise<CuotasEmitidas | null> {
+  const filas = await prisma.pago.findMany({
+    where: { mes: periodo.mes, anio: periodo.anio },
+    select: { importe: true },
+  });
+  if (filas.length === 0) return null;
+  return {
+    cuotas: filas.length,
+    importe: filas.reduce((acc, p) => acc + Number(p.importe), 0),
+  };
+}
+
+// ── Secciones del informe ────────────────────────────────────────────────────
+
+function seccionArchivo(
+  ruta: string,
+  hoja: string,
+  filas: FilaTreinta[],
+  descartadas: FilaDescartada[],
+  periodo: PeriodoAuditoria,
+  abono: FilaTreinta[],
+  sueltas: FilaTreinta[],
+  contactos: { cuentas: number; importe: number }[],
+) {
+  titulo(1, `Resumen del archivo — ${etiquetaPeriodo(periodo)}`);
+  console.log(`  Archivo                : ${ruta}`);
+  console.log(`  Hoja                   : ${hoja}`);
+  console.log(`  Filas con datos        : ${filas.length}  (todos los períodos)`);
+  console.log(`  Filas ignoradas        : ${descartadas.length}  (con datos pero ilegibles)`);
+  console.log(`  Filas del período      : ${abono.length + sueltas.length}`);
+  console.log(`  Filas de abono         : ${abono.length}`);
+  console.log(`  Contactos con abono    : ${contactos.length}`);
+  console.log(`  Cuentas con deuda      : ${contactos.reduce((a, c) => a + c.cuentas, 0)}`);
+  console.log(`  Importe adeudado       : ${pesos(contactos.reduce((a, c) => a + c.importe, 0))}`);
+
+  if (descartadas.length > 0) {
+    console.log("\n  ⚠ Filas con datos que NO se pudieron leer — cada una es una cuenta que falta:");
+    for (const d of descartadas) {
+      console.log(`    fila ${String(d.fila).padStart(5)}  ${recortar(d.contacto || "(sin contacto)", 34)} ${d.motivo}`);
+    }
+  }
+
+  // La antigüedad es la prueba de que el archivo es de DEUDA: el que pagó no
+  // está. Si fuera un export de facturación, todos los meses tendrían el mismo
+  // tamaño que el último.
+  const porPeriodo = new Map<string, number>();
+  for (const fila of filas) porPeriodo.set(clavePeriodo(fila.fecha), (porPeriodo.get(clavePeriodo(fila.fecha)) ?? 0) + 1);
+  const ultimos = [...porPeriodo.entries()].sort().slice(-6);
+
+  console.log("\n  Antigüedad de la deuda que quedó en el archivo (filas por período):");
+  for (const [clave, cuantas] of ultimos) console.log(`    ${clave}  ${String(cuantas).padStart(4)}`);
+  console.log("    El que ya pagó NO aparece: los períodos viejos son lo que quedó sin cobrar.");
+
+  console.log(`\n  Filas del período que NO son abono (${sueltas.length}) — ventas sueltas a confirmar:`);
+  if (sueltas.length === 0) {
+    console.log("    (ninguna)");
+    return;
+  }
+  console.log(`    ${"PRODUCTO".padEnd(28)} ${"CONTACTO".padEnd(34)} ${"IMPORTE".padStart(12)}  FILA`);
+  console.log(`    ${linea("─", 84)}`);
+  for (const fila of sueltas) {
+    console.log(
+      `    ${recortar(fila.producto, 28)} ${recortar(fila.contacto, 34)} ${pesos(fila.total).padStart(12)}  ${fila.fila}`,
+    );
+  }
+}
+
+function seccionBase(padron: PadronPortal, tarifaEstandar: number, emitido: CuotasEmitidas | null) {
+  titulo(2, "Resumen de la base del portal");
+  console.log(`  Titulares CLIENTE del padrón  : ${padron.titulares.length}`);
+  console.log(`  Cuentas del padrón, sin bajas : ${padron.totalCuentas}`);
+  for (const [estado, cantidad] of [...padron.porEstado.entries()].sort()) {
+    console.log(`    · ${estado.padEnd(26)}: ${cantidad}`);
+  }
+  console.log(`  Importe mensual del padrón    : ${pesos(padron.importeMensual)}`);
+
+  // Contraste contra lo que el portal EMITIÓ de verdad para el período. Si los
+  // dos números no coinciden, uno de los dos miente y hay que averiguar cuál
+  // antes de usar este informe para decidir bajas.
+  if (emitido) {
+    const cuentasTotales = padron.totalCuentas + padron.cuentasFueraDelPadron;
+    const deltaCuentas = cuentasTotales - emitido.cuotas;
+    const deltaImporte = Math.round(padron.importeMensualTodos - emitido.importe);
+    console.log(`  Cuotas emitidas del período   : ${emitido.cuotas} · ${pesos(emitido.importe)}`);
+    if (deltaCuentas === 0 && deltaImporte === 0) {
+      console.log("  Control cálculo vs emitido    : ✓ coinciden");
+    } else {
+      // El cierre mensual sólo emite cuotas de cuentas ACTIVA. Una cuenta
+      // suspendida o en mantenimiento existe en el padrón y no se cobra: si
+      // Treinta igual le factura, eso es SUBFACTURACIÓN y hay que verla.
+      const noCobradas = padron.noActivas;
+      console.log(
+        `  Control cálculo vs emitido    : ${deltaCuentas} cuenta(s) y ${pesos(Math.abs(deltaImporte))} sin emitir`,
+      );
+      console.log(
+        noCobradas > 0
+          ? `    Causa esperada: ${noCobradas} cuenta(s) del padrón no están ACTIVA y el cierre no las cobra.`
+          : "    Sin causa evidente: el cierre del período pudo no haber corrido para todas las cuentas.",
+      );
+    }
+  } else {
+    console.log("  Cuotas emitidas del período   : (todavía no se generaron)");
+  }
+  console.log(
+    `  Cuentas sin precio propio     : ${padron.precios.sinPrecioPropio} (se les imputa la tarifa estándar ${pesos(tarifaEstandar)})`,
+  );
+
+  const { dominante, particulares } = padron.precios;
+  if (dominante) {
+    console.log(`  Precio de lista en la base    : ${pesos(dominante.costo)} en ${dominante.cuentas} cuenta(s)`);
+  }
+  console.log(`  Acuerdos particulares         : ${particulares.length}`);
+  for (const cuenta of particulares) {
+    console.log(`    · ${cuenta.ref.padEnd(10)} ${pesos(cuenta.costo ?? 0).padStart(10)}  ${cuenta.titular}`);
+  }
+
+  console.log(
+    `\n  Fuera del padrón (refs que no son ${PREFIJO_PADRON}): ${padron.fueraDelPadron.length} titular(es), ` +
+      `${padron.cuentasFueraDelPadron} cuenta(s), ${pesos(padron.importeFueraDelPadron)} por mes.`,
+  );
+  console.log("  No son clientes: no cuentan en la brecha. Se listan al final de la sección 8.");
+}
+
+function seccionBrecha(padron: PadronPortal, brecha: BrechaConciliada, importeTreinta: number) {
+  titulo(3, "La brecha: portal vs deuda en Treinta");
+  const deltaPesos = padron.importeMensual - importeTreinta;
+
+  console.log(`  ${"".padEnd(38)} ${"CUENTAS".padStart(9)} ${"POR MES".padStart(15)}`);
+  console.log(`  ${linea("─", 64)}`);
+  console.log(
+    `  ${"Portal (padrón real, sin bajas)".padEnd(38)} ${String(brecha.cuentasPortal).padStart(9)} ${pesos(padron.importeMensual).padStart(15)}`,
+  );
+  console.log(
+    `  ${"Treinta (abono adeudado del período)".padEnd(38)} ${String(brecha.cuentasTreinta).padStart(9)} ${pesos(importeTreinta).padStart(15)}`,
+  );
+  console.log(`  ${linea("─", 64)}`);
+  console.log(
+    `  ${"Diferencia".padEnd(38)} ${conSigno(brecha.diferencia).padStart(9)} ${pesosConSigno(deltaPesos).padStart(15)}`,
+  );
+  console.log(
+    `  ${recortar(`Excluido: prueba y semillas (${padron.fueraDelPadron.length})`, 38)} ` +
+      `${String(padron.cuentasFueraDelPadron).padStart(9)} ${pesos(padron.importeFueraDelPadron).padStart(15)}`,
+  );
+
+  console.log(`\n  De dónde sale la diferencia de ${conSigno(brecha.diferencia)} cuenta(s):`);
+  console.log(
+    `    ${conSigno(brecha.ajusteFirmes).padStart(6)}  cuentas de más en el portal dentro de los ${brecha.vinculosFirmes} vínculos firmes (sección 5)`,
+  );
+  console.log(
+    `    ${conSigno(brecha.cuentasPortalSueltas).padStart(6)}  cuentas de ${brecha.titularesSueltos} titulares sin vínculo firme (sección 8)`,
+  );
+  console.log(
+    `    ${conSigno(-brecha.cuentasTreintaSueltas).padStart(6)}  cuentas de ${brecha.contactosSueltos} contactos sin vínculo firme (secciones 6 y 7)`,
+  );
+  console.log(`    ${linea("─", 6)}`);
+  console.log(`    ${conSigno(brecha.diferencia).padStart(6)}`);
+
+  console.log(
+    "\n  Positivo = el portal tiene más cuentas de las que aparecen adeudadas en Treinta." +
+      "\n  OJO: el archivo es de DEUDA. Quien ya pagó el período no está, así que la columna de" +
+      "\n  Treinta es un PISO de lo facturado y esta diferencia es un TECHO de la brecha real." +
+      "\n  La diferencia en pesos además mezcla dos causas (cuentas de más y precio distinto).",
+  );
+}
+
+function seccionMatcheo(propuestas: PropuestaVinculo[]) {
+  titulo(4, "Matcheo por nivel de confianza");
+  const orden = ["ALTA", "MEDIA_CONFIRMADA", "MEDIA", "BAJA", "SIN_CANDIDATO"] as const;
+  const glosa: Record<(typeof orden)[number], string> = {
+    ALTA: "código de abonado o nombre idéntico — aplicable sin preguntar",
+    MEDIA_CONFIRMADA: "parecido fuerte + misma cantidad de cuentas",
+    MEDIA: "hay candidatos, decide un humano",
+    BAJA: "parecido flojo, decide un humano",
+    SIN_CANDIDATO: "no se parece a nadie del portal",
+  };
+
+  for (const nivel of orden) {
+    const cuantos = propuestas.filter((p) => p.confianza === nivel).length;
+    console.log(`  ${nivel.padEnd(18)}: ${String(cuantos).padStart(3)}   ${glosa[nivel]}`);
+  }
+  console.log(`  ${"TOTAL".padEnd(18)}: ${String(propuestas.length).padStart(3)}`);
+
+  const conflictos = propuestas.filter((p) => p.conflicto_titular);
+  if (conflictos.length > 0) {
+    console.log(`\n  ⚠ ${conflictos.length} contacto(s) con códigos que caen en titulares DISTINTOS:`);
+    for (const p of conflictos) {
+      console.log(`    · ${p.contacto} → se eligió "${p.elegido?.nombre}" (mayoritario)`);
+      for (const c of p.candidatos.filter((c) => c.senal === "codigo_abonado")) {
+        console.log(`        ${recortar(c.nombre, 40)} ${c.detalle}`);
+      }
+    }
+  }
+}
+
+function seccionDiferencias(propuestas: PropuestaVinculo[]) {
+  titulo(5, "Diferencias de cantidad en los vínculos firmes");
+  const firmes = propuestas
+    .filter((p) => (p.confianza === "ALTA" || p.confianza === "MEDIA_CONFIRMADA") && (p.discrepancia ?? 0) !== 0)
+    .sort((a, b) => Math.abs(b.discrepancia ?? 0) - Math.abs(a.discrepancia ?? 0));
+
+  if (firmes.length === 0) {
+    console.log("  Ninguna: en todos los vínculos firmes coincide la cantidad de cuentas.");
+    return;
+  }
+
+  console.log(`  ${"CONTACTO (Treinta)".padEnd(34)} ${"TITULAR (portal)".padEnd(34)} ${"DEUDA".padStart(6)} ${"BASE".padStart(6)} ${"Δ".padStart(5)}`);
+  console.log(`  ${linea("─", 90)}`);
+  for (const p of firmes) {
+    console.log(
+      `  ${recortar(p.contacto, 34)} ${recortar(p.elegido?.nombre ?? "", 34)} ` +
+        `${String(p.cuentas_en_excel).padStart(6)} ${String(p.elegido?.cuentas_en_base ?? 0).padStart(6)} ${conSigno(p.discrepancia ?? 0).padStart(5)}`,
+    );
+  }
+  console.log(
+    `\n  Δ negativo = en Treinta figuran menos cuentas adeudadas de las que el portal tiene activas` +
+      `\n  (puede ser una cuenta que Treinta no factura, o una que el cliente ya pagó).` +
+      `\n  Total de cuentas en juego: ${firmes.reduce((a, p) => a + Math.abs(p.discrepancia ?? 0), 0)}.`,
+  );
+}
+
+function seccionAmbiguos(propuestas: PropuestaVinculo[]) {
+  titulo(6, "Ambiguos: hay candidatos pero decide un humano");
+  const ambiguos = propuestas
+    .filter((p) => p.confianza === "MEDIA" || p.confianza === "BAJA")
+    .sort((a, b) => (b.candidatos[0]?.score ?? 0) - (a.candidatos[0]?.score ?? 0));
+
+  if (ambiguos.length === 0) {
+    console.log("  Ninguno.");
+    return;
+  }
+
+  console.log('  El detalle muestra los pares que sólo coincidieron por parecido ("martin"≈"martinez").\n');
+  for (const p of ambiguos) {
+    console.log(`\n  ${p.contacto}  —  ${p.cuentas_en_excel} cuenta(s), ${pesos(p.importe_en_excel)}  [${p.confianza}]`);
+    for (const c of p.candidatos) {
+      console.log(
+        `      ${c.score.toFixed(2)}  ${c.senal.padEnd(15)} ${recortar(c.nombre, 34)} ` +
+          `${String(c.cuentas_en_base).padStart(2)} cta.  ${c.detalle}`,
+      );
+    }
+  }
+}
+
+function seccionSinCandidato(propuestas: PropuestaVinculo[], filasPorContacto: Map<string, number[]>) {
+  titulo(7, "Contactos de Treinta sin candidato en el portal");
+  const huerfanos = propuestas.filter((p) => p.confianza === "SIN_CANDIDATO");
+
+  if (huerfanos.length === 0) {
+    console.log("  Ninguno: todos los contactos tienen al menos un candidato.");
+    return;
+  }
+
+  console.log("  Candidatos a ALTA en el portal — confirmar con Rami antes de crear nada.\n");
+  console.log(`  ${"CONTACTO".padEnd(44)} ${"CUENTAS".padStart(8)} ${"IMPORTE".padStart(13)}  FILAS`);
+  console.log(`  ${linea("─", 90)}`);
+  for (const p of huerfanos) {
+    console.log(
+      `  ${recortar(p.contacto, 44)} ${String(p.cuentas_en_excel).padStart(8)} ${pesos(p.importe_en_excel).padStart(13)}  ${(filasPorContacto.get(p.contacto) ?? []).join(", ")}`,
+    );
+  }
+  console.log(
+    `\n  Subtotal: ${huerfanos.reduce((a, p) => a + p.cuentas_en_excel, 0)} cuenta(s), ` +
+      `${pesos(huerfanos.reduce((a, p) => a + p.importe_en_excel, 0))} de deuda del período.`,
+  );
+}
+
+/** Refs por línea en la columna REFS: el listado NO se recorta, es el dato accionable. */
+const REFS_POR_LINEA = 4;
+const SANGRIA_REFS = " ".repeat(2 + 36 + 1 + 4 + 1 + 12 + 2);
+
+function imprimirTitulares(lista: TitularSinVinculo[], importePorTitular: Map<string, number>) {
+  console.log(`  ${"TITULAR".padEnd(36)} ${"CTA".padStart(4)} ${"MENSUAL".padStart(12)}  REFS`);
+  console.log(`  ${linea("─", 96)}`);
+  for (const { titular: t, reclamantes } of lista) {
+    const [primeras, ...resto] = enGrupos(t.refs, REFS_POR_LINEA);
+    console.log(
+      `  ${recortar(t.nombre, 36)} ${String(t.cuentas).padStart(4)} ` +
+        `${pesos(importePorTitular.get(t.perfil_id) ?? 0).padStart(12)}  ${primeras.join(" ")}`,
+    );
+    for (const grupo of resto) console.log(`${SANGRIA_REFS}${grupo.join(" ")}`);
+    if (reclamantes.length > 0) {
+      console.log(`${SANGRIA_REFS}↳ lo reclama en la sección 6: ${reclamantes.join(" · ")}`);
+    }
+  }
+}
+
+function subtotal(lista: TitularSinVinculo[], importePorTitular: Map<string, number>): string {
+  const cuentas = lista.reduce((a, s) => a + s.titular.cuentas, 0);
+  const importe = lista.reduce((a, s) => a + (importePorTitular.get(s.titular.perfil_id) ?? 0), 0);
+  return `${lista.length} titular(es), ${cuentas} cuenta(s), ${pesos(importe)} por mes`;
+}
+
+function seccionTitularesSinContacto(padron: PadronPortal, sueltos: TitularSinVinculo[]) {
+  titulo(8, "Titulares del portal sin vínculo firme");
+  const sinReclamante = sueltos.filter((s) => s.reclamantes.length === 0);
+  const conReclamante = sueltos.filter((s) => s.reclamantes.length > 0);
+
+  console.log("  El export de Treinta es de DEUDA: que un titular no aparezca puede significar");
+  console.log("  que Treinta no le factura, que le factura bajo otro nombre, o que YA PAGÓ.");
+  console.log("  Ninguna de las tres se decide desde acá: hace falta el listado de contactos de Treinta.");
+
+  console.log(`\n  A) Sin ningún contacto que los reclame: ${sinReclamante.length}\n`);
+  if (sinReclamante.length > 0) imprimirTitulares(sinReclamante, padron.importePorTitular);
+  console.log(`\n  Subtotal A: ${subtotal(sinReclamante, padron.importePorTitular)}.`);
+
+  console.log(`\n  B) Reclamados por un contacto que quedó a resolver en la sección 6: ${conReclamante.length}`);
+  console.log("  A estos Treinta probablemente YA les factura bajo otro nombre: no son plata sin facturar.\n");
+  if (conReclamante.length > 0) imprimirTitulares(conReclamante, padron.importePorTitular);
+  console.log(`\n  Subtotal B: ${subtotal(conReclamante, padron.importePorTitular)}.`);
+
+  const fuera = padron.fueraDelPadron.map((titular) => ({ titular, reclamantes: [] }));
+  console.log(`\n  C) Fuera del padrón — refs que no son ${PREFIJO_PADRON}: ${fuera.length}`);
+  if (fuera.length > 0) {
+    console.log("  No son clientes: no están en Treinta, no cuentan en la brecha y hay que darlos de baja.\n");
+    imprimirTitulares(fuera, padron.importePorTitular);
+    console.log(`\n  Subtotal C: ${subtotal(fuera, padron.importePorTitular)}.`);
+  }
+}
+
+/**
+ * Las preguntas salen de ESTA corrida.
+ *
+ * Antes eran un array de strings con cifras de una inspección manual ("los 4
+ * acuerdos particulares", "los 3 clientes de prueba", "las 104 filas"),
+ * impresas con el mismo formato que las secciones calculadas y sin ninguna
+ * marca de que eran fijas. Ya había dos que la base contradecía.
+ */
+function preguntasParaRami(datos: {
+  periodo: PeriodoAuditoria;
+  abono: FilaTreinta[];
+  sueltas: FilaTreinta[];
+  padron: PadronPortal;
+  propuestas: PropuestaVinculo[];
+  brecha: BrechaConciliada;
+}): string[] {
+  const { periodo, abono, sueltas, padron, propuestas, brecha } = datos;
+  const preguntas: string[] = [];
+
+  preguntas.push("Exportar el listado de Contactos/Clientes de Treinta — sin eso no se da de baja nada.");
+  preguntas.push(
+    `El archivo es un export de DEUDAS: ¿cuántos de los ${brecha.titularesSueltos} titulares sin vínculo ya pagaron ` +
+      `${etiquetaPeriodo(periodo)}? Sin el listado de contactos no se puede distinguir "no le facturamos" de "ya pagó".`,
+  );
+
+  const unitarioMax = abono.reduce((max, f) => Math.max(max, f.precio_unitario), 0);
+  preguntas.push(
+    `¿SmartPanics se carga en Treinta como producto aparte o dentro de "${NOMBRES_MES[periodo.mes - 1]}"? ` +
+      `(El unitario más alto de las ${abono.length} filas de abono es ${pesos(unitarioMax)}.)`,
+  );
+
+  const { dominante, particulares } = padron.precios;
+  if (particulares.length === 0) {
+    preguntas.push(
+      `El padrón real no tiene ningún acuerdo particular: las ${dominante?.cuentas ?? 0} cuentas con precio propio ` +
+        `están todas en ${pesos(dominante?.costo ?? 0)}. ¿Se confirma que no hay excepciones?`,
+    );
+  } else {
+    const detalle = particulares.map((c) => `${c.ref} ${pesos(c.costo ?? 0)} (${c.titular})`).join("; ");
+    preguntas.push(`Acuerdos particulares del padrón real: ${detalle}. ¿Siguen vigentes esos precios?`);
+  }
+
+  if (dominante && unitarioMax > 0 && dominante.costo !== unitarioMax) {
+    preguntas.push(
+      `El portal tiene ${dominante.cuentas} cuentas a ${pesos(dominante.costo)} y Treinta cobra ${pesos(unitarioMax)}: ` +
+        "¿alineamos la base o lo dejamos como override legacy documentado?",
+    );
+  }
+
+  if (sueltas.length > 0) {
+    const productos = [...new Set(sueltas.map((f) => f.producto))].join(", ");
+    const contactos = [...new Set(sueltas.map((f) => f.contacto))].join(", ");
+    preguntas.push(`Ventas sueltas del período (${productos}) de ${contactos}: ¿ninguna es abono de monitoreo?`);
+  }
+
+  const peor = propuestas
+    .filter((p) => (p.confianza === "ALTA" || p.confianza === "MEDIA_CONFIRMADA") && (p.discrepancia ?? 0) < 0)
+    .sort((a, b) => (a.discrepancia ?? 0) - (b.discrepancia ?? 0))[0];
+  if (peor) {
+    preguntas.push(
+      `${peor.contacto} → "${peor.elegido?.nombre}": el portal tiene ${peor.elegido?.cuentas_en_base} cuentas y ` +
+        `en Treinta figuran ${peor.cuentas_en_excel}. ¿Cuáles sobran o cuáles ya se pagaron?`,
+    );
+  }
+
+  const noActivas = [...padron.porEstado.entries()].filter(([estado]) => estado !== "ACTIVA");
+  if (noActivas.length > 0) {
+    const detalle = noActivas.map(([estado, cuantas]) => `${estado} (${cuantas})`).join(", ");
+    preguntas.push(`¿Las cuentas ${detalle} cuentan como "existe" al comparar contra Treinta?`);
+  }
+
+  if (padron.fueraDelPadron.length > 0) {
+    const refs = padron.fueraDelPadron.flatMap((t) => t.refs).join(", ");
+    preguntas.push(
+      `Los ${padron.fueraDelPadron.length} perfiles fuera del padrón (${refs}) son de prueba o semilla: ¿se dan de baja ya?`,
+    );
+  }
+
+  return preguntas;
+}
+
+function seccionPreguntas(preguntas: string[]) {
+  titulo(9, "Preguntas abiertas para Rami");
+  console.log("  Todas salen de los números de ESTA corrida.\n");
+  preguntas.forEach((pregunta, i) => {
+    console.log(`  ${String(i + 1).padStart(2)}. ${pregunta}`);
+  });
+}
+
+// ── Main ─────────────────────────────────────────────────────────────────────
+
+async function main() {
+  const ruta = argTexto("xlsx") ?? XLSX_POR_DEFECTO;
+
+  const { hoja, filas, descartadas } = leerConsolidado(ruta);
+  if (filas.length === 0) {
+    console.error("❌ El consolidado no tiene ninguna fila de venta.");
+    process.exit(1);
+  }
+
+  // Sin `--periodo`, se audita el mes más reciente que aparece en el archivo.
+  // Es file-driven a propósito: correr el mismo export dos meses después tiene
+  // que dar el mismo informe, cosa que no pasaría si se usara la fecha de hoy.
+  const periodo =
+    argPeriodo() ??
+    (() => {
+      const ultima = filas.reduce((max, f) => (f.fecha > max ? f.fecha : max), filas[0].fecha);
+      return { mes: ultima.getUTCMonth() + 1, anio: ultima.getUTCFullYear() };
+    })();
+
+  const abono = filasDeAbono(filas, periodo);
+
+  // Un informe sin abonos sale con formato de auditoría válida y dice que el
+  // portal tiene 194 cuentas de más y que TODOS los titulares son candidatos a
+  // baja. Los períodos viejos del archivo usan otros nombres de producto, así
+  // que este corte no es hipotético: `--periodo=2025-06` lo dispara.
+  if (abono.length === 0) {
+    const productos = productosDelPeriodo(filas, periodo);
+    console.error(`❌ No hay ninguna fila de abono para ${etiquetaPeriodo(periodo)}: no hay auditoría posible.`);
+    if (productos.length === 0) {
+      console.error("   El archivo no tiene ninguna fila de ese período.");
+    } else {
+      console.error(`   El período existe pero sus productos se llaman: ${productos.join(", ")}.`);
+      console.error(`   Se cuenta como abono sólo el producto llamado "${NOMBRES_MES[periodo.mes - 1]}".`);
+    }
+    await prisma.$disconnect();
+    process.exit(1);
+  }
+
+  const sueltas = filasNoAbono(filas, periodo);
+  const contactos = agruparPorContacto(filas, periodo);
+
+  // Todo lo que decide plata se resuelve al PRIMER día del período auditado,
+  // igual que en `ejecutarCierreMensual`. Con `new Date()` el mismo export daba
+  // informes distintos según el día en que se corriera.
+  const alPeriodo = new Date(periodo.anio, periodo.mes - 1, 1);
+  const tarifaEstandar = await tarifaEstandarVigente(alPeriodo);
+  const padron = await cargarPadron(tarifaEstandar, alPeriodo);
+  const emitido = await cargarCuotasEmitidas(periodo);
+  const propuestas = proponerVinculos(contactos, padron.todos);
+
+  const brecha = reconciliarBrecha(padron.titulares, propuestas);
+  const sueltos = titularesSinVinculo(padron.titulares, propuestas);
+  const importeTreinta = contactos.reduce((a, c) => a + c.importe, 0);
+
+  console.log(`\n${linea("═")}`);
+  console.log("  AUDITORÍA DEL PADRÓN — deuda en Treinta vs padrón del portal");
+  console.log(linea("═"));
+  console.log(`  Modo    : SÓLO LECTURA (no se escribe una sola fila)`);
+  console.log(`  Período : ${etiquetaPeriodo(periodo)}`);
+  console.log(`  Fuente  : export de DEUDAS de Treinta — el que ya pagó no figura`);
+
+  seccionArchivo(ruta, hoja, filas, descartadas, periodo, abono, sueltas, contactos);
+  seccionBase(padron, tarifaEstandar, emitido);
+  seccionBrecha(padron, brecha, importeTreinta);
+  seccionMatcheo(propuestas);
+  seccionDiferencias(propuestas);
+  seccionAmbiguos(propuestas);
+  seccionSinCandidato(propuestas, new Map(contactos.map((c) => [c.contacto, c.filas])));
+  seccionTitularesSinContacto(padron, sueltos);
+  seccionPreguntas(preguntasParaRami({ periodo, abono, sueltas, padron, propuestas, brecha }));
+
+  console.log(`\n${linea("═")}`);
+  console.log("  Informe de sólo lectura: no se modificó nada en la base ni en Treinta.");
+  console.log(`${linea("═")}\n`);
+
+  await prisma.$disconnect();
+}
+
+main().catch(async (err) => {
+  console.error("Error fatal:", err instanceof Error ? err.message : err);
+  await prisma.$disconnect();
+  process.exit(1);
+});

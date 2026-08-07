@@ -62,3 +62,6 @@ recursos/**/*.pdf
 
 # Artefactos de debug locales (no versionar)
 .claude_diag.sh
+
+# Respaldos de datos productivos (contienen datos de clientes — nunca versionar)
+infra/backups/
