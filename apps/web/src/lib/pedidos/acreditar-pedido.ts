@@ -29,12 +29,13 @@ import { calcularVencimientoReserva } from "@/lib/pedidos/reserva";
 const TOLERANCIA_MONTO_PESOS = 1;
 
 /**
- * Cuánto se extiende la reserva cuando el monto informado NO cuadra. El pedido
- * queda esperando pago (no hay estado "en revisión" para pedidos) y sin esto el
- * barrido lo cancelaría en minutos, liberando mercadería de una compra por la
- * que ya entró plata. Tres días le da margen a una persona para resolverlo.
+ * Cuánto se extiende la reserva cuando la acreditación NO se puede completar
+ * pero la plata YA entró (monto discrepante, fallo de infraestructura). El
+ * pedido queda esperando pago (no hay estado "en revisión" para pedidos) y sin
+ * esto el barrido lo cancelaría en minutos, liberando mercadería de una compra
+ * ya cobrada. Tres días le da margen a una persona para resolverlo.
  */
-const MINUTOS_ESPERA_REVISION = 3 * 24 * 60;
+export const MINUTOS_ESPERA_REVISION = 3 * 24 * 60;
 
 export interface DatosAcreditacionPedido {
   metodo: MetodoPago;
@@ -58,6 +59,12 @@ export interface ResultadoAcreditacionPedido {
   acreditado: boolean;
   /** true si el monto informado no cuadró: NO se acredita y queda para revisión humana. */
   discrepancia?: boolean;
+  /**
+   * true cuando entró plata que NO se pudo aplicar al pedido. Es lo que
+   * distingue el reintento inocuo del webhook de un cobro que hay que resolver
+   * a mano: siempre viene acompañado de una fila en AuditLog.
+   */
+  requiereRevision?: boolean;
   motivo?: string;
   numero?: number;
   /** OT de instalación creada, si algún producto la requería. */
@@ -107,14 +114,42 @@ export async function acreditarPedido(
 
   if (!pedido) return { acreditado: false, motivo: "pedido_inexistente" };
 
+  const total = Number(pedido.total);
+
   // Idempotencia barata: si ya no está esperando pago, no hay nada que hacer.
   // El claim de más abajo es el que realmente cierra la carrera; esto sólo evita
   // trabajo (y un audit de discrepancia) en el reintento típico del webhook.
   if (pedido.estado !== "PENDIENTE_PAGO") {
+    // CANCELADO no es "ya acreditado": es plata que entró por un pedido cuya
+    // mercadería ya volvió a la vitrina (o se le vendió a otro). Pasa de verdad
+    // — el link de checkout de Mercado Pago no caduca, así que el cliente puede
+    // pagarlo al día siguiente de que el barrido cancelara la reserva. Sin esta
+    // fila el único rastro sería un console.log en el servidor.
+    if (pedido.estado === "CANCELADO") {
+      await registrarAuditTx(tx, {
+        admin_id: datos.actor.id,
+        admin_nombre: datos.actor.nombre,
+        accion: "PEDIDO_PAGO_HUERFANO",
+        entidad: "pedido",
+        entidad_id: pedido.id,
+        state_transition: { prior_state: "CANCELADO", new_state: "CANCELADO" },
+        detalle: {
+          numero: pedido.numero,
+          total,
+          metodo: datos.metodo,
+          refPasarela: datos.refPasarela ?? null,
+          montoInformado: datos.montoInformado ?? null,
+        },
+      });
+      return {
+        acreditado: false,
+        motivo: "pedido_cancelado",
+        requiereRevision: true,
+        numero: pedido.numero,
+      };
+    }
     return { acreditado: false, motivo: "ya_acreditado", numero: pedido.numero };
   }
-
-  const total = Number(pedido.total);
 
   // ── Verificación de monto ──────────────────────────────────────────────────
   // Misma política que las cuotas (`acreditar.ts`): si la pasarela informa
@@ -149,7 +184,13 @@ export async function acreditarPedido(
         },
       });
 
-      return { acreditado: false, discrepancia: true, motivo, numero: pedido.numero };
+      return {
+        acreditado: false,
+        discrepancia: true,
+        requiereRevision: true,
+        motivo,
+        numero: pedido.numero,
+      };
     }
   }
 

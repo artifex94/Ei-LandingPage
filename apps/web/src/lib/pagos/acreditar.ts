@@ -2,15 +2,17 @@ import "server-only";
 
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma/client";
-import { registrarAuditTx } from "@/lib/audit";
+import { registrarAudit, registrarAuditTx } from "@/lib/audit";
 import type { MetodoPago } from "@/generated/prisma/client";
 import { refExternaAcreditada, type RefExterna } from "@/lib/pagos/referencia-externa";
 import { cerrarCandidatosSuspensionPorPago } from "@/lib/pagos/cerrar-candidatos";
 import { RUTAS_REVALIDAR_COBROS, RUTAS_REVALIDAR_TIENDA } from "@/lib/pagos/rutas-revalidacion";
 import {
   acreditarPedido,
+  MINUTOS_ESPERA_REVISION,
   type ResultadoAcreditacionPedido,
 } from "@/lib/pedidos/acreditar-pedido";
+import { calcularVencimientoReserva } from "@/lib/pedidos/reserva";
 
 /**
  * Acreditación de pagos por webhook — fuente ÚNICA.
@@ -47,6 +49,8 @@ export interface ResultadoAcreditacion {
   pagosAcreditados: number;
   /** true si el monto informado no cuadró y los pagos quedaron PROCESANDO para revisión humana. */
   discrepancia?: boolean;
+  /** true si entró plata que no se pudo aplicar: hay una fila en AuditLog para revisar. */
+  requiereRevision?: boolean;
   motivo?: string;
 }
 
@@ -98,31 +102,77 @@ export async function acreditarReferencia(
         }),
       );
     } catch (error) {
-      // El webhook DEBE responder 200 (si no, la pasarela reintenta en loop).
-      // Un fallo acá deja el pedido esperando pago con su reserva viva, que es
-      // el estado seguro: la mercadería sigue apartada y un humano lo resuelve.
+      // El webhook DEBE responder 200 (si no, la pasarela reintenta en loop),
+      // así que la plata ya está cobrada y el pedido sigue sin acreditar. Las
+      // dos escrituras de abajo son lo único que impide que eso se pierda:
+      //
+      //  1. La fila de AuditLog es el rastro DURABLE. Antes el único registro
+      //     era este console.error en el servidor: nadie se enteraba nunca.
+      //  2. La reserva se estira hasta la ventana de revisión. Si no, el
+      //     barrido cancelaba el pedido a la hora y devolvía a la vitrina
+      //     mercadería de una compra ya pagada.
       console.error(`${tag} no se pudo acreditar el pedido`, {
         pedidoId: ref.pedidoId,
         refPasarela: datos.refPasarela ?? null,
         error,
       });
-      return { pagosAcreditados: 0, motivo: "pedido_error" };
+
+      await registrarAudit({
+        admin_id: "system",
+        admin_nombre: NOMBRE_ORIGEN[datos.origen],
+        accion: "PEDIDO_ACREDITACION_FALLIDA",
+        entidad: "pedido",
+        entidad_id: ref.pedidoId,
+        state_transition: { prior_state: "PENDIENTE_PAGO", new_state: "PENDIENTE_PAGO" },
+        detalle: {
+          refPasarela: datos.refPasarela ?? null,
+          montoInformado: datos.montoInformado ?? null,
+          origen: datos.origen,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
+
+      // Best-effort: si esto también falla, el AuditLog ya dejó el rastro.
+      try {
+        await prisma.pedido.updateMany({
+          where: { id: ref.pedidoId, estado: "PENDIENTE_PAGO" },
+          data: {
+            reserva_expira: calcularVencimientoReserva(new Date(), MINUTOS_ESPERA_REVISION),
+          },
+        });
+      } catch (err) {
+        console.error(`${tag} tampoco se pudo estirar la reserva del pedido`, {
+          pedidoId: ref.pedidoId,
+          error: err,
+        });
+      }
+
+      return { pagosAcreditados: 0, motivo: "pedido_error", requiereRevision: true };
     }
 
     for (const ruta of RUTAS_REVALIDAR_TIENDA) revalidatePath(ruta);
     revalidatePath(`/portal/tienda/pedidos/${ref.pedidoId}`);
 
     if (!resultado.acreditado) {
-      console.log(`${tag} pedido no acreditado`, {
+      const traza = {
         pedidoId: ref.pedidoId,
         motivo: resultado.motivo ?? null,
         discrepancia: resultado.discrepancia ?? false,
-      });
+      };
+      // `requiereRevision` = entró plata que no se aplicó (pedido cancelado,
+      // monto discrepante). Eso es un error operativo, no el reintento normal
+      // del webhook sobre un pedido ya pagado.
+      if (resultado.requiereRevision) {
+        console.error(`${tag} pedido con cobro sin aplicar — revisar`, traza);
+      } else {
+        console.log(`${tag} pedido no acreditado`, traza);
+      }
     }
 
     return {
       pagosAcreditados: resultado.acreditado ? 1 : 0,
       discrepancia: resultado.discrepancia,
+      requiereRevision: resultado.requiereRevision,
       motivo: resultado.motivo,
     };
   }

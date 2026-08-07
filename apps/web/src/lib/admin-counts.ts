@@ -98,8 +98,29 @@ export async function contarPendientesAdmin(): Promise<PendientesAdmin> {
         -- PENDIENTE_PAGO quedan afuera a propósito — ahí la pelota la tiene el
         -- cliente, y los que nadie pague los cancela solo el barrido diario; un
         -- badge que sube por cada checkout abandonado deja de significar nada.
-        (SELECT count(*) FROM pedidos
-          WHERE estado IN ('PAGADO', 'EN_PREPARACION'))::int AS pedidos_pendientes,
+        -- La excepción son los COBROS SIN APLICAR (entró plata que no se pudo
+        -- acreditar): ahí la pelota es nuestra y la plata está en la pasarela,
+        -- así que suman al badge en cualquier estado. Un incidente sigue abierto
+        -- hasta que un operador escribe la fila de resolución (ver
+        -- src/lib/pedidos/incidentes-pago.ts).
+        -- OJO: nada de backticks en estos comentarios — cierran el template.
+        (SELECT count(*) FROM pedidos p
+          WHERE p.estado IN ('PAGADO', 'EN_PREPARACION')
+             OR EXISTS (
+               SELECT 1 FROM audit_log a
+                WHERE a.entidad = 'pedido' AND a.entidad_id = p.id
+                  AND a.accion IN (
+                    'PEDIDO_MONTO_DISCREPANTE',
+                    'PEDIDO_PAGO_HUERFANO',
+                    'PEDIDO_ACREDITACION_FALLIDA'
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM audit_log r
+                     WHERE r.entidad = 'pedido' AND r.entidad_id = p.id
+                       AND r.accion = 'PEDIDO_INCIDENTE_RESUELTO'
+                       AND r.created_at > a.created_at
+                  )
+             ))::int AS pedidos_pendientes,
         (SELECT count(DISTINCT c.perfil_id) FROM cuentas c
           WHERE c.estado <> 'BAJA_DEFINITIVA'
             AND EXISTS (
