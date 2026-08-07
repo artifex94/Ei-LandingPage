@@ -558,7 +558,7 @@ describe("expandirParaStock", () => {
 
 describe("validarComponenteKit", () => {
   const base = {
-    kit: { id: "kit", stock: 0, stock_reservado: 0, integraKits: 0 },
+    kit: { id: "kit", stock: 0, stock_reservado: 0, integraKits: 0, materialVinculado: null },
     componente: { id: "sensor", tieneComponentes: false },
     cantidad: 2,
   };
@@ -612,6 +612,22 @@ describe("validarComponenteKit", () => {
     const r = validarComponenteKit({ ...base, kit: { ...base.kit, integraKits: 1 } });
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.error).toContain("componente de otro kit");
+  });
+
+  it("rechaza convertir en kit a un producto vinculado a un insumo de OT", () => {
+    // `validarVinculoMaterial` prohíbe vincular un insumo a un kit; sin esta
+    // regla la misma prohibición se esquivaba invirtiendo el orden, y el vínculo
+    // quedaba muerto: cerrar la OT no movería el depósito y dejaría un faltante
+    // que ningún ajuste puede cerrar.
+    const r = validarComponenteKit({
+      ...base,
+      kit: { ...base.kit, materialVinculado: "Sensor PIR" },
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toContain("Sensor PIR");
+      expect(r.error).toContain("Desvinculalo");
+    }
   });
 });
 

@@ -614,6 +614,13 @@ export async function getKardexProducto(
  * Por eso la receta se CONGELA mientras haya pedidos que todavía puedan mover
  * stock. No es una limitación molesta: son horas (la reserva dura una hora) o
  * hasta que se entregue lo que ya se cobró.
+ *
+ * OJO — el `count` sin el lock de `tomarLaPostaDelKit` es un check-then-act:
+ * bajo READ COMMITTED un `crearPedido` que ya reservó pero todavía no insertó
+ * su fila de `Pedido` es INVISIBLE acá, y el pedido terminaría apartando 2
+ * sensores con una receta que dice 3. Los dos caminos toman el mismo lock sobre
+ * la fila del kit, así que uno espera al otro y ninguno decide sobre una foto
+ * vieja.
  */
 async function pedidosQueCongelanLaReceta(tx: TxProductos, kitId: string): Promise<number> {
   return tx.pedido.count({
@@ -622,6 +629,21 @@ async function pedidosQueCongelanLaReceta(tx: TxProductos, kitId: string): Promi
       items: { some: { producto_id: kitId } },
     },
   });
+}
+
+/**
+ * Toma el lock de la fila del kit hasta el fin de la transacción.
+ *
+ * Es el MISMO lock que `crearPedido` toma sobre los productos del carrito antes
+ * de expandir la receta (ver src/lib/actions/pedidos.ts): quien llega segundo
+ * espera, y lo que lee después es lo que quedó. Sin él, el congelamiento de la
+ * receta se puede colar entre la reserva y el INSERT del pedido.
+ *
+ * `FOR UPDATE` sobre una fila que no se modifica es deliberado: lo que se
+ * protege no es la fila, es la DECISIÓN que se toma mirándola.
+ */
+async function tomarLaPostaDelKit(tx: TxProductos, kitId: string): Promise<void> {
+  await tx.$queryRaw`SELECT id FROM productos WHERE id = ${kitId} FOR UPDATE`;
 }
 
 const MENSAJE_RECETA_CONGELADA =
@@ -713,6 +735,10 @@ export const guardarComponenteKit = accionAdmin(
 
     try {
       const resultado = await prisma.$transaction(async (tx) => {
+        // Primero el lock, después las lecturas: al revés, un pedido en vuelo
+        // podría reservar con la receta vieja entre medio.
+        await tomarLaPostaDelKit(tx, params.kitId);
+
         const [kit, componente] = await Promise.all([
           tx.producto.findUnique({
             where: { id: params.kitId },
@@ -722,6 +748,10 @@ export const guardarComponenteKit = accionAdmin(
               stock: true,
               stock_reservado: true,
               _count: { select: { integra_kits: true } },
+              // El vínculo con un insumo de OT es EXCLUYENTE con ser kit: sin
+              // leerlo acá, la regla se esquivaba vinculando primero y cargando
+              // la receta después (ver `validarComponenteKit`, regla 5).
+              material: { select: { nombre: true } },
             },
           }),
           tx.producto.findUnique({
@@ -748,6 +778,7 @@ export const guardarComponenteKit = accionAdmin(
             stock: kit.stock,
             stock_reservado: kit.stock_reservado,
             integraKits: kit._count.integra_kits,
+            materialVinculado: kit.material?.nombre ?? null,
           },
           componente: { id: componente.id, tieneComponentes: componente._count.componentes > 0 },
           cantidad,
@@ -826,6 +857,10 @@ export const quitarComponenteKit = accionAdmin(
         },
       });
       if (!fila) return { error: "Ese componente ya no está en la receta." };
+
+      // Mismo lock que en el alta: el congelamiento no puede decidirse sobre
+      // una foto que un pedido en vuelo ya invalidó.
+      await tomarLaPostaDelKit(tx, fila.kit.id);
 
       if ((await pedidosQueCongelanLaReceta(tx, fila.kit.id)) > 0) {
         return { error: MENSAJE_RECETA_CONGELADA };

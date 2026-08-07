@@ -429,6 +429,11 @@ export interface DatosComposicionKit {
     stock_reservado: number;
     /** ¿Este producto ya es parte de otros kits? */
     integraKits: number;
+    /**
+     * Insumo de OT que descuenta de este producto, si tiene uno vinculado. Un
+     * kit no puede tenerlo (ver la regla 5).
+     */
+    materialVinculado: string | null;
   };
   componente: {
     id: string;
@@ -457,6 +462,12 @@ export interface DatosComposicionKit {
  *  4. UN PRODUCTO QUE YA INTEGRA OTROS KITS NO SE CONVIERTE EN KIT. Es la
  *     regla 3 mirada desde el otro lado: dejarlo pasar armaría el anidamiento
  *     por la puerta de atrás.
+ *  5. UN PRODUCTO VINCULADO A UN INSUMO DE OT NO SE CONVIERTE EN KIT. Es la
+ *     regla 3 de `validarVinculoMaterial` mirada desde el otro lado, y sin ella
+ *     se esquiva invirtiendo el orden: primero vincular, después cargarle la
+ *     receta. El resultado sería un vínculo MUERTO —cerrar la OT llegaría a
+ *     `moverStockEnTx`, que rechaza todo movimiento sobre un kit— y cada visita
+ *     dejaría un faltante irresoluble de un SKU que en el estante está bien.
  */
 export function validarComponenteKit({
   kit,
@@ -491,6 +502,12 @@ export function validarComponenteKit({
     return {
       ok: false,
       error: "Este producto es componente de otro kit, así que no puede ser un kit a su vez. Sacalo de esa receta primero.",
+    };
+  }
+  if (kit.materialVinculado) {
+    return {
+      ok: false,
+      error: `Este producto está vinculado al insumo "${kit.materialVinculado}": cerrar una OT que lo use descuenta de su stock, y un kit no tiene stock propio para descontar. Desvinculalo desde “Insumos de OT” antes de cargarle una receta.`,
     };
   }
   return { ok: true };
