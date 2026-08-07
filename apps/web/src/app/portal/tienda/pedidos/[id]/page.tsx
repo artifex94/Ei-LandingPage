@@ -1,13 +1,14 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { CalendarCheck, CheckCircle2, MapPin, Truck } from "lucide-react";
+import { CalendarCheck, CheckCircle2, Hourglass, MapPin, PackageX, Truck } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { requireSesion } from "@/lib/auth/session";
 import { prisma } from "@/lib/prisma/client";
 import { UUID_RE } from "@/lib/constants/validation";
 import { estadoPedidoConfig, METODO_PAGO_LABEL } from "@/lib/constants/stock";
 import { pesos } from "@/lib/constants/servicios";
+import { reservaVencida } from "@/lib/pedidos/reserva";
 import { PortalPageHeader } from "@/components/portal/PortalPageHeader";
 import { PortalSection } from "@/components/portal/PortalSection";
 import { Badge } from "@/components/ui/Badge";
@@ -41,13 +42,30 @@ const PROGRESO_OT: Record<
   COMPLETADA: { label: "Instalación completada",    icon: CheckCircle2,  cls: "text-emerald-400", ledCls: "bg-emerald-500", activo: false },
 };
 
+/**
+ * Vuelta desde la pasarela. `iniciarPagoPedidoMP` arma las `back_urls` con
+ * `?status=ok|error|pending` y hasta ahora la página las descartaba: el cliente
+ * que acababa de pagar aterrizaba en la MISMA pantalla de antes ("Esperando
+ * pago", botón azul de pagar como acción principal), porque el redirect del
+ * comprador es inmediato y el webhook no. Lo esperable era que volviera a tocar
+ * el botón y pagara dos veces en la pasarela.
+ */
+const VUELTAS_PASARELA = ["ok", "pending", "error"] as const;
+type VueltaPasarela = (typeof VUELTAS_PASARELA)[number];
+
+function leerVuelta(status: string | undefined): VueltaPasarela | null {
+  return VUELTAS_PASARELA.find((v) => v === status) ?? null;
+}
+
 export default async function PedidoDetallePage({
   params,
+  searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams: Promise<{ status?: string }>;
 }) {
   const { userId } = await requireSesion();
-  const { id } = await params;
+  const [{ id }, { status }] = await Promise.all([params, searchParams]);
   if (!UUID_RE.test(id)) notFound();
 
   const pedido = await prisma.pedido.findUnique({
@@ -97,13 +115,27 @@ export default async function PedidoDetallePage({
   const total = Number(pedido.total);
   const esperandoPago = pedido.estado === "PENDIENTE_PAGO";
 
+  // La reserva vence en una hora pero el barrido que cancela el pedido corre una
+  // vez por día: en el medio, la ficha decía "esperando pago" y ofrecía los tres
+  // botones, y CUALQUIER intento moría con "la reserva venció" recién después de
+  // confirmar el importe. Se mira acá para que la pantalla no se contradiga.
+  const reservaExpirada = esperandoPago && reservaVencida(pedido.reserva_expira, new Date());
+  const vuelta = leerVuelta(status);
+  // "Volví de pagar y todavía figura sin pagar" es el caso peligroso: sin acuse,
+  // el camino natural es pagar de nuevo.
+  const esperandoAcreditacion = esperandoPago && !reservaExpirada && (vuelta === "ok" || vuelta === "pending");
+
   return (
     <section className="space-y-7" aria-labelledby="pedido-heading">
       <PortalPageHeader
         eyebrow="Tienda"
         title={`Pedido #${pedido.numero}`}
         titleId="pedido-heading"
-        description={cfg.ayudaCliente}
+        description={
+          reservaExpirada
+            ? "La reserva venció y la mercadería volvió a la tienda."
+            : cfg.ayudaCliente
+        }
         action={
           <Link href="/portal/tienda/pedidos" className="portal-action shrink-0">
             ← Mis pedidos
@@ -131,8 +163,34 @@ export default async function PedidoDetallePage({
         )}
       </div>
 
-      {esperandoPago && (
+      {esperandoPago && !reservaExpirada && (
         <ReservaRegresiva reservaExpira={pedido.reserva_expira?.toISOString() ?? null} />
+      )}
+
+      {vuelta === "error" && esperandoPago && (
+        <p
+          role="status"
+          className="rounded-xl border border-amber-700/60 bg-amber-950/30 px-4 py-3 text-sm text-amber-100"
+        >
+          El pago no se completó en la pasarela. No te cobramos nada: podés volver a intentarlo con
+          cualquiera de las formas de pago de abajo.
+        </p>
+      )}
+
+      {esperandoAcreditacion && (
+        <div className="flex flex-col gap-3 rounded-xl border border-sky-800/60 bg-sky-950/30 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+          <p role="status" className="flex items-start gap-2 text-sm text-sky-100">
+            <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400" aria-hidden="true" />
+            <Hourglass className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>
+              Estamos confirmando tu pago con la pasarela. Puede tardar unos minutos; no hace falta
+              que pagues de nuevo.
+            </span>
+          </p>
+          <Link href={`/portal/tienda/pedidos/${pedido.id}`} className="portal-action shrink-0">
+            Actualizar
+          </Link>
+        </div>
       )}
 
       {pedido.estado === "CANCELADO" && pedido.motivo_cancelacion && (
@@ -225,11 +283,54 @@ export default async function PedidoDetallePage({
         </PortalSection>
       )}
 
+      {/* ── Reserva vencida ───────────────────────────────────────────────── */}
+      {/* Sin esta rama la pantalla ofrecía pagar algo que el servidor iba a
+          rechazar sí o sí (`pedidoPagable` corta con la reserva vencida). Acá se
+          dice qué pasó y cuál es la única salida real: armarlo de nuevo. */}
+      {reservaExpirada && (
+        <PortalSection title="Este pedido venció" titleId="vencido-heading">
+          <div className="portal-panel space-y-4 p-5">
+            <p className="flex items-start gap-2 text-sm text-slate-200">
+              <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-slate-400" aria-hidden="true" />
+              <PackageX className="mt-0.5 h-4 w-4 shrink-0 text-slate-300" aria-hidden="true" />
+              <span>
+                Te guardábamos la mercadería por un rato y se cumplió el plazo sin que llegara el
+                pago, así que volvió a la tienda. No te cobramos nada.
+              </span>
+            </p>
+            <Link href="/portal/tienda" className="portal-action portal-action-primary w-full">
+              Volver a la tienda y armarlo de nuevo
+            </Link>
+            <div className="border-t border-slate-700 pt-4">
+              <CancelarPedidoBoton pedidoId={pedido.id} numero={pedido.numero} className="w-full" />
+              <p className="mt-2 text-center text-xs text-slate-400">
+                Cancelalo para sacarlo de tu lista. Si ya transferiste, escribinos antes de
+                cancelar.
+              </p>
+            </div>
+          </div>
+        </PortalSection>
+      )}
+
       {/* ── Pagar / cancelar ──────────────────────────────────────────────── */}
-      {esperandoPago && (
+      {esperandoPago && !reservaExpirada && (
         <PortalSection title="Cómo querés pagarlo" titleId="pago-heading">
           <div className="portal-panel space-y-5 p-5">
-            <OpcionesPagoPedido pedidoId={pedido.id} numero={pedido.numero} total={total} />
+            {esperandoAcreditacion ? (
+              // Volvió de la pasarela: las opciones siguen accesibles (el pago
+              // pudo fallar), pero plegadas — un botón "Pagar" como acción
+              // principal justo después de pagar invita a pagar dos veces.
+              <details>
+                <summary className="min-h-[44px] cursor-pointer list-none rounded-xl border border-slate-700 px-4 py-3 text-sm text-slate-200 hover:bg-slate-800/60">
+                  ¿No se acreditó? Elegir otra forma de pago
+                </summary>
+                <div className="mt-4">
+                  <OpcionesPagoPedido pedidoId={pedido.id} numero={pedido.numero} total={total} />
+                </div>
+              </details>
+            ) : (
+              <OpcionesPagoPedido pedidoId={pedido.id} numero={pedido.numero} total={total} />
+            )}
             <div className="border-t border-slate-700 pt-4">
               <CancelarPedidoBoton pedidoId={pedido.id} numero={pedido.numero} className="w-full" />
               <p className="mt-2 text-center text-xs text-slate-400">
