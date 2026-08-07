@@ -22,10 +22,8 @@ import { RUTAS_REVALIDAR_COBROS } from "@/lib/pagos/rutas-revalidacion";
 /** Tolerancia en pesos al comparar el monto informado por la pasarela con el esperado. */
 const TOLERANCIA_MONTO_PESOS = 1;
 
-// El inventario de rutas vive en `rutas-revalidacion.ts` — lo comparten los
-// webhooks y las Server Actions de tesorería. Se re-exporta para no romper a
-// los importadores existentes.
-export { RUTAS_REVALIDAR_COBROS };
+// El inventario de rutas a refrescar vive en `rutas-revalidacion.ts`: lo
+// comparten este flujo (webhooks) y las Server Actions de tesorería.
 
 export interface DatosAcreditacion {
   metodo: MetodoPago;
