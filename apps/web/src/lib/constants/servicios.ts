@@ -176,3 +176,16 @@ export function parsearFechaISO(valor: string): Date | null {
 export function aValorInputFecha(fecha: Date): string {
   return fecha.toISOString().slice(0, 10);
 }
+
+/**
+ * Primer día del mes que viene, a medianoche UTC.
+ *
+ * Es el default de todo lo que mueve plata (escalones de precio, alta y baja de
+ * contrataciones): un cambio que arranca HOY le mueve el importe a los
+ * borradores de factura del período en curso, mientras que arrancando el 1°
+ * entra limpio en el cierre siguiente. Es el mismo criterio que usa el seed del
+ * catálogo con su escalón del 1/9.
+ */
+export function proximoInicioDeMes(hoy: Date = new Date()): Date {
+  return new Date(Date.UTC(hoy.getFullYear(), hoy.getMonth() + 1, 1));
+}

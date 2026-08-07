@@ -29,6 +29,31 @@ describe("PortalNav", () => {
     expect(within(nav).getAllByRole("link")).toHaveLength(5);
   });
 
+  it("Mis servicios entra en el nav desktop pero no gasta uno de los 5 lugares del móvil", () => {
+    render(<PortalNav />);
+
+    const desktop = screen.getByRole("navigation", { name: "Navegación principal de Mi Central" });
+    expect(within(desktop).getByRole("link", { name: "Mis servicios" })).toHaveAttribute(
+      "href",
+      "/portal/servicios",
+    );
+
+    const movil = screen.getByRole("navigation", { name: "Navegación principal" });
+    expect(within(movil).queryByRole("link", { name: "Servicios" })).toBeNull();
+    expect(within(movil).getAllByRole("link")).toHaveLength(5);
+  });
+
+  it("marca Mis servicios como sección activa dentro del portal de servicios", () => {
+    pathname = "/portal/servicios";
+    render(<PortalNav />);
+    const desktop = screen.getByRole("navigation", { name: "Navegación principal de Mi Central" });
+
+    expect(within(desktop).getByRole("link", { name: "Mis servicios" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+  });
+
   it("marca la sección activa incluso en una ruta secundaria", () => {
     pathname = "/portal/solicitudes";
     render(<PortalNav />);

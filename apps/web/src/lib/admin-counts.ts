@@ -11,6 +11,7 @@ export interface PendientesAdmin {
   morososSinContactar: number;
   feedbackPendiente: number;
   cambiosTurnoPendientes: number;
+  serviciosSolicitados: number;
 }
 
 interface FilaCounts {
@@ -22,6 +23,7 @@ interface FilaCounts {
   eventos_sin_procesar: number;
   morosos_sin_contactar: number;
   cambios_turno_pendientes: number;
+  servicios_solicitados: number;
 }
 
 /**
@@ -29,6 +31,10 @@ interface FilaCounts {
  * solo roundtrip a la BD (subqueries escalares) en lugar de 8 queries
  * paralelas que compiten por conexiones del pool. Medido en prod: el bloque
  * paralelo daba mediana ~142ms con picos de 350ms; esta versión ~79ms estable.
+ *
+ * Cada pendiente nuevo entra como una subquery MÁS en este SELECT, no como una
+ * query aparte: el badge de servicios solicitados no le agrega ni un roundtrip
+ * al layout.
  *
  * Los WHERE replican 1:1 los filtros previos de Prisma del layout. En
  * particular, "morosos sin contactar" usa el mismo criterio de mora que
@@ -66,6 +72,8 @@ export async function contarPendientesAdmin(): Promise<PendientesAdmin> {
           WHERE estado = 'PENDIENTE')::int AS cambios_turno_pendientes,
         (SELECT count(*) FROM eventos_alarma
           WHERE estado = 'NUEVO')::int AS eventos_sin_procesar,
+        (SELECT count(*) FROM cuenta_servicios
+          WHERE estado = 'SOLICITADA')::int AS servicios_solicitados,
         (SELECT count(DISTINCT c.perfil_id) FROM cuentas c
           WHERE c.estado <> 'BAJA_DEFINITIVA'
             AND EXISTS (
@@ -98,5 +106,6 @@ export async function contarPendientesAdmin(): Promise<PendientesAdmin> {
     morososSinContactar: fila.morosos_sin_contactar,
     feedbackPendiente,
     cambiosTurnoPendientes: fila.cambios_turno_pendientes,
+    serviciosSolicitados: fila.servicios_solicitados,
   };
 }

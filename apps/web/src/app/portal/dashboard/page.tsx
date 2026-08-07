@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import {
-  CreditCard, FileText, Zap, Wrench, ClipboardList, User,
+  CreditCard, FileText, Zap, Wrench, ClipboardList, User, PackageOpen,
   MessageCircle, ChevronRight, AlertTriangle, MessageSquareWarning,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -140,6 +140,7 @@ export default async function DashboardPage() {
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
           {(
             [
+              { href: "/portal/servicios",   label: "Mis servicios",     icon: PackageOpen },
               { href: "/portal/documentos",  label: "Documentos",        icon: FileText },
               { href: "/portal/eventos",     label: "Eventos",           icon: Zap },
               { href: "/portal/solicitudes", label: "Mis solicitudes",   icon: ClipboardList },
