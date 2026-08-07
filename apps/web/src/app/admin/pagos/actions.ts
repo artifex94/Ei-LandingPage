@@ -8,6 +8,7 @@ import { registrarAudit, registrarAuditTx } from "@/lib/audit";
 import { requireCapacidad } from "@/lib/auth/session";
 import { UUID_RE } from "@/lib/constants/validation";
 import { cerrarCandidatosSuspensionPorPago } from "@/lib/pagos/cerrar-candidatos";
+import { limpiarDesgloseDesactualizado } from "@/lib/pagos/desglose";
 
 // Señaliza que el pago cambió de estado entre el snapshot y el borrado
 // (control de concurrencia optimista en anularPago).
@@ -71,6 +72,10 @@ export async function editarPago(
         : {}),
     },
   });
+
+  // El desglose es un snapshot de cómo se compuso el importe: si el importe
+  // cambió, el detalle que ve el cliente ya no explica lo que se le cobra.
+  await limpiarDesgloseDesactualizado(pago_id, importe);
 
   await registrarAudit({
     admin_id: admin.id,
