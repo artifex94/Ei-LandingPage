@@ -1,12 +1,18 @@
 import { describe, it, expect } from "vitest";
+import type { MetodoPago } from "@/generated/prisma/client";
 import { decidirReversionProcesando, diasEnProcesando } from "./reversion-procesando";
 
 // Hoy fijo: 7 de agosto de 2026.
 const HOY = new Date(2026, 7, 7);
 const DIAS_LIMITE = 5;
 
-function pago(mes: number, anio: number, procesandoDesde: Date | null) {
-  return { mes, anio, procesando_desde: procesandoDesde };
+function pago(
+  mes: number,
+  anio: number,
+  procesandoDesde: Date | null,
+  metodo: MetodoPago | null = "TRANSFERENCIA_BANCARIA",
+) {
+  return { mes, anio, procesando_desde: procesandoDesde, metodo };
 }
 
 describe("decidirReversionProcesando", () => {
@@ -48,6 +54,24 @@ describe("decidirReversionProcesando", () => {
     const hace6Dias = new Date(2026, 7, 1);
     expect(decidirReversionProcesando(pago(8, 2026, hace6Dias), HOY, 10)).toBe("MANTENER");
     expect(decidirReversionProcesando(pago(8, 2026, hace6Dias), HOY, 5)).toBe("PENDIENTE");
+  });
+
+  it("discrepancia de monto de MP (metodo MERCADOPAGO) → MANTENER aunque venza el plazo", () => {
+    // H7: la plata ya fue capturada por la pasarela — revertirlo reabriría la
+    // deuda de un pago cobrado. Queda en la bandeja hasta resolución humana.
+    const hace10Dias = new Date(2026, 6, 28);
+    expect(decidirReversionProcesando(pago(8, 2026, hace10Dias, "MERCADOPAGO"), HOY, DIAS_LIMITE)).toBe("MANTENER");
+    expect(decidirReversionProcesando(pago(7, 2026, hace10Dias, "MERCADOPAGO"), HOY, DIAS_LIMITE)).toBe("MANTENER");
+  });
+
+  it("intención de Talo vencida (metodo TALO_CVU, sin plata movida) → se revierte", () => {
+    const hace10Dias = new Date(2026, 6, 28);
+    expect(decidirReversionProcesando(pago(8, 2026, hace10Dias, "TALO_CVU"), HOY, DIAS_LIMITE)).toBe("PENDIENTE");
+  });
+
+  it("metodo null (dato viejo) vencido → se revierte según su período", () => {
+    const hace10Dias = new Date(2026, 6, 28);
+    expect(decidirReversionProcesando(pago(7, 2026, hace10Dias, null), HOY, DIAS_LIMITE)).toBe("VENCIDO");
   });
 });
 

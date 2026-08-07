@@ -345,7 +345,9 @@ model Pago {
   acreditado_en  DateTime?
   // Desde cuándo el pago está PROCESANDO (aviso de transferencia, intención de
   // Talo o discrepancia de monto de webhook). El barrido diario revierte los
-  // que superan DIAS_VENCE_AVISO_TRANSFERENCIA — ver src/lib/cron/barrido-diario.ts.
+  // que superan DIAS_VENCE_AVISO_TRANSFERENCIA, EXCEPTO las discrepancias de
+  // MP (metodo MERCADOPAGO): ahí la plata ya fue capturada y solo las resuelve
+  // un humano — ver src/lib/pagos/reversion-procesando.ts.
   procesando_desde DateTime?
   registrado_por String?
   created_at     DateTime    @default(now())

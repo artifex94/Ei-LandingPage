@@ -10,9 +10,13 @@ import { revertirOverridesSuspensionExpirados } from "./revertir-overrides";
  * cierre mensual (H9). Correr una vez por día vía /api/cron/diario.
  *
  * Pasos:
- *   1. Revierte pagos PROCESANDO vencidos (aviso de transferencia que nadie
- *      confirmó en DIAS_VENCE_AVISO_TRANSFERENCIA días) a PENDIENTE/VENCIDO
- *      según su período — la decisión es pura (`decidirReversionProcesando`).
+ *   1. Revierte pagos PROCESANDO vencidos (aviso de transferencia o intención
+ *      de Talo que nadie confirmó en DIAS_VENCE_AVISO_TRANSFERENCIA días) a
+ *      PENDIENTE/VENCIDO según su período — la decisión es pura
+ *      (`decidirReversionProcesando`). Las discrepancias de monto de Mercado
+ *      Pago (PROCESANDO + metodo MERCADOPAGO, H7) se MANTIENEN: la plata ya
+ *      fue capturada por la pasarela y revertirlas reabriría la deuda de un
+ *      pago cobrado; se quedan en la bandeja hasta resolución humana.
  *   2. Revierte/limpia overrides de suspensión expirados (lógica compartida
  *      con el paso 0 del cierre mensual — antes solo corría el día 1 y un
  *      override vencido el día 2 quedaba activo un mes entero).
@@ -47,10 +51,11 @@ export async function ejecutarBarridoDiario(
 
   // Los PROCESANDO sin procesando_desde (datos pre-migración sin backfill) se
   // mantienen — la función pura decide MANTENER ante null; filtrarlos acá solo
-  // ahorra filas y aprovecha el índice [estado, procesando_desde].
+  // ahorra filas y aprovecha el índice [estado, procesando_desde]. El `metodo`
+  // viaja a la función pura, que MANTIENE las discrepancias de MP (H7).
   const procesando = await prisma.pago.findMany({
     where: { estado: "PROCESANDO", procesando_desde: { not: null } },
-    select: { id: true, mes: true, anio: true, procesando_desde: true },
+    select: { id: true, mes: true, anio: true, procesando_desde: true, metodo: true },
   });
 
   const aPendiente: string[] = [];
