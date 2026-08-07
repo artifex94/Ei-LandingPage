@@ -44,7 +44,7 @@ export function CarritoTienda({
   mensajeBloqueo: string;
 }) {
   const router = useRouter();
-  const { items, unidades, fijarCantidad, quitar, vaciar } = useCarrito();
+  const { items, fijarCantidad, quitar, vaciar } = useCarrito();
   const [abierto, setAbierto] = useState(false);
   const [isPending, startTransition] = useTransition();
   const [error, setError] = useState("");
@@ -63,10 +63,22 @@ export function CarritoTienda({
     .map((item) => ({ item, producto: porId.get(item.productoId) }))
     .filter((r): r is { item: typeof r.item; producto: ProductoVitrina } => Boolean(r.producto));
 
-  const perdidos = items.length - renglones.length;
+  const idsPerdidos = items
+    .filter((item) => !porId.has(item.productoId))
+    .map((item) => item.productoId);
+  const perdidos = idsPerdidos.length;
   const total = renglones.reduce((suma, r) => suma + r.producto.precio * r.item.cantidad, 0);
+  // Las unidades que se cuentan son las que se van a cobrar. Contar también las
+  // de un producto agotado dejaba la barra diciendo "3 artículos · $20.000" con
+  // dos renglones en la lista: el número y la plata no hablaban de lo mismo.
+  const unidadesVendibles = renglones.reduce((suma, r) => suma + r.item.cantidad, 0);
   const necesitaInstalacion = renglones.some((r) => r.producto.requiereInstalacion);
   const eligioOtro = cuentaId === OTRO_DOMICILIO;
+
+  /** Saca del carrito lo que ya no está a la venta (no tiene renglón, ni tacho). */
+  function sacarPerdidos() {
+    for (const id of idsPerdidos) quitar(id);
+  }
 
   function confirmar() {
     setError("");
@@ -110,28 +122,47 @@ export function CarritoTienda({
     }
   }
 
-  if (unidades === 0) return null;
+  // El carrito vacío no muestra barra, pero el componente NO puede desaparecer
+  // mientras haya un pedido recién creado: `confirmar()` vacía el carrito
+  // (unidades → 0) en el mismo render en que setea `creado`, así que un guard
+  // sobre `unidades` desmontaba el modal justo cuando tenía que mostrar
+  // "Pedido #N confirmado" y las opciones de pago. El cliente veía el modal
+  // cerrarse solo y creía que la compra había fallado.
+  const hayCarrito = items.length > 0;
+  if (!hayCarrito && !creado) return null;
 
   return (
     <>
-      <div className="fixed inset-x-0 bottom-[calc(4.5rem+env(safe-area-inset-bottom))] z-20 px-4 lg:bottom-6">
-        <div className="mx-auto flex max-w-md items-center justify-between gap-3 rounded-2xl border border-white/10 bg-industrial-950/95 px-4 py-3 shadow-2xl backdrop-blur-xl">
-          <div className="min-w-0">
-            <p className="text-xs text-slate-300">
-              {unidades} artículo{unidades === 1 ? "" : "s"} en tu carrito
-            </p>
-            <p className="font-mono text-lg font-bold tabular-nums text-white">{pesos(total)}</p>
+      {hayCarrito && (
+        <div className="fixed inset-x-0 bottom-[calc(4.5rem+env(safe-area-inset-bottom))] z-20 px-4 lg:bottom-6">
+          <div className="mx-auto flex max-w-md items-center justify-between gap-3 rounded-2xl border border-white/10 bg-industrial-950/95 px-4 py-3 shadow-2xl backdrop-blur-xl">
+            <div className="min-w-0">
+              {unidadesVendibles > 0 ? (
+                <>
+                  <p className="text-xs text-slate-300">
+                    {unidadesVendibles} artículo{unidadesVendibles === 1 ? "" : "s"} en tu carrito
+                  </p>
+                  <p className="font-mono text-lg font-bold tabular-nums text-white">
+                    {pesos(total)}
+                  </p>
+                </>
+              ) : (
+                <p className="text-xs text-amber-200">
+                  Lo que tenías en el carrito ya no está disponible
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setAbierto(true)}
+              className="portal-action portal-action-primary shrink-0"
+            >
+              <ShoppingCart className="h-4 w-4" aria-hidden="true" />
+              Ver carrito
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => setAbierto(true)}
-            className="portal-action portal-action-primary shrink-0"
-          >
-            <ShoppingCart className="h-4 w-4" aria-hidden="true" />
-            Ver carrito
-          </button>
         </div>
-      </div>
+      )}
 
       {abierto && (
         <Modal
@@ -142,7 +173,7 @@ export function CarritoTienda({
           description={
             creado
               ? "Te guardamos la mercadería. Elegí cómo querés pagarlo."
-              : `${unidades} artículo${unidades === 1 ? "" : "s"} · Total ${pesos(total)}`
+              : `${unidadesVendibles} artículo${unidadesVendibles === 1 ? "" : "s"} · Total ${pesos(total)}`
           }
         >
           {creado ? (
@@ -175,10 +206,18 @@ export function CarritoTienda({
               )}
 
               {perdidos > 0 && (
-                <p className="rounded-lg border border-amber-700/60 bg-amber-900/30 px-4 py-3 text-sm text-amber-100">
-                  {perdidos} producto{perdidos === 1 ? "" : "s"} de tu carrito ya no está
-                  disponible y lo sacamos del total.
-                </p>
+                <div className="space-y-3 rounded-lg border border-amber-700/60 bg-amber-900/30 px-4 py-3">
+                  <p className="text-sm text-amber-100">
+                    {perdidos} producto{perdidos === 1 ? "" : "s"} de tu carrito ya no está
+                    disponible y lo sacamos del total.
+                  </p>
+                  {/* Sin este botón el renglón no tiene tacho (no se lista) y el
+                      carrito queda con un ítem imborrable hasta cerrar la pestaña. */}
+                  <button type="button" onClick={sacarPerdidos} className="portal-action w-full">
+                    <Trash2 className="h-4 w-4" aria-hidden="true" />
+                    Sacarlo{perdidos === 1 ? "" : "s"} del carrito
+                  </button>
+                </div>
               )}
 
               {bloqueado ? (
