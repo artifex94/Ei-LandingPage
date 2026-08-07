@@ -28,8 +28,8 @@ import {
  *
  *  1. Todo pasa dentro de UNA transacción, la del llamador: el UPDATE del
  *     producto, el INSERT del movimiento y el audit son atómicos.
- *  2. El UPDATE es CONDICIONAL sobre los valores leídos
- *     (`updateMany where { id, stock, stock_reservado }`). Bajo Read Committed
+ *  2. El UPDATE es CONDICIONAL sobre el `stock` leído
+ *     (`updateMany where { id, stock }`). Bajo Read Committed
  *     dos escrituras pueden leer `stock = 10` a la vez y escribir `7` las dos:
  *     se perdería una salida y el movimiento diría `stock_antes 10` para una
  *     fila que ya valía 7. Con la condición, el segundo UPDATE matchea 0 filas
@@ -40,7 +40,12 @@ import {
  *  4. `stockEsperado` (OPCIONAL) extiende la condición HACIA ATRÁS, hasta antes
  *     de que se abriera la transacción — para deltas calculados afuera (el
  *     "conté 7 sobre los 10 que decía la pantalla" del ajuste).
- *  5. Los CHECK de la tabla (`stock >= 0`, `stock_reservado >= 0`,
+ *  5. `stock_reservado` NO entra en la condición por igualdad: se le pide sólo
+ *     el invariante que la operación puede romper (ver `guardaReservado`) y se
+ *     escribe con un delta relativo. Exigir el valor exacto hacía que una
+ *     reserva de otro cliente —que no toca el stock físico— abortara ventas y
+ *     devoluciones perfectamente válidas.
+ *  6. Los CHECK de la tabla (`stock >= 0`, `stock_reservado >= 0`,
  *     `stock_reservado <= stock`) son la última red: cubren lo que entre por
  *     SQL a mano o por un script.
  */
@@ -177,20 +182,47 @@ export async function moverStockEnTx(
   const delta = deltasDe(modo, cantidad);
   const stockAntes = producto.stock;
   const stockDespues = stockAntes + delta.stock;
-  const reservadoDespues = producto.stock_reservado + delta.reservado;
+
+  // El claim fija `stock` por IGUALDAD porque es el único número que el kardex
+  // encadena (`stock_antes`/`stock_despues`). Sobre `stock_reservado` pide lo
+  // MÍNIMO que hace falta para no romper un invariante, en vez del valor exacto
+  // que se leyó: exigir igualdad convertía una reserva concurrente de OTRO
+  // cliente —que no cambia el stock físico ni una unidad— en un conflicto que
+  // volteaba la acreditación entera (o la devolución al cancelar).
+  //
+  //   VENTA    hay que consumir `cantidad` unidades apartadas → `>= cantidad`.
+  //   FISICO   el stock no puede quedar por debajo de lo prometido → `<= stockDespues`.
+  //   RETORNO  `stock` sólo sube: ningún invariante puede romperse.
+  const guardaReservado =
+    modo === "VENTA"
+      ? { stock_reservado: { gte: cantidad } }
+      : modo === "FISICO"
+        ? { stock_reservado: { lte: stockDespues } }
+        : {};
 
   const claim = await tx.producto.updateMany({
-    where: {
-      id: producto.id,
-      stock: stockAntes,
-      stock_reservado: producto.stock_reservado,
-    },
+    where: { id: producto.id, stock: stockAntes, ...guardaReservado },
     data:
       delta.reservado === 0
         ? { stock: stockDespues }
-        : { stock: stockDespues, stock_reservado: reservadoDespues },
+        : // Delta RELATIVO y no valor absoluto: escribir `stock_reservado =
+          // leído - cantidad` pisaría la reserva que otro cliente tomó entre el
+          // findUnique y este UPDATE.
+          { stock: stockDespues, stock_reservado: { decrement: cantidad } },
   });
   if (claim.count === 0) throw new Error(STOCK_CONFLICTO);
+
+  // Con el delta relativo el valor final ya no se puede deducir de la lectura
+  // previa: se relee para que el audit diga lo que quedó de verdad.
+  let reservadoDespues = producto.stock_reservado + delta.reservado;
+  if (delta.reservado !== 0) {
+    const fresco = await tx.producto.findUniqueOrThrow({
+      where: { id: producto.id },
+      select: { stock_reservado: true },
+    });
+    reservadoDespues = fresco.stock_reservado;
+  }
+  const reservadoAntes = reservadoDespues - delta.reservado;
 
   await tx.movimientoStock.create({
     data: {
@@ -218,7 +250,7 @@ export async function moverStockEnTx(
       tipo,
       cantidad: delta.stock,
       motivo,
-      reservado_antes: producto.stock_reservado,
+      reservado_antes: reservadoAntes,
       reservado_despues: reservadoDespues,
       pedido_id: params.pedidoId ?? null,
     },
