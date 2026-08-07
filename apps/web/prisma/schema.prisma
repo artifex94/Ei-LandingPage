@@ -343,6 +343,10 @@ model Pago {
   metodo         MetodoPago?
   ref_externa    String?     @unique
   acreditado_en  DateTime?
+  // Desde cuándo el pago está PROCESANDO (aviso de transferencia, intención de
+  // Talo o discrepancia de monto de webhook). El barrido diario revierte los
+  // que superan DIAS_VENCE_AVISO_TRANSFERENCIA — ver src/lib/cron/barrido-diario.ts.
+  procesando_desde DateTime?
   registrado_por String?
   created_at     DateTime    @default(now())
   updated_at     DateTime    @updatedAt
@@ -358,6 +362,7 @@ model Pago {
   @@index([cuenta_id])
   @@index([factura_id])
   @@index([estado])
+  @@index([estado, procesando_desde])
   @@index([mes, anio])
   @@map("pagos")
 }
