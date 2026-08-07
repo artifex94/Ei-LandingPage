@@ -169,6 +169,11 @@ export default async function CuentaPage({
   const panel = await cargarPanelServicios(userId);
   const lineasServicios = lineasDeCuenta(panel.resumen, cuenta.id);
   const subtotalServicios = lineasServicios.reduce((acc, l) => acc + l.subtotal, 0);
+  // Servicios del TITULAR que se cobran acá. Hay que nombrarlos: en
+  // /portal/servicios esta instalación figura sólo con su abono (la app va en su
+  // propia sección, porque vale para todas), así que sin esta aclaración el
+  // cliente ve dos importes distintos para la misma casa y ninguna explicación.
+  const portadosAca = panel.resumen.lineasTitular.filter((l) => l.cuentaId === cuenta.id);
 
   const contactos = await getContactosAviso(cuenta.iid_softguard);
   const tienePendienteOrden =
@@ -245,8 +250,15 @@ export default async function CuentaPage({
           lineas={lineasServicios}
           total={subtotalServicios}
           caption={`Servicios y abono mensual de ${cuenta.descripcion}`}
-          etiquetaTotal="Abono de esta instalación"
+          etiquetaTotal="Se cobra en esta instalación"
         />
+        {portadosAca.length > 0 && (
+          <p className="mt-3 text-xs text-slate-500">
+            Incluye {portadosAca.map((l) => l.descripcion).join(", ")}, que{" "}
+            {portadosAca.length === 1 ? "vale" : "valen"} para todas tus instalaciones y se{" "}
+            {portadosAca.length === 1 ? "cobra" : "cobran"} en ésta.
+          </p>
+        )}
         <Link
           href="/portal/servicios"
           className="mt-3 inline-block text-xs text-orange-400 transition-colors hover:text-orange-300"

@@ -49,6 +49,14 @@ export default async function ServiciosPortalPage() {
   );
   const appContratada = contratacionesVivas.filter((c) => c.ambito === "TITULAR");
 
+  // El total se calcula a HOY; el cron lo calcula al 1° del período. Como el
+  // default de toda alta y toda baja es justamente el 1° del mes que viene, la
+  // ventana de desacuerdo es la norma: la leyenda del total no puede prometer
+  // que el pago va a decir lo mismo cuando ya hay algo con fecha.
+  const hayCambiosProgramados = contratacionesVivas.some(
+    (c) => c.estado === "ACTIVA" && (c.comienzaEnElFuturo || c.vigenteHasta !== null),
+  );
+
   if (panel.cuentas.length === 0) {
     return (
       <section aria-labelledby="servicios-heading">
@@ -140,6 +148,10 @@ export default async function ServiciosPortalPage() {
             const addons = contratacionesVivas.filter(
               (c) => c.ambito === "CUENTA" && c.cuentaId === cuenta.id,
             );
+            // El importe de esta tarjeta es SÓLO lo de la instalación. Si acá
+            // además se cobra la app, la ficha de la cuenta va a mostrar un
+            // número más grande: se avisa para que los dos no se contradigan.
+            const portados = panel.resumen.lineasTitular.filter((l) => l.cuentaId === cuenta.id);
             return (
               <li key={cuenta.id} className="portal-panel p-4">
                 <div className="mb-3 flex flex-wrap items-baseline justify-between gap-3">
@@ -168,6 +180,14 @@ export default async function ServiciosPortalPage() {
                   ))}
                 </ul>
 
+                {portados.length > 0 && (
+                  <p className="mt-3 text-xs text-slate-500">
+                    Además, {portados.map((l) => l.descripcion).join(", ")} se cobra en esta
+                    instalación. No es un cargo de esta casa: vale para todas y suma una sola vez
+                    en tu abono.
+                  </p>
+                )}
+
                 {addons.some((c) => c.estado === "SOLICITADA") && (
                   <p className="mt-3 text-xs text-amber-300">
                     Tenés un pedido en revisión para esta instalación.
@@ -187,11 +207,23 @@ export default async function ServiciosPortalPage() {
           caption="Desglose del abono mensual: concepto, cantidad, precio unitario y subtotal"
         />
         <p className="mt-3 text-xs text-slate-500">
-          Es el mismo importe que vas a ver en{" "}
-          <Link href="/portal/pagos" className="text-orange-400 underline underline-offset-2 hover:text-orange-300">
-            Mis pagos
-          </Link>{" "}
-          cuando se genere el pago del mes.
+          {hayCambiosProgramados ? (
+            <>
+              Es lo que se te cobra hoy. Tenés cambios con fecha, así que el próximo pago de{" "}
+              <Link href="/portal/pagos" className="text-orange-400 underline underline-offset-2 hover:text-orange-300">
+                Mis pagos
+              </Link>{" "}
+              va a ser distinto: cada tarjeta dice desde cuándo.
+            </>
+          ) : (
+            <>
+              Es el mismo importe que vas a ver en{" "}
+              <Link href="/portal/pagos" className="text-orange-400 underline underline-offset-2 hover:text-orange-300">
+                Mis pagos
+              </Link>{" "}
+              cuando se genere el pago del mes.
+            </>
+          )}
         </p>
       </PortalSection>
     </section>
