@@ -209,10 +209,17 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  IF TG_OP = 'UPDATE'
-     AND NEW."stock" <= OLD."stock"
-     AND NEW."stock_reservado" <= OLD."stock_reservado" THEN
-    RETURN NEW;
+  -- `OLD` sólo se toca DENTRO del IF de TG_OP, nunca en la misma expresión
+  -- booleana: en un INSERT el registro OLD no está asignado y leerle un campo
+  -- puede abortar la sentencia ("record old is not assigned yet"). El AND de SQL
+  -- no garantiza evaluación en cortocircuito, así que el guard tiene que ser un
+  -- IF anidado y no un operando más. Este trigger corre en el INSERT de TODO
+  -- producto con stock inicial: si falla acá, no se puede dar de alta mercadería.
+  IF TG_OP = 'UPDATE' THEN
+    IF NEW."stock" <= OLD."stock"
+       AND NEW."stock_reservado" <= OLD."stock_reservado" THEN
+      RETURN NEW;
+    END IF;
   END IF;
 
   IF EXISTS (SELECT 1 FROM "producto_componentes" pc WHERE pc."kit_id" = NEW."id") THEN
