@@ -73,11 +73,20 @@ export async function prepararBorradoresFactura(
 
   for (const perfil of perfiles) {
     try {
-      // Idempotencia: omitir si ya existe borrador para este titular y período
+      // Idempotencia: omitir si ya existe borrador para este titular y período.
+      //
+      // `periodo_hasta` entra en la condición (antes alcanzaba con
+      // `periodo_desde`) porque desde la tienda hay OTRAS facturas del mismo
+      // titular: la de una venta usa el día del pago en las dos puntas
+      // (`desde = hasta`, ver preparar-borrador-pedido.ts). Sin esta segunda
+      // columna, una compra hecha un día 1° tenía el mismo `periodo_desde` que
+      // el abono de ese mes y hacía omitir el borrador mensual del cliente —
+      // un mes entero sin facturar por haber comprado un sensor.
       const existente = await prisma.factura.findFirst({
         where: {
           perfil_id: perfil.id,
           periodo_desde,
+          periodo_hasta,
           estado: { in: ["BORRADOR", "EMITIDA_MANUAL", "EMITIDA_WSFE"] },
         },
       });
