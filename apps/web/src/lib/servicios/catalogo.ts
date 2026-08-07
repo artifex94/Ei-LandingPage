@@ -1,5 +1,3 @@
-import "server-only";
-
 import { prisma } from "@/lib/prisma/client";
 import { TARIFA_FALLBACK_PESOS } from "@/lib/constants/billing";
 import {
@@ -16,6 +14,16 @@ import {
  *
  * Regla de performance: el cron mensual recorre ~200 cuentas, así que todo lo
  * que se necesita para el loop se trae ANTES en una sola query. Nada de N+1.
+ *
+ * SIN `import "server-only"` A PROPÓSITO: este módulo lo comparten el runtime de
+ * Next y los CLI que corren con `tsx` fuera del bundler —el cron mensual
+ * (scripts/cron-mensual.ts, vía src/lib/cron/cierre-mensual.ts) y la migración
+ * de tarifas (scripts/migrar-cuentas-a-servicios.ts)—. `server-only` es un
+ * marcador que sólo resuelve el bundler de Next: bajo Node es un paquete que no
+ * está instalado y el `require` muere con `Cannot find module 'server-only'`
+ * antes de ejecutar una sola línea. El guardián contra el cliente sigue estando
+ * donde importa (`src/lib/auth/*`, `src/lib/parametros.ts`) y acá lo cubre
+ * Prisma: un Client Component que importe esto no compila igual.
  *
  * PRE-MIGRACIÓN — las tablas `servicios`, `servicio_precios` y
  * `cuenta_servicios` recién existen cuando se aplica
