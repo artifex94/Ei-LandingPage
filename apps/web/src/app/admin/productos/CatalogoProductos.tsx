@@ -655,7 +655,10 @@ function DialogoEditar({
         <input type="hidden" name="id" value={producto.id} />
         <MensajeAccion estado={estado} />
 
-        <CamposProducto valores={eco ? valoresDelEco(eco) : valoresDeProducto(producto)} />
+        <CamposProducto
+          valores={eco ? valoresDelEco(eco) : valoresDeProducto(producto)}
+          esKit={producto.esKit}
+        />
 
         <FlagCheckbox
           name="activo"

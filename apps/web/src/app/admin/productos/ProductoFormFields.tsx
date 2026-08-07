@@ -60,7 +60,20 @@ export function FlagCheckbox({
   );
 }
 
-export function CamposProducto({ valores }: { valores: ValoresProducto }) {
+export function CamposProducto({
+  valores,
+  esKit = false,
+}: {
+  valores: ValoresProducto;
+  /**
+   * El producto es un KIT VIRTUAL. Cambia el campo "Stock mínimo" por una
+   * explicación: en un kit el valor se guarda pero no dispara nada
+   * (`nivelStock` sale por NORMAL antes de mirar el mínimo, y el badge del menú
+   * tampoco lo evalúa), así que ofrecer la casilla es prometer una alerta que
+   * nunca va a sonar.
+   */
+  esKit?: boolean;
+}) {
   return (
     <>
       <FormField label="Nombre" required>
@@ -135,22 +148,36 @@ export function CamposProducto({ valores }: { valores: ValoresProducto }) {
           )}
         </FormField>
 
-        <FormField
-          label="Stock mínimo"
-          hint="Debajo de este número el producto aparece con faltante en el depósito."
-        >
-          {(field) => (
-            <Input
-              {...field}
-              name="stock_minimo"
-              type="number"
-              min={0}
-              max={99999}
-              step={1}
-              defaultValue={valores.stockMinimo ?? "0"}
-            />
-          )}
-        </FormField>
+        {esKit ? (
+          // El valor guardado viaja igual en un hidden: no ofrecerlo no puede
+          // significar pisarlo con 0, porque el producto puede volver a ser
+          // físico el día que se le saque el último componente.
+          <div className="rounded-lg border border-slate-700 bg-slate-900/50 px-3 py-2.5">
+            <input type="hidden" name="stock_minimo" value={valores.stockMinimo ?? "0"} />
+            <p className="text-sm font-medium text-slate-200">Stock mínimo</p>
+            <p className="mt-0.5 text-xs text-slate-400">
+              No aplica a un kit: no tiene stock propio para reponer. El aviso de faltante se
+              configura en cada uno de sus componentes, que son los que se compran.
+            </p>
+          </div>
+        ) : (
+          <FormField
+            label="Stock mínimo"
+            hint="Debajo de este número el producto aparece con faltante en el depósito."
+          >
+            {(field) => (
+              <Input
+                {...field}
+                name="stock_minimo"
+                type="number"
+                min={0}
+                max={99999}
+                step={1}
+                defaultValue={valores.stockMinimo ?? "0"}
+              />
+            )}
+          </FormField>
+        )}
       </div>
 
       <FormField label="Foto" hint="URL de la imagen que se muestra en la tienda.">
