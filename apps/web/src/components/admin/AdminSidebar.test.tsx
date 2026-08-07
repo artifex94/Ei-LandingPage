@@ -84,3 +84,66 @@ describe("AdminSidebar — marca en modo colapsado", () => {
     expect(within(nav).getByText("Administración")).toBeInTheDocument();
   });
 });
+
+describe("AdminSidebar — sección Tesorería", () => {
+  beforeEach(() => {
+    pathname = "/admin/dashboard";
+    localStorage.clear();
+  });
+
+  function hrefsDeSeccion(id: string): string[] {
+    const lista = document.getElementById(`nav-section-${id}`);
+    if (!lista) throw new Error(`No existe la sección ${id}`);
+    return within(lista)
+      .getAllByRole("link")
+      .map((l) => l.getAttribute("href") ?? "");
+  }
+
+  it("agrupa el módulo de plata completo bajo un único toggle", () => {
+    render(<AdminSidebar nombreAdmin="Ramiro" />);
+    expect(within(navDesktop()).getByRole("button", { name: /Tesorería/ })).toBeInTheDocument();
+    expect(hrefsDeSeccion("tesoreria")).toEqual([
+      "/admin/morosidad",
+      "/admin/pagos",
+      "/admin/conciliacion",
+      "/admin/tesoreria",
+      "/admin/facturacion",
+    ]);
+  });
+
+  it("Clientes deja de mezclar plata: solo padrón y mensajería", () => {
+    render(<AdminSidebar nombreAdmin="Ramiro" />);
+    expect(hrefsDeSeccion("clientes")).toEqual([
+      "/admin/clientes",
+      "/admin/cuentas",
+      "/admin/mensajeria",
+    ]);
+  });
+
+  it("el badge de morosidad viaja con el item a su nueva sección", () => {
+    render(<AdminSidebar nombreAdmin="Ramiro" cuentasEnMora={4} />);
+    const lista = document.getElementById("nav-section-tesoreria")!;
+    const link = within(lista)
+      .getAllByRole("link")
+      .find((l) => l.getAttribute("href") === "/admin/morosidad");
+    expect(link).toBeDefined();
+    expect(link).toHaveTextContent("Morosidad");
+    expect(link).toHaveTextContent("4");
+  });
+
+  it("entrar directo a una ruta de tesorería abre la sección", () => {
+    pathname = "/admin/tesoreria";
+    render(<AdminSidebar nombreAdmin="Ramiro" />);
+    expect(
+      within(navDesktop()).getByRole("button", { name: /Tesorería/ })
+    ).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("conciliación también resuelve a la sección Tesorería", () => {
+    pathname = "/admin/conciliacion";
+    render(<AdminSidebar nombreAdmin="Ramiro" />);
+    expect(
+      within(navDesktop()).getByRole("button", { name: /Tesorería/ })
+    ).toHaveAttribute("aria-expanded", "true");
+  });
+});
