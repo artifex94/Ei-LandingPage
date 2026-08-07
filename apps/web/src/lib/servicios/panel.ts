@@ -1,0 +1,238 @@
+import "server-only";
+
+import { prisma } from "@/lib/prisma/client";
+import { cargarCatalogo, tarifaEstandarVigente } from "@/lib/servicios/catalogo";
+import {
+  dependientesDe,
+  opcionesContratables,
+  resumirServiciosDelTitular,
+  type LineaResumen,
+  type ResumenTitular,
+} from "@/lib/servicios/resumen";
+import { precioVigente, type ContratacionVigente } from "@/lib/tarifario";
+
+/**
+ * Datos del panel "Servicios contratados" — lo consumen la ficha de la cuenta,
+ * la ficha del cliente y el portal.
+ *
+ * Se arma SIEMPRE a nivel titular aunque la pantalla muestre una sola cuenta,
+ * porque las reglas del catálogo son de ese alcance: SmartPanics es una app por
+ * cliente, la exclusividad y los prerequisitos se evalúan mirando todas sus
+ * instalaciones. Un panel que sólo mirara la cuenta ofrecería contratar algo
+ * que el titular ya tiene en otro domicilio.
+ *
+ * Todo sale de UNA query de contrataciones: de ahí se derivan las líneas de
+ * cobro (vía `conceptosDeCuenta`), el detalle con ids para las acciones y las
+ * opciones ofrecibles. Los `Decimal` se convierten a number en el borde.
+ */
+
+export interface ContratacionDetalle {
+  id: string;
+  servicioCodigo: string;
+  servicioNombre: string;
+  ambito: string;
+  cantidad: number;
+  precioPactado: number | null;
+  /** Precio de lista a la fecha. null = a cotizar. */
+  precioLista: number | null;
+  estado: string;
+  origen: string;
+  /** `YYYY-MM-DD`. */
+  vigenteDesde: string;
+  vigenteHasta: string | null;
+  cuentaId: string;
+  cuentaDescripcion: string;
+  /** Nombres de los servicios vigentes que caerían con éste (prerequisito). */
+  dependientes: string[];
+}
+
+export interface OpcionPanel {
+  codigo: string;
+  nombre: string;
+  descripcion: string | null;
+  ambito: string;
+  precio: number | null;
+  permiteCantidad: boolean;
+  contratableOnline: boolean;
+  disponible: boolean;
+  motivo: string | null;
+}
+
+export interface PanelServicios {
+  cuentas: { id: string; descripcion: string }[];
+  contrataciones: ContratacionDetalle[];
+  resumen: ResumenTitular;
+  /** Ofrecibles por cuenta portadora: las de ámbito CUENTA dependen de cuál sea. */
+  opcionesPorCuenta: Record<string, OpcionPanel[]>;
+  tarifaEstandar: number;
+}
+
+type FilaPanel = {
+  id: string;
+  cuenta_id: string;
+  cantidad: number;
+  precio_pactado: unknown;
+  estado: string;
+  origen: string;
+  vigente_desde: Date;
+  vigente_hasta: Date | null;
+  servicio: { codigo: string; nombre: string; ambito: string };
+};
+
+function aVigente(fila: FilaPanel): ContratacionVigente {
+  return {
+    servicio_codigo: fila.servicio.codigo,
+    cantidad: fila.cantidad,
+    precio_pactado: fila.precio_pactado === null ? null : Number(fila.precio_pactado),
+    estado: fila.estado,
+    vigente_desde: fila.vigente_desde,
+    vigente_hasta: fila.vigente_hasta,
+  };
+}
+
+const iso = (f: Date) => f.toISOString().slice(0, 10);
+
+export async function cargarPanelServicios(
+  perfilId: string,
+  al: Date = new Date(),
+): Promise<PanelServicios> {
+  const [cuentas, catalogo] = await Promise.all([
+    prisma.cuenta.findMany({
+      where: { perfil_id: perfilId, estado: { not: "BAJA_DEFINITIVA" } },
+      select: { id: true, descripcion: true, costo_mensual: true },
+      orderBy: { descripcion: "asc" },
+    }),
+    cargarCatalogo(),
+  ]);
+
+  const [tarifaEstandar, filas] = await Promise.all([
+    tarifaEstandarVigente(al, catalogo),
+    // Con `cuentas` vacío el `in: []` no trae nada y no hace falta ramificar.
+    prisma.cuentaServicio.findMany({
+      where: { cuenta_id: { in: cuentas.map((c) => c.id) } },
+      orderBy: [{ vigente_desde: "desc" }, { created_at: "desc" }],
+      select: {
+        id: true,
+        cuenta_id: true,
+        cantidad: true,
+        precio_pactado: true,
+        estado: true,
+        origen: true,
+        vigente_desde: true,
+        vigente_hasta: true,
+        servicio: { select: { codigo: true, nombre: true, ambito: true } },
+      },
+    }),
+  ]);
+
+  const descripcionPorCuenta = new Map(cuentas.map((c) => [c.id, c.descripcion]));
+
+  // Vigentes del titular (lo que puede chocar con un alta) y vigentes por
+  // cuenta: los dos universos que exige `validarContratacion` según el ámbito.
+  const vigentesTitular: ContratacionVigente[] = [];
+  const vigentesPorCuenta = new Map<string, ContratacionVigente[]>();
+  const todasPorCuenta = new Map<string, ContratacionVigente[]>();
+
+  for (const fila of filas) {
+    const vigente = aVigente(fila);
+    const lista = todasPorCuenta.get(fila.cuenta_id) ?? [];
+    lista.push(vigente);
+    todasPorCuenta.set(fila.cuenta_id, lista);
+
+    // Una CANCELADA no bloquea nada ni se cobra: es historial.
+    if (fila.estado === "CANCELADA") continue;
+    if (fila.vigente_hasta !== null && fila.vigente_hasta.getTime() <= al.getTime()) continue;
+
+    vigentesTitular.push(vigente);
+    const porCuenta = vigentesPorCuenta.get(fila.cuenta_id) ?? [];
+    porCuenta.push(vigente);
+    vigentesPorCuenta.set(fila.cuenta_id, porCuenta);
+  }
+
+  const contrataciones: ContratacionDetalle[] = filas.map((fila) => {
+    const servicio = catalogo.get(fila.servicio.codigo);
+    const ambito = fila.servicio.ambito;
+    const universo =
+      ambito === "TITULAR" ? vigentesTitular : vigentesPorCuenta.get(fila.cuenta_id) ?? [];
+
+    return {
+      id: fila.id,
+      servicioCodigo: fila.servicio.codigo,
+      servicioNombre: fila.servicio.nombre,
+      ambito,
+      cantidad: fila.cantidad,
+      precioPactado: fila.precio_pactado === null ? null : Number(fila.precio_pactado),
+      precioLista: servicio ? precioVigente(servicio.precios, al) : null,
+      estado: fila.estado,
+      origen: fila.origen,
+      vigenteDesde: iso(fila.vigente_desde),
+      vigenteHasta: fila.vigente_hasta ? iso(fila.vigente_hasta) : null,
+      cuentaId: fila.cuenta_id,
+      cuentaDescripcion: descripcionPorCuenta.get(fila.cuenta_id) ?? "—",
+      dependientes:
+        fila.vigente_hasta === null && fila.estado !== "CANCELADA"
+          ? dependientesDe(fila.servicio.codigo, universo, catalogo).map(
+              (c) => catalogo.get(c.servicio_codigo)?.nombre ?? c.servicio_codigo,
+            )
+          : [],
+    };
+  });
+
+  const resumen = resumirServiciosDelTitular({
+    cuentas: cuentas.map((c) => ({
+      id: c.id,
+      descripcion: c.descripcion,
+      costoMensual: c.costo_mensual === null ? null : Number(c.costo_mensual),
+      contrataciones: todasPorCuenta.get(c.id) ?? [],
+    })),
+    catalogo,
+    tarifaEstandar,
+    al,
+  });
+
+  // Las de ámbito TITULAR se validan contra TODAS las cuentas del cliente; las
+  // de ámbito CUENTA, sólo contra la cuenta portadora. Por eso hay dos llamadas
+  // y no una: pasar el universo equivocado ofrecería un servicio que la base va
+  // a rechazar, o esconder uno que sí se puede contratar.
+  const deTitular = opcionesContratables({ catalogo, vigentes: vigentesTitular, al }).filter(
+    (o) => o.servicio.ambito === "TITULAR",
+  );
+
+  const opcionesPorCuenta: Record<string, OpcionPanel[]> = {};
+  for (const cuenta of cuentas) {
+    const deCuenta = opcionesContratables({
+      catalogo,
+      vigentes: vigentesPorCuenta.get(cuenta.id) ?? [],
+      al,
+    }).filter((o) => o.servicio.ambito === "CUENTA");
+
+    opcionesPorCuenta[cuenta.id] = [...deCuenta, ...deTitular].map((o) => ({
+      codigo: o.servicio.codigo,
+      nombre: o.servicio.nombre,
+      descripcion: o.servicio.descripcion ?? null,
+      ambito: o.servicio.ambito,
+      precio: o.precio,
+      permiteCantidad: o.servicio.permite_cantidad,
+      contratableOnline: o.servicio.contratable_online ?? false,
+      disponible: o.disponible,
+      motivo: o.motivo,
+    }));
+  }
+
+  return {
+    cuentas: cuentas.map((c) => ({ id: c.id, descripcion: c.descripcion })),
+    contrataciones,
+    resumen,
+    opcionesPorCuenta,
+    tarifaEstandar,
+  };
+}
+
+/** Líneas de una sola cuenta (ficha de cuenta y /portal/cuentas/[id]). */
+export function lineasDeCuenta(resumen: ResumenTitular, cuentaId: string): LineaResumen[] {
+  const propias = resumen.cuentas.find((c) => c.id === cuentaId)?.lineas ?? [];
+  // Las de ámbito TITULAR se cobran en su cuenta portadora: si es ésta, forman
+  // parte de lo que paga esta instalación aunque el servicio sea del cliente.
+  const portadas = resumen.lineasTitular.filter((l) => l.cuentaId === cuentaId);
+  return [...propias, ...portadas];
+}
