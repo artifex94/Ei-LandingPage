@@ -3,6 +3,7 @@ import { registrarAuditTx } from "@/lib/audit";
 import { getParam } from "@/lib/parametros";
 import { DIAS_VENCE_AVISO_TRANSFERENCIA } from "@/lib/constants/billing";
 import { decidirReversionProcesando } from "@/lib/pagos/reversion-procesando";
+import { liberarReservasVencidas } from "@/lib/pedidos/liberar-reservas";
 import { revertirOverridesSuspensionExpirados } from "./revertir-overrides";
 
 /**
@@ -20,7 +21,10 @@ import { revertirOverridesSuspensionExpirados } from "./revertir-overrides";
  *   2. Revierte/limpia overrides de suspensión expirados (lógica compartida
  *      con el paso 0 del cierre mensual — antes solo corría el día 1 y un
  *      override vencido el día 2 quedaba activo un mes entero).
- *   3. (PR tienda) Liberar reservas de stock vencidas.
+ *   3. Libera las reservas de stock vencidas: cancela los pedidos de la tienda
+ *      que nadie pagó dentro del TTL y devuelve las unidades al disponible
+ *      (`liberarReservasVencidas`). Sin este paso, un checkout abandonado deja
+ *      mercadería congelada para siempre.
  *
  * Recibe el cliente Prisma por parámetro para no acoplarse al entry point
  * (mismo criterio que `ejecutarCierreMensual`).
@@ -35,6 +39,10 @@ export interface ResumenBarridoDiario {
   procesandoRevertidosVencido: number;
   overridesRevertidos: number;
   overridesLimpiados: number;
+  /** Pedidos de la tienda cancelados por vencimiento de la reserva de stock. */
+  reservasLiberadas: number;
+  /** Unidades que volvieron al disponible al liberar esas reservas. */
+  unidadesLiberadas: number;
 }
 
 export async function ejecutarBarridoDiario(
@@ -109,8 +117,17 @@ export async function ejecutarBarridoDiario(
   log(`🔒 Overrides expirados: revertidos ${overridesRevertidos}, limpiados ${overridesLimpiados}`);
 
   // ── 3. Liberar reservas de stock vencidas ─────────────────────────────────
-  // Placeholder: cuando exista la tienda (PR posterior), acá se liberan las
-  // reservas de stock cuya expiración pasó, devolviendo unidades al disponible.
+  // Un checkout abandonado deja mercadería apartada (`stock_reservado`) que no
+  // se vende ni se ofrece. Acá se cancelan esos pedidos y las unidades vuelven
+  // al disponible. Idempotente y con claim de estado: si el cliente pagó entre
+  // medio, el pedido ya no está PENDIENTE_PAGO y el barrido lo saltea.
+  const reservas = await liberarReservasVencidas(prisma, hoy);
+  log(
+    `📦 Reservas de stock vencidas: ${reservas.liberados} pedido(s) cancelado(s), ${reservas.unidades} unidad(es) liberada(s)` +
+      (reservas.inconsistencias > 0
+        ? ` — ⚠ ${reservas.inconsistencias} renglón(es) con el contador de reservado desfasado`
+        : ""),
+  );
 
   return {
     diasLimiteProcesando: diasLimite,
@@ -118,5 +135,7 @@ export async function ejecutarBarridoDiario(
     procesandoRevertidosVencido,
     overridesRevertidos,
     overridesLimpiados,
+    reservasLiberadas: reservas.liberados,
+    unidadesLiberadas: reservas.unidades,
   };
 }

@@ -6,7 +6,8 @@ import { registrarAudit } from "@/lib/audit";
 import type { CondicionIVA } from "@/generated/prisma/client";
 import { createClient as createAdminClient } from "@supabase/supabase-js";
 import { prepararBorradoresFactura } from "@/lib/facturacion/preparar-borradores";
-import { requireAdmin } from "@/lib/auth/session";
+import { prepararBorradorDePedido } from "@/lib/facturacion/preparar-borrador-pedido";
+import { requireAdmin, requireCapacidad } from "@/lib/auth/session";
 import { UUID_RE } from "@/lib/constants/validation";
 
 // ── Generar borradores manualmente (sin esperar el cron) ──────────────────────
@@ -23,6 +24,38 @@ export async function generarBorradoresMes(anio: number, mes: number) {
   const resultado = await prepararBorradoresFactura(desde, hasta, admin.id);
   revalidatePath("/admin/facturacion");
   return resultado;
+}
+
+// ── Borrador de una VENTA de la tienda ────────────────────────────────────────
+
+/**
+ * Genera el borrador de factura de un pedido ya cobrado. Es un comprobante
+ * aparte del mensual: el período de una venta es el día en que se pagó, no un
+ * mes de servicio (ver src/lib/facturacion/preparar-borrador-pedido.ts).
+ *
+ * Idempotente: si el pedido ya tiene factura, devuelve la existente sin crear
+ * una segunda.
+ */
+export async function generarBorradorPedido(
+  pedido_id: string,
+): Promise<{ ok: true; facturaId: string; yaExistia: boolean } | { error: string }> {
+  if (!UUID_RE.test(pedido_id)) return { error: "Pedido inválido." };
+  const actor = await requireCapacidad("puede_facturar");
+
+  const resultado = await prepararBorradorDePedido(pedido_id, {
+    id: actor.id,
+    nombre: actor.nombre,
+  });
+
+  if (!resultado.ok || !resultado.facturaId) {
+    return { error: resultado.error ?? "No se pudo generar el borrador." };
+  }
+
+  revalidatePath("/admin/facturacion");
+  revalidatePath("/admin/pedidos");
+  revalidatePath(`/admin/pedidos/${pedido_id}`);
+
+  return { ok: true, facturaId: resultado.facturaId, yaExistia: resultado.yaExistia ?? false };
 }
 
 const CONDICION_IVA_VALIDAS = new Set([

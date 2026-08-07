@@ -67,6 +67,39 @@ export interface Aging {
   mas90: BucketAging;
 }
 
+/**
+ * Ventanas "esta semana" y "este mes" en componentes UTC. Ver el comentario de
+ * `calcularLiquidez` para por qué UTC y no la zona local del proceso.
+ */
+function ventanasUTC(ahora: Date) {
+  const anioActual = ahora.getUTCFullYear();
+  const mesAhora0 = ahora.getUTCMonth(); // 0-indexado, para Date.UTC
+  const diaAhora = ahora.getUTCDate();
+
+  return {
+    finHoyMs: Date.UTC(anioActual, mesAhora0, diaAhora, 23, 59, 59, 999),
+    inicioSemanaMs: Date.UTC(anioActual, mesAhora0, diaAhora - 7, 0, 0, 0, 0),
+    mesActual: mesAhora0 + 1,
+    anioActual,
+  };
+}
+
+function enLaSemana(
+  fecha: Date | string | null,
+  inicioSemanaMs: number,
+  finHoyMs: number
+): boolean {
+  if (!fecha) return false;
+  const ms = new Date(fecha).getTime();
+  return ms >= inicioSemanaMs && ms <= finHoyMs;
+}
+
+function enElMes(fecha: Date | string | null, mes: number, anio: number): boolean {
+  if (!fecha) return false;
+  const f = new Date(fecha);
+  return f.getUTCMonth() + 1 === mes && f.getUTCFullYear() === anio;
+}
+
 /** (mes, anio) 1-indexado de los `cantidad` meses calendario anteriores a (mes, anio), orden desc (el más reciente primero). */
 function mesesPrevios(
   mes: number,
@@ -131,30 +164,16 @@ export function calcularLiquidez(
   pagos: PagoParaLiquidez[],
   ahora: Date = new Date()
 ): Liquidez {
-  const anioAhora = ahora.getUTCFullYear();
-  const mesAhora0 = ahora.getUTCMonth(); // 0-indexado, para Date.UTC
-  const diaAhora = ahora.getUTCDate();
-
-  const finHoyMs = Date.UTC(anioAhora, mesAhora0, diaAhora, 23, 59, 59, 999);
-  const inicioSemanaMs = Date.UTC(anioAhora, mesAhora0, diaAhora - 7, 0, 0, 0, 0);
-
-  const mesActual = mesAhora0 + 1;
-  const anioActual = anioAhora;
+  const { finHoyMs, inicioSemanaMs, mesActual, anioActual } = ventanasUTC(ahora);
 
   const pagados = pagos.filter((p) => p.estado === "PAGADO" && p.acreditado_en);
 
   const cobradoSemana = pagados
-    .filter((p) => {
-      const fMs = new Date(p.acreditado_en as Date | string).getTime();
-      return fMs >= inicioSemanaMs && fMs <= finHoyMs;
-    })
+    .filter((p) => enLaSemana(p.acreditado_en, inicioSemanaMs, finHoyMs))
     .reduce((s, p) => s + p.importe, 0);
 
   const cobradoMes = pagados
-    .filter((p) => {
-      const f = new Date(p.acreditado_en as Date | string);
-      return f.getUTCMonth() + 1 === mesActual && f.getUTCFullYear() === anioActual;
-    })
+    .filter((p) => enElMes(p.acreditado_en, mesActual, anioActual))
     .reduce((s, p) => s + p.importe, 0);
 
   const pendienteMes = pagos
@@ -320,5 +339,98 @@ export function rankingDeudores(
     alDia,
     deudores: limite >= 0 ? deudores.slice(0, limite) : deudores,
     totalAdeudado,
+  };
+}
+
+// ── Ingresos por origen: abono vs. tienda ────────────────────────────────────
+
+/** Pedido de la tienda, con el `Decimal` ya proyectado a número. */
+export interface PedidoParaIngresos {
+  estado: string;
+  total: number;
+  /** Cuándo se acreditó el pago del pedido. */
+  pagado_en: Date | string | null;
+}
+
+export interface IngresosPorOrigen {
+  cuotasSemana: number;
+  ventasSemana: number;
+  totalSemana: number;
+  cuotasMes: number;
+  ventasMes: number;
+  totalMes: number;
+  /** Cantidad de pedidos cobrados en el mes (el ticket promedio sale de acá). */
+  ventasCantidadMes: number;
+  /** Ticket promedio de las ventas del mes; 0 si no hubo ninguna (nunca NaN). */
+  ticketPromedioMes: number;
+  /** Qué porcentaje de lo que entró este mes vino de la tienda (0-100). */
+  participacionVentasPct: number;
+}
+
+/**
+ * Separa lo que entró por ABONO (cuotas del monitoreo) de lo que entró por
+ * VENTAS de la tienda — función PURA, con el reloj por parámetro.
+ *
+ * Por qué hace falta una función aparte y no alcanza con `calcularLiquidez`: los
+ * pagos de pedido NO viven en `Pago`, viven en `Pedido` (decisión del PR de la
+ * tienda). Eso es deliberado, porque una venta no genera mora ni entra en el
+ * aging ni en el DPD del cliente: si un sensor comprado y no pagado sumara a la
+ * deuda, el titular aparecería como moroso del servicio de monitoreo. Pero SÍ es
+ * plata que entró, así que la liquidez del mes queda incompleta sin ella — este
+ * bloque es el que cierra esa brecha, y por eso muestra los dos números por
+ * separado en vez de sumarlos en silencio.
+ *
+ * Las ventanas ("esta semana", "este mes") son exactamente las de
+ * `calcularLiquidez`: componentes UTC, para que el resultado no dependa de la
+ * zona horaria del proceso.
+ */
+export function calcularIngresosPorOrigen(
+  pagos: PagoParaLiquidez[],
+  pedidos: PedidoParaIngresos[],
+  ahora: Date = new Date()
+): IngresosPorOrigen {
+  const { finHoyMs, inicioSemanaMs, mesActual, anioActual } = ventanasUTC(ahora);
+
+  const cuotasCobradas = pagos.filter((p) => p.estado === "PAGADO" && p.acreditado_en);
+  // Un pedido cancelado después de pagarse conserva `pagado_en` (es el registro
+  // de que la plata entró), pero ya no es un ingreso vigente: se excluye para
+  // que el número no contradiga a la caja.
+  const ventasCobradas = pedidos.filter(
+    (p) => p.pagado_en && p.estado !== "PENDIENTE_PAGO" && p.estado !== "CANCELADO"
+  );
+
+  const cuotasSemana = cuotasCobradas
+    .filter((p) => enLaSemana(p.acreditado_en, inicioSemanaMs, finHoyMs))
+    .reduce((s, p) => s + p.importe, 0);
+
+  const ventasSemana = ventasCobradas
+    .filter((p) => enLaSemana(p.pagado_en, inicioSemanaMs, finHoyMs))
+    .reduce((s, p) => s + p.total, 0);
+
+  const cuotasMes = cuotasCobradas
+    .filter((p) => enElMes(p.acreditado_en, mesActual, anioActual))
+    .reduce((s, p) => s + p.importe, 0);
+
+  const ventasDelMes = ventasCobradas.filter((p) =>
+    enElMes(p.pagado_en, mesActual, anioActual)
+  );
+  const ventasMes = ventasDelMes.reduce((s, p) => s + p.total, 0);
+  const ventasCantidadMes = ventasDelMes.length;
+
+  const totalMes = cuotasMes + ventasMes;
+
+  return {
+    cuotasSemana,
+    ventasSemana,
+    totalSemana: cuotasSemana + ventasSemana,
+    cuotasMes,
+    ventasMes,
+    totalMes,
+    ventasCantidadMes,
+    // Redondeos explícitos: sin ellos el ticket arrastra centavos binarios y el
+    // porcentaje muestra doce decimales en pantalla.
+    ticketPromedioMes:
+      ventasCantidadMes > 0 ? Math.round((ventasMes / ventasCantidadMes) * 100) / 100 : 0,
+    participacionVentasPct: totalMes > 0 ? Math.round((ventasMes / totalMes) * 1000) / 10 : 0,
   };
 }

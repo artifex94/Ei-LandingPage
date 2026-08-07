@@ -36,3 +36,22 @@ export const RUTAS_REVALIDAR_COBROS = [...RUTAS_PORTAL, ...RUTAS_TESORERIA];
  * suspensión).
  */
 export const RUTAS_REVALIDAR_TESORERIA = RUTAS_TESORERIA;
+
+/**
+ * Todo lo que cambia cuando se mueve un PEDIDO de la tienda.
+ *
+ * Un pedido toca cuatro pantallas a la vez y por eso la lista es propia (no
+ * alcanza con las de cobros): la vitrina del cliente (un producto que se agotó
+ * deja de ofrecerse), su historial de pedidos, el listado del operador y el
+ * depósito (`/admin/productos` muestra reservado y disponible). Facturación
+ * entra porque la pestaña "Pedidos a facturar" se alimenta de los PAGADO sin
+ * factura.
+ */
+export const RUTAS_REVALIDAR_TIENDA = [
+  "/portal/tienda",
+  "/portal/tienda/pedidos",
+  "/portal/dashboard",
+  "/admin/pedidos",
+  "/admin/productos",
+  "/admin/facturacion",
+];

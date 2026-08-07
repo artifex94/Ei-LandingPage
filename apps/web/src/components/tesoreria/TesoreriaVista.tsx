@@ -9,6 +9,7 @@ import { EmptyState } from "@/components/ui/EmptyState";
 import {
   calcularLiquidez,
   calcularAging,
+  calcularIngresosPorOrigen,
   calcularTasaCobranza,
   rankingDeudores,
   type PagoParaLiquidez,
@@ -108,7 +109,7 @@ export async function TesoreriaVista({ audiencia }: { audiencia: AudienciaTesore
     ],
   };
 
-  const [sesion, umbralMora, pagosAnio, impagosHistoricos, titulares] = await Promise.all([
+  const [sesion, umbralMora, pagosAnio, impagosHistoricos, titulares, pedidosAnio] = await Promise.all([
     getSesionReal(),
     getParam("UMBRAL_MORA", UMBRAL_MORA),
     prisma.pago.findMany({
@@ -151,6 +152,13 @@ export async function TesoreriaVista({ audiencia }: { audiencia: AudienciaTesore
       },
       orderBy: { nombre: "asc" },
     }),
+    // Ventas de la tienda cobradas este año. NO viven en `Pago` (decisión del PR
+    // de la tienda: una venta no genera mora ni entra en el aging ni en el DPD),
+    // así que sin esta query la liquidez del mes estaría incompleta.
+    prisma.pedido.findMany({
+      where: { pagado_en: { gte: new Date(anioActual, 0, 1) } },
+      select: { estado: true, total: true, pagado_en: true },
+    }),
   ]);
 
   const esAdmin = sesion?.perfil.rol === "ADMIN";
@@ -171,6 +179,16 @@ export async function TesoreriaVista({ audiencia }: { audiencia: AudienciaTesore
 
   const liquidez = calcularLiquidez(pagosParaLiquidez, ahora);
   const aging = calcularAging(impagosParaAging, ahora);
+
+  const ingresos = calcularIngresosPorOrigen(
+    pagosParaLiquidez,
+    pedidosAnio.map((p) => ({
+      estado: p.estado,
+      total: Number(p.total),
+      pagado_en: p.pagado_en,
+    })),
+    ahora,
+  );
 
   // ── Quién paga y quién adeuda ───────────────────────────────────────────────
   const perfilesParaRanking: PerfilParaRanking[] = titulares.map((t) => ({
@@ -238,6 +256,71 @@ export async function TesoreriaVista({ audiencia }: { audiencia: AudienciaTesore
           </p>
         </div>
       </div>
+
+      {/* ── 1b. De dónde vino la plata: abono vs. tienda ─────────────────────── */}
+      {/*
+        Los pedidos NO entran en el aging ni en el DPD (una venta no genera mora
+        del servicio de monitoreo), pero SÍ son plata que entró. Este bloque es el
+        que cierra esa brecha, mostrando los dos orígenes por separado en vez de
+        sumarlos en silencio: si el mes cerró bien por una venta grande y no por
+        cobranza, el dueño tiene que poder verlo.
+      */}
+      <section aria-labelledby="origen-titulo" className="space-y-3">
+        <div>
+          <h2 id="origen-titulo" className="text-lg font-semibold text-white">
+            De dónde vino la plata este mes
+          </h2>
+          <p className="text-sm text-slate-400">
+            El abono mensual y las ventas de la tienda, por separado. Las ventas no suman a la mora
+            ni a la antigüedad de la deuda: son cobros de una sola vez.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+          <div className="rounded-xl border border-industrial-700 bg-industrial-800/50 p-4">
+            <p className="text-2xl font-bold text-white">{pesos(ingresos.cuotasMes)}</p>
+            <p className="mt-1 text-sm text-slate-300">Abono</p>
+            <p className="mt-1 text-xs text-slate-400">Cuotas acreditadas este mes.</p>
+          </div>
+          <div className="rounded-xl border border-sky-800 bg-sky-950/30 p-4">
+            <p className="text-2xl font-bold text-sky-300">{pesos(ingresos.ventasMes)}</p>
+            <p className="mt-1 text-sm text-sky-200">Tienda</p>
+            <p className="mt-1 text-xs text-slate-400">
+              {ingresos.ventasCantidadMes} venta{ingresos.ventasCantidadMes === 1 ? "" : "s"} cobrada
+              {ingresos.ventasCantidadMes === 1 ? "" : "s"} este mes.
+            </p>
+          </div>
+          <div className="rounded-xl border border-industrial-700 bg-industrial-800/50 p-4">
+            <p className="text-2xl font-bold text-white">{pesos(ingresos.totalMes)}</p>
+            <p className="mt-1 text-sm text-slate-300">Total del mes</p>
+            <p className="mt-1 text-xs text-slate-400">
+              La tienda aportó el {ingresos.participacionVentasPct}%.
+            </p>
+          </div>
+          <div className="rounded-xl border border-industrial-700 bg-industrial-800/50 p-4">
+            <p className="text-2xl font-bold text-white">{pesos(ingresos.ticketPromedioMes)}</p>
+            <p className="mt-1 text-sm text-slate-300">Ticket promedio</p>
+            <p className="mt-1 text-xs text-slate-400">Por venta de la tienda, este mes.</p>
+          </div>
+        </div>
+
+        {ingresos.ventasSemana > 0 && (
+          <p className="text-sm text-slate-400">
+            En los últimos 7 días entraron{" "}
+            <span className="font-semibold text-sky-300">{pesos(ingresos.ventasSemana)}</span> por
+            ventas de la tienda, sobre {pesos(ingresos.totalSemana)} de ingresos totales.
+          </p>
+        )}
+
+        {esAdmin && (
+          <Link
+            href="/admin/pedidos"
+            className="inline-flex min-h-[44px] items-center text-xs font-semibold text-orange-400 transition-colors hover:text-orange-300"
+          >
+            Ver los pedidos de la tienda →
+          </Link>
+        )}
+      </section>
 
       {/* ── 2. Quién paga y quién adeuda ─────────────────────────────────────── */}
       <section aria-labelledby="cartera-titulo" className="space-y-3">

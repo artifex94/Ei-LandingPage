@@ -455,6 +455,9 @@ model CronRun {
 // ref_externa o por importe. `hash` es la clave de idempotencia del import
 // (sha256 de fecha|importe|descripcion) — createMany + skipDuplicates evita
 // duplicar movimientos si el tesorero re-sube el mismo extracto.
+/// Crédito del extracto del homebanking. Concilia contra UNA cuota (`pago_id`)
+/// o contra UNA venta de la tienda (`pedido_id`), nunca contra las dos: son dos
+/// cobros distintos y la transferencia es una sola (CHECK en la base).
 model MovimientoBancario {
   id            String    @id @default(uuid())
   hash          String    @unique
@@ -463,12 +466,15 @@ model MovimientoBancario {
   descripcion   String
   pago_id       String?
   pago          Pago?     @relation(fields: [pago_id], references: [id])
+  pedido_id     String?
+  pedido        Pedido?   @relation(fields: [pedido_id], references: [id])
   conciliado_en DateTime?
   importado_en  DateTime  @default(now())
   importado_por String
 
   @@index([fecha])
   @@index([conciliado_en])
+  @@index([pedido_id])
   @@map("movimientos_bancarios")
 }
 
@@ -1366,7 +1372,8 @@ model Pedido {
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
 
-  items PedidoItem[]
+  items               PedidoItem[]
+  movimientos_banco   MovimientoBancario[]
 
   @@index([perfil_id])
   @@index([estado])

@@ -11,14 +11,14 @@ import {
   ClipboardList, CalendarDays, Truck, CalendarCheck,
   Receipt, Bell, Briefcase, ArrowLeftRight, TrendingUp,
   FileUp, Database, ScrollText, Radio, Settings, UmbrellaOff,
-  UserPlus, Activity, MessageCircle, MessageSquareWarning, PackageOpen, Boxes,
+  UserPlus, Activity, MessageCircle, MessageSquareWarning, PackageOpen, Boxes, ShoppingBag,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { LogoutButton } from "@/components/ui/LogoutButton";
 
 // ── Tipos ─────────────────────────────────────────────────────────────────────
 
-type BadgeKey = "pendingSolicitudes" | "pendingMantenimiento" | "cuentasEnMora" | "otsPendientes" | "altasUsuarioPendientes" | "eventosSinProcesar" | "morososSinContactar" | "feedbackPendiente" | "cambiosTurnoPendientes" | "serviciosSolicitados" | "stockBajo";
+type BadgeKey = "pendingSolicitudes" | "pendingMantenimiento" | "cuentasEnMora" | "otsPendientes" | "altasUsuarioPendientes" | "eventosSinProcesar" | "morososSinContactar" | "feedbackPendiente" | "cambiosTurnoPendientes" | "serviciosSolicitados" | "stockBajo" | "pedidosPendientes";
 
 interface NavItem {
   href: string;
@@ -73,6 +73,7 @@ const NAV_SECTIONS: NavSection[] = [
       { href: "/admin/cuentas",    label: "Cuentas",    icon: ShieldCheck },
       { href: "/admin/servicios",  label: "Servicios",  icon: PackageOpen,   badge: "serviciosSolicitados" },
       { href: "/admin/productos",  label: "Productos",  icon: Boxes,         badge: "stockBajo" },
+      { href: "/admin/pedidos",    label: "Pedidos",    icon: ShoppingBag,   badge: "pedidosPendientes" },
       { href: "/admin/mensajeria", label: "Mensajería", icon: MessageCircle, badge: "morososSinContactar" },
     ],
   },
@@ -125,6 +126,7 @@ const BADGE_COLOR: Record<BadgeKey, string> = {
   cambiosTurnoPendientes:  "bg-violet-500",
   serviciosSolicitados:    "bg-teal-500",
   stockBajo:               "bg-fuchsia-500",
+  pedidosPendientes:       "bg-indigo-500",
 };
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -435,6 +437,7 @@ export function AdminSidebar({
   cambiosTurnoPendientes = 0,
   serviciosSolicitados = 0,
   stockBajo = 0,
+  pedidosPendientes = 0,
 }: {
   nombreAdmin: string;
   pendingSolicitudes?: number;
@@ -448,6 +451,7 @@ export function AdminSidebar({
   cambiosTurnoPendientes?: number;
   serviciosSolicitados?: number;
   stockBajo?: number;
+  pedidosPendientes?: number;
 }) {
   const pathname = usePathname();
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -514,9 +518,10 @@ export function AdminSidebar({
     cambiosTurnoPendientes,
     serviciosSolicitados,
     stockBajo,
+    pedidosPendientes,
   };
 
-  const totalAlertas = pendingSolicitudes + pendingMantenimiento + cuentasEnMora + otsPendientes + altasUsuarioPendientes + eventosSinProcesar + morososSinContactar + feedbackPendiente + cambiosTurnoPendientes + serviciosSolicitados + stockBajo;
+  const totalAlertas = pendingSolicitudes + pendingMantenimiento + cuentasEnMora + otsPendientes + altasUsuarioPendientes + eventosSinProcesar + morososSinContactar + feedbackPendiente + cambiosTurnoPendientes + serviciosSolicitados + stockBajo + pedidosPendientes;
 
   return (
     <>

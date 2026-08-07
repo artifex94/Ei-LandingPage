@@ -2,10 +2,12 @@ import { describe, it, expect } from "vitest";
 import {
   calcularLiquidez,
   calcularAging,
+  calcularIngresosPorOrigen,
   calcularTasaCobranza,
   rankingDeudores,
   type PagoParaLiquidez,
   type PagoImpagoParaAging,
+  type PedidoParaIngresos,
   type PerfilParaRanking,
 } from "./metricas-financieras";
 
@@ -282,5 +284,126 @@ describe("rankingDeudores", () => {
 
   it("universo vacío → todo en cero, sin romper", () => {
     expect(rankingDeudores([])).toEqual({ alDia: 0, deudores: [], totalAdeudado: 0 });
+  });
+});
+
+describe("calcularIngresosPorOrigen", () => {
+  // Mismo reloj fijo que el resto del archivo: jueves 2 de julio 2026, 15hs UTC.
+  const ahora = new Date(Date.UTC(2026, 6, 2, 15, 0, 0));
+
+  const cuota = (importe: number, acreditado_en: string | null): PagoParaLiquidez => ({
+    estado: acreditado_en ? "PAGADO" : "PENDIENTE",
+    importe,
+    mes: 7,
+    anio: 2026,
+    acreditado_en,
+  });
+
+  const venta = (total: number, pagado_en: string | null, estado = "PAGADO"): PedidoParaIngresos => ({
+    estado,
+    total,
+    pagado_en,
+  });
+
+  it("separa cuotas de ventas dentro del mes", () => {
+    const r = calcularIngresosPorOrigen(
+      [cuota(15000, "2026-07-01T10:00:00.000Z"), cuota(15000, "2026-07-02T10:00:00.000Z")],
+      [venta(80000, "2026-07-02T11:00:00.000Z")],
+      ahora,
+    );
+
+    expect(r.cuotasMes).toBe(30000);
+    expect(r.ventasMes).toBe(80000);
+    expect(r.totalMes).toBe(110000);
+    expect(r.ventasCantidadMes).toBe(1);
+  });
+
+  it("los pedidos NO se mezclan con las cuotas: cada origen suma por su lado", () => {
+    const r = calcularIngresosPorOrigen([], [venta(50000, "2026-07-02T11:00:00.000Z")], ahora);
+    expect(r.cuotasMes).toBe(0);
+    expect(r.ventasMes).toBe(50000);
+    expect(r.participacionVentasPct).toBe(100);
+  });
+
+  it("ignora los pedidos sin pagar: reservar no es cobrar", () => {
+    const r = calcularIngresosPorOrigen(
+      [],
+      [venta(50000, null, "PENDIENTE_PAGO"), venta(20000, "2026-07-02T11:00:00.000Z")],
+      ahora,
+    );
+    expect(r.ventasMes).toBe(20000);
+    expect(r.ventasCantidadMes).toBe(1);
+  });
+
+  it("ignora un pedido cancelado después de haberse pagado", () => {
+    // Conserva `pagado_en` como registro de que la plata entró, pero ya no es un
+    // ingreso vigente: contarlo contradiría a la caja.
+    const r = calcularIngresosPorOrigen(
+      [],
+      [venta(90000, "2026-07-01T11:00:00.000Z", "CANCELADO")],
+      ahora,
+    );
+    expect(r.ventasMes).toBe(0);
+    expect(r.ventasCantidadMes).toBe(0);
+  });
+
+  it("cuenta las ventas en preparación y completadas (ya se cobraron)", () => {
+    const r = calcularIngresosPorOrigen(
+      [],
+      [
+        venta(10000, "2026-07-01T11:00:00.000Z", "EN_PREPARACION"),
+        venta(20000, "2026-07-01T11:00:00.000Z", "COMPLETADO"),
+      ],
+      ahora,
+    );
+    expect(r.ventasMes).toBe(30000);
+    expect(r.ventasCantidadMes).toBe(2);
+  });
+
+  it("la ventana semanal son los últimos 7 días, igual que la liquidez", () => {
+    const r = calcularIngresosPorOrigen(
+      [cuota(15000, "2026-06-20T10:00:00.000Z")],
+      [
+        venta(40000, "2026-07-01T10:00:00.000Z"), // dentro
+        venta(70000, "2026-06-10T10:00:00.000Z"), // fuera
+      ],
+      ahora,
+    );
+    expect(r.ventasSemana).toBe(40000);
+    expect(r.cuotasSemana).toBe(0);
+    expect(r.totalSemana).toBe(40000);
+  });
+
+  it("deja fuera del mes lo acreditado en meses anteriores", () => {
+    const r = calcularIngresosPorOrigen(
+      [cuota(15000, "2026-06-30T23:00:00.000Z")],
+      [venta(40000, "2026-06-30T23:00:00.000Z")],
+      ahora,
+    );
+    expect(r.cuotasMes).toBe(0);
+    expect(r.ventasMes).toBe(0);
+    expect(r.totalMes).toBe(0);
+  });
+
+  it("sin ingresos no devuelve NaN en el ticket ni en el porcentaje", () => {
+    const r = calcularIngresosPorOrigen([], [], ahora);
+    expect(r.ticketPromedioMes).toBe(0);
+    expect(r.participacionVentasPct).toBe(0);
+    expect(Number.isNaN(r.participacionVentasPct)).toBe(false);
+  });
+
+  it("el ticket promedio y la participación se redondean a algo mostrable", () => {
+    const r = calcularIngresosPorOrigen(
+      [cuota(20000, "2026-07-01T10:00:00.000Z")],
+      [
+        venta(10000, "2026-07-01T10:00:00.000Z"),
+        venta(10001, "2026-07-01T10:00:00.000Z"),
+        venta(10000, "2026-07-01T10:00:00.000Z"),
+      ],
+      ahora,
+    );
+    expect(r.ticketPromedioMes).toBe(10000.33);
+    // 30001 de 50001 = 60.0009…% → un decimal.
+    expect(r.participacionVentasPct).toBe(60);
   });
 });

@@ -36,7 +36,8 @@ export async function POST(req: NextRequest) {
   console.log(
     `[cron-diario] procesandoAPendiente=${r.procesandoRevertidosPendiente} ` +
       `procesandoAVencido=${r.procesandoRevertidosVencido} (limite=${r.diasLimiteProcesando} días) ` +
-      `overridesRevertidos=${r.overridesRevertidos} overridesLimpiados=${r.overridesLimpiados}`,
+      `overridesRevertidos=${r.overridesRevertidos} overridesLimpiados=${r.overridesLimpiados} ` +
+      `reservasLiberadas=${r.reservasLiberadas} unidadesLiberadas=${r.unidadesLiberadas}`,
   );
 
   return NextResponse.json({ ok: true, resumen: r });

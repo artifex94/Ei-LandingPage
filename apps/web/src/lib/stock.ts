@@ -230,3 +230,55 @@ export function validarAjusteStock(producto: StockProducto, delta: number): Resu
 
   return { ok: true };
 }
+
+/**
+ * ¿Se puede convertir una RESERVA en salida física? Es lo que pasa cuando se
+ * acredita el pago de un pedido: bajan a la vez `stock` y `stock_reservado`.
+ *
+ * Es una operación distinta de `validarAjusteStock` y por eso tiene su propia
+ * función: acá el stock baja pero el invariante `stock_reservado <= stock` no
+ * se rompe (los dos bajan lo mismo), y en cambio aparece uno nuevo — no se
+ * puede vender más de lo que este pedido tenía apartado. Si `stock_reservado`
+ * no alcanza, alguien liberó la reserva en el medio (el barrido de vencidas, una
+ * cancelación) y acreditar igual sacaría del depósito mercadería que ya está
+ * ofrecida a otro cliente.
+ */
+export function validarSalidaReservada(
+  producto: StockProducto,
+  cantidad: number,
+): ResultadoValidacion {
+  if (!Number.isInteger(cantidad) || cantidad <= 0) {
+    return { ok: false, error: "La cantidad a entregar tiene que ser un entero mayor a cero." };
+  }
+  if (producto.stock_reservado < cantidad) {
+    return {
+      ok: false,
+      error: `La reserva de este producto ya no existe: hay ${producto.stock_reservado} unidad(es) apartadas y el pedido necesita ${cantidad}.`,
+    };
+  }
+  if (producto.stock < cantidad) {
+    return {
+      ok: false,
+      error: `No hay stock físico suficiente: quedan ${producto.stock} unidad(es) y el pedido necesita ${cantidad}.`,
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * ¿Se puede DEVOLVER mercadería al depósito? Es el camino inverso de la venta:
+ * un pedido ya pagado que se cancela vuelve a sumar unidades al stock físico
+ * sin tocar lo reservado (esa reserva se consumió al acreditar).
+ *
+ * Sólo valida la forma de la cantidad: sumar al depósito nunca rompe un
+ * invariante (`stock` sube, `stock_reservado` queda igual, la resta crece).
+ */
+export function validarDevolucion(cantidad: number): ResultadoValidacion {
+  if (!Number.isInteger(cantidad) || cantidad <= 0) {
+    return { ok: false, error: "La cantidad a devolver tiene que ser un entero mayor a cero." };
+  }
+  if (cantidad > MAX_UNIDADES) {
+    return { ok: false, error: "La cantidad es demasiado alta." };
+  }
+  return { ok: true };
+}

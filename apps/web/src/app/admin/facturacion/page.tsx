@@ -32,7 +32,7 @@ export default async function FacturacionPage() {
   const mesActual = hoy.getMonth() + 1;
   const anioActual = hoy.getFullYear();
 
-  const [borradores, emitidas, titulares] = await Promise.all([
+  const [borradores, emitidas, titulares, pedidosSinFactura] = await Promise.all([
     prisma.factura.findMany({
       where: { estado: "BORRADOR" },
       include: {
@@ -64,7 +64,41 @@ export default async function FacturacionPage() {
       },
       orderBy: [{ requiere_factura: "desc" }, { nombre: "asc" }],
     }),
+    // Ventas de la tienda YA COBRADAS y sin comprobante. Entran los tres estados
+    // posteriores al pago (no sólo PAGADO): un pedido que ya se está preparando
+    // o que se entregó sigue necesitando su factura, y esconderlo apenas avanza
+    // de estado sería la forma más silenciosa de no facturarlo nunca.
+    prisma.pedido.findMany({
+      where: {
+        estado: { in: ["PAGADO", "EN_PREPARACION", "COMPLETADO"] },
+        factura_id: null,
+      },
+      orderBy: { pagado_en: "asc" },
+      take: 200,
+      select: {
+        id: true,
+        numero: true,
+        estado: true,
+        total: true,
+        metodo: true,
+        pagado_en: true,
+        perfil: { select: { id: true, nombre: true, cuit: true, requiere_factura: true } },
+      },
+    }),
   ]);
+
+  const pedidos = pedidosSinFactura.map((p) => ({
+    id: p.id,
+    numero: p.numero,
+    cliente: p.perfil.nombre,
+    clienteId: p.perfil.id,
+    requiereFactura: p.perfil.requiere_factura,
+    tieneCuit: Boolean(p.perfil.cuit),
+    estado: p.estado,
+    total: Number(p.total),
+    metodo: p.metodo,
+    pagadoEl: p.pagado_en?.toISOString() ?? null,
+  }));
 
   const totalBorradores = borradores.reduce((acc, f) => acc + Number(f.total), 0);
   const totalEmitidas   = emitidas.reduce((acc, f) => acc + Number(f.total), 0);
@@ -101,14 +135,20 @@ export default async function FacturacionPage() {
         </div>
       )}
 
-      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-5">
         <Kpi label="Borradores" valor={borradores.length} />
         <Kpi label="Total borradores" valor={`$${totalBorradores.toLocaleString("es-AR")}`} />
+        <Kpi label="Ventas a facturar" valor={pedidos.length} />
         <Kpi label="Emitidas (historial)" valor={emitidas.length} />
         <Kpi label="Total emitidas" valor={`$${totalEmitidas.toLocaleString("es-AR")}`} />
       </div>
 
-      <FacturacionTabs borradores={borradores} emitidas={emitidas} titulares={titulares} />
+      <FacturacionTabs
+        borradores={borradores}
+        emitidas={emitidas}
+        titulares={titulares}
+        pedidos={pedidos}
+      />
 
       <TutorialContextual
         section="facturacion"

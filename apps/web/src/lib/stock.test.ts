@@ -9,6 +9,8 @@ import {
   resolverConteoStock,
   totalPedido,
   validarAjusteStock,
+  validarDevolucion,
+  validarSalidaReservada,
 } from "./stock";
 
 describe("disponible", () => {
@@ -280,5 +282,52 @@ describe("resolverConteoStock", () => {
     const r = resolverConteoStock(Number.NaN, 7);
     expect(r.tipo).toBe("INVALIDO");
     expect(r.tipo === "INVALIDO" && r.error).toContain("Recargá");
+  });
+});
+
+describe("validarSalidaReservada", () => {
+  it("deja convertir en venta lo que el pedido tenía apartado", () => {
+    expect(validarSalidaReservada({ stock: 10, stock_reservado: 3 }, 3)).toEqual({ ok: true });
+  });
+
+  it("deja vender parte de lo reservado (varios pedidos sobre el mismo producto)", () => {
+    expect(validarSalidaReservada({ stock: 10, stock_reservado: 5 }, 2)).toEqual({ ok: true });
+  });
+
+  it("rechaza si la reserva ya no existe: alguien la liberó en el medio", () => {
+    // Sin este chequeo, acreditar sacaría del depósito mercadería que ya está
+    // ofrecida a otro cliente.
+    const r = validarSalidaReservada({ stock: 10, stock_reservado: 1 }, 3);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain("reserva");
+  });
+
+  it("rechaza si no hay stock físico suficiente aunque el reservado diga que sí", () => {
+    const r = validarSalidaReservada({ stock: 2, stock_reservado: 5 }, 3);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain("stock físico");
+  });
+
+  it("rechaza cantidades que no son enteros positivos", () => {
+    for (const cantidad of [0, -2, 1.5]) {
+      expect(validarSalidaReservada({ stock: 10, stock_reservado: 10 }, cantidad).ok).toBe(false);
+    }
+  });
+});
+
+describe("validarDevolucion", () => {
+  it("acepta una cantidad entera positiva", () => {
+    expect(validarDevolucion(3)).toEqual({ ok: true });
+  });
+
+  it("rechaza cero, negativos y decimales", () => {
+    for (const cantidad of [0, -1, 2.5]) {
+      expect(validarDevolucion(cantidad).ok).toBe(false);
+    }
+  });
+
+  it("rechaza una cantidad por encima del techo de seguridad", () => {
+    expect(validarDevolucion(MAX_UNIDADES).ok).toBe(true);
+    expect(validarDevolucion(MAX_UNIDADES + 1).ok).toBe(false);
   });
 });

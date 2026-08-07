@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import {
   CreditCard, FileText, Zap, Wrench, ClipboardList, User, PackageOpen,
-  MessageCircle, ChevronRight, AlertTriangle, MessageSquareWarning,
+  MessageCircle, ChevronRight, AlertTriangle, MessageSquareWarning, ShoppingBag,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { requireSesion } from "@/lib/auth/session";
@@ -141,6 +141,7 @@ export default async function DashboardPage() {
           {(
             [
               { href: "/portal/servicios",   label: "Mis servicios",     icon: PackageOpen },
+              { href: "/portal/tienda/pedidos", label: "Mis pedidos",    icon: ShoppingBag },
               { href: "/portal/documentos",  label: "Documentos",        icon: FileText },
               { href: "/portal/eventos",     label: "Eventos",           icon: Zap },
               { href: "/portal/solicitudes", label: "Mis solicitudes",   icon: ClipboardList },
