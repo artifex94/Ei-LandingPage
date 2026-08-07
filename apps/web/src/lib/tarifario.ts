@@ -66,6 +66,23 @@ export interface ServicioCatalogo {
    * lo mira (por eso es opcional y los tests no lo pasan).
    */
   id?: string;
+  /**
+   * Campos COMERCIALES: los completa la capa de I/O y los consumen las
+   * pantallas (catálogo del portal, ficha del servicio, CRUD del admin). El
+   * cálculo del importe NO los mira — igual que `id`, viajan acá para que
+   * exista un solo `Map<codigo, servicio>` en todo el sistema en vez de dos
+   * estructuras que hay que mantener sincronizadas.
+   *
+   * Son opcionales porque los tests del cálculo no los necesitan. Ojo con
+   * `contratable_online`: al leerlo como `!servicio.contratable_online` un
+   * catálogo que no lo cargó deja de ofrecer TODO en el portal, que es el
+   * default seguro (nunca se vende de más por un dato faltante).
+   */
+  contratable_online?: boolean;
+  descripcion?: string | null;
+  /** JSON plano con la ficha comercial. Ver `parseMetadataServicio`. */
+  metadata?: string | null;
+  orden?: number;
 }
 
 /** Contratación de un servicio por parte de una cuenta portadora. */

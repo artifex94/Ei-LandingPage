@@ -34,26 +34,34 @@ function aServicioCatalogo(row: {
   id: string;
   codigo: string;
   nombre: string;
+  descripcion: string | null;
   tipo: string;
   ambito: string;
   facturable: boolean;
+  contratable_online: boolean;
   activo: boolean;
   grupo_exclusivo: string | null;
   requiere_codigo: string | null;
   permite_cantidad: boolean;
+  metadata: string | null;
+  orden: number;
   precios: { monto: unknown; vigente_desde: Date }[];
 }): ServicioCatalogo {
   return {
     id: row.id,
     codigo: row.codigo,
     nombre: row.nombre,
+    descripcion: row.descripcion,
     tipo: row.tipo as ServicioCatalogo["tipo"],
     ambito: row.ambito as ServicioCatalogo["ambito"],
     facturable: row.facturable,
+    contratable_online: row.contratable_online,
     activo: row.activo,
     grupo_exclusivo: row.grupo_exclusivo,
     requiere_codigo: row.requiere_codigo,
     permite_cantidad: row.permite_cantidad,
+    metadata: row.metadata,
+    orden: row.orden,
     // Decimal de Prisma → number explícito: sumar Decimals como strings da
     // resultados absurdos ("20000" + "10000" = "2000010000").
     precios: row.precios.map((p) => ({ monto: Number(p.monto), vigente_desde: p.vigente_desde })),
@@ -77,13 +85,17 @@ export async function cargarCatalogo(): Promise<Map<string, ServicioCatalogo>> {
         id: true,
         codigo: true,
         nombre: true,
+        descripcion: true,
         tipo: true,
         ambito: true,
         facturable: true,
+        contratable_online: true,
         activo: true,
         grupo_exclusivo: true,
         requiere_codigo: true,
         permite_cantidad: true,
+        metadata: true,
+        orden: true,
         precios: { select: { monto: true, vigente_desde: true }, orderBy: { vigente_desde: "asc" } },
       },
       orderBy: [{ orden: "asc" }, { codigo: "asc" }],
