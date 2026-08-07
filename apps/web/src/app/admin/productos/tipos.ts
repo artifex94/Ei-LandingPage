@@ -111,6 +111,8 @@ export interface FaltanteFila {
     otNumero: number | null;
     material: string | null;
     faltante: number;
+    /** Por qué el depósito no se pudo mover, si no fue por falta de unidades. */
+    bloqueo: string | null;
     creadoEl: string;
   }[];
   ultimoEl: string;

@@ -37,6 +37,18 @@ import { esConflictoStock, moverStockEnTx, type TxStock } from "@/lib/stock-tx";
  * `STOCK_INSUFICIENTE_OT` y el cierre sigue. Esa fila es la que después aparece
  * en el panel de faltantes de /admin/productos para que alguien concilie.
  *
+ * ── 3. EL FALTANTE TAMBIÉN ES IDEMPOTENTE ──────────────────────────────────
+ * Cada fila `STOCK_INSUFICIENTE_OT` dice cuánto DEBE esa OT de ese producto
+ * HOY, no cuánto se sumó en esta corrida: el número sale de `pendiente`, que ya
+ * descuenta lo que el kardex registró antes. Dos corridas seguidas con el mismo
+ * hueco escriben dos filas con el MISMO 3, no un 3 y otro 3 que suman 6 — y el
+ * panel se queda con la última de cada OT (ver src/lib/ot-faltantes-stock.ts).
+ *
+ * Y cuando una corrida posterior CUBRE lo que faltaba (entró mercadería, o el
+ * técnico corrigió la línea de más), se escribe `STOCK_FALTANTE_OT_CUBIERTO`:
+ * sin esa fila, el panel seguiría reclamando un hueco que ya no existe, porque
+ * "no pasa nada" no es un hecho que se pueda registrar.
+ *
  * Ninguna función de este módulo lanza: los errores se acumulan en el resumen.
  * Lo único que podría voltear la transacción del cierre es `STOCK_CONFLICTO`
  * (una carrera perdida), y se atrapa acá mismo por lo mismo — perder una
@@ -67,11 +79,37 @@ export interface ResumenConsumoOT {
     descontado: number;
     /** La diferencia: mercadería que salió y el sistema no puede explicar. */
     faltante: number;
+    /**
+     * Por qué el depósito no se pudo mover, cuando la causa NO fue "no había
+     * suficiente" sino un rechazo del núcleo de stock (p.ej. el producto quedó
+     * convertido en kit virtual). Sin esto el operador ve un faltante que se
+     * repite en cada visita y ninguna pantalla le dice por qué.
+     */
+    bloqueo: string | null;
   }[];
 }
 
+/**
+ * Opciones de la `$transaction` que envuelve una conciliación.
+ *
+ * Prisma corta toda transacción interactiva a los 5 s por default
+ * (`transactionOptions.timeout ?? 5e3`) y esta hace `3 + 5·N` viajes a la base,
+ * con N = productos vinculados distintos de la OT. Una instalación completa
+ * (panel, teclado, sirena, PIR, contactos, batería, transformador, fuente) son
+ * 43 viajes: con el server y la base en regiones distintas —150-250 ms de ida y
+ * vuelta— el default se agota, Prisma aborta con P2028 y se lleva puesto el
+ * `update` del cierre. El técnico queda parado en la casa del cliente con la
+ * orden sin cerrar, que es exactamente lo que la regla 2 promete que no pasa.
+ *
+ * El margen es generoso a propósito: no hay nada que ganar cortando antes —el
+ * único efecto del corte es perder la visita— y la ventana real es de segundos.
+ */
+export const TX_CONCILIACION_STOCK = { maxWait: 15_000, timeout: 60_000 } as const;
+
 export const ACCION_STOCK_INSUFICIENTE_OT = "STOCK_INSUFICIENTE_OT";
 export const ACCION_FALTANTE_OT_CONCILIADO = "STOCK_FALTANTE_OT_CONCILIADO";
+/** Una corrida posterior cubrió lo que esa OT debía: el hueco se cierra solo. */
+export const ACCION_FALTANTE_OT_CUBIERTO = "STOCK_FALTANTE_OT_CUBIERTO";
 
 /**
  * Unidades enteras que hay que sacar del depósito por una cantidad de material.
@@ -189,6 +227,11 @@ export async function conciliarStockDeOT(
 
     const datos = necesarioPorProducto.get(productoId);
 
+    // ¿Es una corrida POSTERIOR al primer descuento de esta OT? Sólo entonces
+    // puede existir un faltante viejo que cerrar: en el cierre la OT todavía no
+    // había movido nada de este producto.
+    const esCorreccion = yaMovido !== 0;
+
     if (pendiente < 0) {
       // Se descontó de más: el material se quitó de la OT después del cierre.
       // Vuelve al depósito como `CONSUMO_OT` con cantidad POSITIVA, para que la
@@ -199,6 +242,17 @@ export async function conciliarStockDeOT(
         motivo: `Devolución al depósito: se quitó material de la OT #${otNumero}`,
         accionAudit: "STOCK_DEVUELTO_OT",
         otId,
+        actor,
+      });
+      // La OT ya no debe estas unidades: si había un faltante abierto por ellas,
+      // se cierra. Quitar la línea de más es exactamente la corrección que el
+      // panel de faltantes le pedía a alguien.
+      await registrarCubierto(tx, {
+        otId,
+        otNumero,
+        productoId,
+        sku: datos?.sku ?? "—",
+        nombre: datos?.nombre ?? "producto dado de baja",
         actor,
       });
       continue;
@@ -220,8 +274,9 @@ export async function conciliarStockDeOT(
     const aDescontar = Math.min(pendiente, Math.max(0, techo));
 
     let descontado = 0;
+    let bloqueo: string | null = producto ? null : "El producto ya no existe.";
     if (aDescontar > 0) {
-      descontado = await moverConTolerancia(tx, resumen, {
+      const movido = await moverConTolerancia(tx, resumen, {
         productoId,
         delta: -aDescontar,
         motivo: `Consumo de la OT #${otNumero}${datos ? ` — ${datos.material}` : ""}`,
@@ -229,16 +284,44 @@ export async function conciliarStockDeOT(
         otId,
         actor,
       });
+      descontado = movido.unidades;
+      bloqueo = movido.bloqueo;
     }
 
     const faltante = pendiente - descontado;
-    if (faltante <= 0) continue;
+    if (faltante <= 0) {
+      // Se cubrió lo que esta OT debía. Si venía de un cierre con faltante, la
+      // fila de "cubierto" es lo único que puede sacarlo del panel.
+      if (esCorreccion) {
+        await registrarCubierto(tx, {
+          otId,
+          otNumero,
+          productoId,
+          sku,
+          nombre,
+          actor,
+        });
+      }
+      continue;
+    }
 
-    resumen.faltantes.push({ productoId, sku, nombre, esperado: pendiente, descontado, faltante });
+    resumen.faltantes.push({
+      productoId,
+      sku,
+      nombre,
+      esperado: pendiente,
+      descontado,
+      faltante,
+      bloqueo,
+    });
 
     // El rastro del faltante vive en AuditLog y no en una tabla nueva, mismo
     // criterio que los incidentes de cobro: es un hecho que alguien tiene que
     // mirar y cerrar, no una entidad del negocio.
+    //
+    // `faltante` es el saldo VIGENTE de esta OT por este producto, no un
+    // incremento: por eso dos corridas seguidas pueden escribir dos filas sin
+    // que el panel cuente el hueco dos veces.
     await registrarAuditTx(tx, {
       admin_id: actor.id,
       admin_nombre: actor.nombre,
@@ -258,6 +341,7 @@ export async function conciliarStockDeOT(
         esperado: pendiente,
         descontado,
         faltante,
+        bloqueo,
         stock_al_cerrar: producto?.stock ?? 0,
         reservado_al_cerrar: producto?.stock_reservado ?? 0,
       },
@@ -268,10 +352,57 @@ export async function conciliarStockDeOT(
 }
 
 /**
+ * Deja escrito que esta OT ya no debe unidades de este producto.
+ *
+ * El panel de faltantes se queda con la ÚLTIMA fila de cada par (producto, OT):
+ * sin esta, un hueco que se resolvió solo —entró mercadería, o el técnico quitó
+ * la línea de más— seguiría reclamando atención para siempre, porque "ya no
+ * falta nada" no deja rastro por sí mismo.
+ */
+async function registrarCubierto(
+  tx: TxStock,
+  params: {
+    otId: string;
+    otNumero: number;
+    productoId: string;
+    sku: string;
+    nombre: string;
+    actor: { id: string; nombre: string };
+  },
+): Promise<void> {
+  await registrarAuditTx(tx, {
+    admin_id: params.actor.id,
+    admin_nombre: params.actor.nombre,
+    accion: ACCION_FALTANTE_OT_CUBIERTO,
+    entidad: "producto",
+    entidad_id: params.productoId,
+    state_transition: { prior_state: "faltante abierto", new_state: "sin faltante" },
+    detalle: {
+      ot_id: params.otId,
+      ot_numero: params.otNumero,
+      sku: params.sku,
+      nombre: params.nombre,
+    },
+  });
+}
+
+/** Resultado de un movimiento tolerante: cuánto se movió y, si no, por qué. */
+interface MovimientoTolerado {
+  unidades: number;
+  /** Motivo del rechazo, en el idioma del operador. `null` si se movió. */
+  bloqueo: string | null;
+}
+
+/**
  * Aplica un movimiento sin dejar que nada voltee el cierre de la OT.
  *
- * Devuelve las unidades efectivamente movidas (0 si no se pudo). El
- * `STOCK_CONFLICTO` de `moverStockEnTx` se LANZA por diseño para abortar la
+ * Devuelve las unidades efectivamente movidas (0 si no se pudo) Y el motivo del
+ * rechazo. El motivo NO es decorativo: si el movimiento se cae por una razón
+ * estructural —el producto quedó convertido en kit virtual y no tiene stock
+ * propio— el faltante se repite en cada visita y sin este texto ninguna pantalla
+ * puede explicar por qué un SKU que está en el estante figura como faltante.
+ *
+ * El `STOCK_CONFLICTO` de `moverStockEnTx` se LANZA por diseño para abortar la
  * transacción del llamador; acá se atrapa porque el llamador es el cierre de
  * una orden de trabajo, y perder una carrera contra otro movimiento de stock no
  * puede costarle al técnico la visita entera. El faltante queda registrado, que
@@ -293,7 +424,7 @@ async function moverConTolerancia(
     otId: string;
     actor: { id: string; nombre: string };
   },
-): Promise<number> {
+): Promise<MovimientoTolerado> {
   try {
     const resultado = await moverStockEnTx(tx, {
       actor: params.actor,
@@ -306,7 +437,7 @@ async function moverConTolerancia(
       otId: params.otId,
     });
 
-    if (!resultado.ok) return 0;
+    if (!resultado.ok) return { unidades: 0, bloqueo: resultado.error };
 
     resumen.movimientos.push({
       productoId: resultado.productoId,
@@ -314,9 +445,14 @@ async function moverConTolerancia(
       nombre: resultado.nombre,
       cantidad: params.delta,
     });
-    return Math.abs(params.delta);
+    return { unidades: Math.abs(params.delta), bloqueo: null };
   } catch (error) {
-    if (esConflictoStock(error)) return 0;
+    if (esConflictoStock(error)) {
+      return {
+        unidades: 0,
+        bloqueo: "Otro movimiento tocó el stock de este producto en el mismo momento.",
+      };
+    }
     throw error;
   }
 }

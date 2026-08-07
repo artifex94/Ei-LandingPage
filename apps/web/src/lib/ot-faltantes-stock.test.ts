@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   ACCION_FALTANTE_OT_CONCILIADO,
+  ACCION_FALTANTE_OT_CUBIERTO,
   ACCION_STOCK_INSUFICIENTE_OT,
 } from "./ot-consumo-stock";
 import { faltantesAbiertos, type FilaAuditFaltante } from "./ot-faltantes-stock";
@@ -54,9 +55,80 @@ describe("faltantesAbiertos", () => {
         otNumero: 120,
         material: "Sensor PIR",
         faltante: 3,
+        bloqueo: null,
         ocurridoEl: "2026-08-09T10:00:00.000Z",
       },
     ]);
+  });
+
+  it("una segunda conciliación de la MISMA OT no duplica el hueco", () => {
+    // `conciliarStockDeOT` escribe el saldo VIGENTE de la OT, no un incremento:
+    // dos corridas sin que entre mercadería dicen las dos 3 y en el estante
+    // faltan 3, no 6. Ese número es el que decide el ajuste de inventario.
+    const abiertos = faltantesAbiertos([
+      fila("p1", faltanteDe(100, 3), "2026-08-09T10:00:00Z"),
+      fila("p1", faltanteDe(100, 3), "2026-08-09T10:05:00Z"),
+    ]);
+    expect(abiertos).toHaveLength(1);
+    expect(abiertos[0].faltante).toBe(3);
+    expect(abiertos[0].ordenes).toHaveLength(1);
+    expect(abiertos[0].ordenes[0].ocurridoEl).toBe("2026-08-09T10:05:00.000Z");
+  });
+
+  it("de la misma OT gana la fila más reciente, aunque el hueco haya crecido", () => {
+    const abiertos = faltantesAbiertos([
+      fila("p1", faltanteDe(100, 3), "2026-08-09T10:00:00Z"),
+      fila("p1", faltanteDe(100, 5), "2026-08-09T11:00:00Z"),
+    ]);
+    expect(abiertos[0].faltante).toBe(5);
+  });
+
+  it("dos OT distintas del mismo producto SÍ suman", () => {
+    const abiertos = faltantesAbiertos([
+      fila("p1", faltanteDe(100, 3), "2026-08-09T10:00:00Z"),
+      fila("p1", faltanteDe(101, 2), "2026-08-09T11:00:00Z"),
+    ]);
+    expect(abiertos[0].faltante).toBe(5);
+    expect(abiertos[0].ordenes).toHaveLength(2);
+  });
+
+  it("una fila de CUBIERTO posterior cierra el hueco de esa OT", () => {
+    // Entró mercadería o el técnico quitó la línea de más: la OT ya no debe nada.
+    expect(
+      faltantesAbiertos([
+        fila("p1", faltanteDe(100, 3), "2026-08-09T10:00:00Z"),
+        fila("p1", { ot_id: "ot-100", ot_numero: 100 }, "2026-08-09T12:00:00Z", ACCION_FALTANTE_OT_CUBIERTO),
+      ]),
+    ).toEqual([]);
+  });
+
+  it("el CUBIERTO de una OT no toca el faltante de otra", () => {
+    const abiertos = faltantesAbiertos([
+      fila("p1", faltanteDe(100, 3), "2026-08-09T10:00:00Z"),
+      fila("p1", faltanteDe(101, 2), "2026-08-09T10:30:00Z"),
+      fila("p1", { ot_id: "ot-100", ot_numero: 100 }, "2026-08-09T12:00:00Z", ACCION_FALTANTE_OT_CUBIERTO),
+    ]);
+    expect(abiertos[0].faltante).toBe(2);
+    expect(abiertos[0].ordenes.map((o) => o.otNumero)).toEqual([101]);
+  });
+
+  it("un faltante POSTERIOR al cubierto vuelve a abrir la OT", () => {
+    const abiertos = faltantesAbiertos([
+      fila("p1", { ot_id: "ot-100", ot_numero: 100 }, "2026-08-09T10:00:00Z", ACCION_FALTANTE_OT_CUBIERTO),
+      fila("p1", faltanteDe(100, 4), "2026-08-09T12:00:00Z"),
+    ]);
+    expect(abiertos[0].faltante).toBe(4);
+  });
+
+  it("expone el motivo del bloqueo cuando el depósito rechazó el movimiento", () => {
+    const [f] = faltantesAbiertos([
+      fila(
+        "p1",
+        faltanteDe(100, 2, { bloqueo: "Sensor PIR es un kit que se arma con sus componentes." }),
+        "2026-08-09T10:00:00Z",
+      ),
+    ]);
+    expect(f.ordenes[0].bloqueo).toBe("Sensor PIR es un kit que se arma con sus componentes.");
   });
 
   it("agrupa por PRODUCTO y suma las unidades de todas sus OT", () => {

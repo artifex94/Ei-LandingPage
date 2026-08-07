@@ -5,6 +5,7 @@ import { disponible, esVirtual, nivelStock } from "@/lib/stock";
 import { SELECT_COMPONENTES_STOCK } from "@/lib/tienda/kits";
 import {
   ACCION_FALTANTE_OT_CONCILIADO,
+  ACCION_FALTANTE_OT_CUBIERTO,
   ACCION_STOCK_INSUFICIENTE_OT,
 } from "@/lib/ot-consumo-stock";
 import { faltantesAbiertos } from "@/lib/ot-faltantes-stock";
@@ -94,7 +95,13 @@ export default async function ProductosAdminPage() {
     prisma.auditLog.findMany({
       where: {
         entidad: "producto",
-        accion: { in: [ACCION_STOCK_INSUFICIENTE_OT, ACCION_FALTANTE_OT_CONCILIADO] },
+        accion: {
+          in: [
+            ACCION_STOCK_INSUFICIENTE_OT,
+            ACCION_FALTANTE_OT_CONCILIADO,
+            ACCION_FALTANTE_OT_CUBIERTO,
+          ],
+        },
       },
       orderBy: { created_at: "desc" },
       take: FILAS_AUDIT_FALTANTES,
@@ -157,6 +164,7 @@ export default async function ProductosAdminPage() {
       otNumero: o.otNumero,
       material: o.material,
       faltante: o.faltante,
+      bloqueo: o.bloqueo,
       creadoEl: o.ocurridoEl,
     })),
     ultimoEl: f.ultimoEl,

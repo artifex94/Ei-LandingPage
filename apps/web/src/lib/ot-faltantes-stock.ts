@@ -18,10 +18,25 @@
  * distintas, el ajuste que lo cuadra las resuelve a las tres de una vez —
  * pedirle al operador que cierre tres veces el mismo hueco sería pedirle que
  * repita un trabajo que ya hizo.
+ *
+ * ── UNA FILA POR OT, LA ÚLTIMA ─────────────────────────────────────────────
+ * La conciliación de stock puede correr VARIAS veces sobre la misma OT (se
+ * cerró, y después el técnico agregó o quitó una línea). Cada corrida escribe
+ * el saldo VIGENTE de esa OT, no un incremento: si la #100 debe 3 sensores y se
+ * reconcilia tres veces sin que entre mercadería, hay tres filas que dicen 3 y
+ * el hueco real sigue siendo 3. Por eso acá se agrupa por (producto, OT) y sólo
+ * sobrevive la fila MÁS RECIENTE de cada par. Sumar todas las filas mostraba 9
+ * unidades sin explicar, que es el número con el que el operador después hace
+ * el ajuste de inventario.
+ *
+ * Una fila `STOCK_FALTANTE_OT_CUBIERTO` es la última palabra de esa OT en el
+ * otro sentido: ya no debe nada, y su hueco desaparece del panel sin que nadie
+ * tenga que escribir una nota.
  */
 
 import {
   ACCION_FALTANTE_OT_CONCILIADO,
+  ACCION_FALTANTE_OT_CUBIERTO,
   ACCION_STOCK_INSUFICIENTE_OT,
 } from "@/lib/ot-consumo-stock";
 
@@ -47,6 +62,11 @@ export interface FaltanteOT {
     otNumero: number | null;
     material: string | null;
     faltante: number;
+    /**
+     * Por qué el depósito no se pudo mover, cuando la causa no fue "no había
+     * suficiente". Es lo que explica un faltante que se repite en cada visita.
+     */
+    bloqueo: string | null;
     /** ISO, para que el componente cliente lo formatee con la zona del navegador. */
     ocurridoEl: string;
   }[];
@@ -83,6 +103,21 @@ function entero(valor: unknown): number | null {
   return typeof valor === "number" && Number.isFinite(valor) ? valor : null;
 }
 
+/** Último estado conocido de un par (producto, OT). */
+interface EstadoDeOT {
+  productoId: string;
+  otId: string | null;
+  otNumero: number | null;
+  material: string | null;
+  bloqueo: string | null;
+  faltante: number;
+  cubierto: boolean;
+  sku: string | null;
+  nombre: string | null;
+  quien: string;
+  ms: number;
+}
+
 /**
  * Faltantes que siguen ABIERTOS, agrupados por producto y ordenados por el más
  * reciente primero.
@@ -101,54 +136,81 @@ export function faltantesAbiertos(filas: FilaAuditFaltante[]): FaltanteOT[] {
     }
   }
 
-  const porProducto = new Map<string, FaltanteOT>();
+  // Último estado por par (producto, OT). Una fila sin `ot_id` legible no se
+  // puede agrupar con nada: entra con clave propia para que el hueco se vea
+  // igual (esconderlo porque su payload se rompió sería lo peor de los dos
+  // mundos).
+  const ultimoPorOT = new Map<string, EstadoDeOT>();
 
-  for (const fila of filas) {
-    if (fila.accion !== ACCION_STOCK_INSUFICIENTE_OT) continue;
+  filas.forEach((fila, indice) => {
+    const esFaltante = fila.accion === ACCION_STOCK_INSUFICIENTE_OT;
+    const esCubierto = fila.accion === ACCION_FALTANTE_OT_CUBIERTO;
+    if (!esFaltante && !esCubierto) return;
 
     const ms = aMs(fila.created_at);
-    if (ms <= (conciliadoHasta.get(fila.entidad_id) ?? 0)) continue;
+    if (ms <= (conciliadoHasta.get(fila.entidad_id) ?? 0)) return;
 
     const detalle = parsearDetalle(fila.detalle);
-    // Sin cantidad legible el faltante suma 0, pero la fila igual se muestra:
-    // esconder un hueco porque su payload se rompió sería lo peor de los dos
-    // mundos.
-    const cantidad = entero(detalle.faltante) ?? 0;
-    const ocurridoEl = new Date(ms).toISOString();
+    const otId = texto(detalle.ot_id);
+    const clave = `${fila.entidad_id}::${otId ?? `sin-ot-${indice}`}`;
 
-    const previo = porProducto.get(fila.entidad_id);
+    const previo = ultimoPorOT.get(clave);
+    if (previo && previo.ms >= ms) return;
+
+    ultimoPorOT.set(clave, {
+      productoId: fila.entidad_id,
+      otId,
+      otNumero: entero(detalle.ot_numero),
+      material: texto(detalle.material),
+      bloqueo: texto(detalle.bloqueo),
+      // Sin cantidad legible el faltante suma 0, pero la fila igual se muestra.
+      faltante: entero(detalle.faltante) ?? 0,
+      cubierto: esCubierto,
+      sku: texto(detalle.sku),
+      nombre: texto(detalle.nombre),
+      quien: fila.admin_nombre,
+      ms,
+    });
+  });
+
+  const porProducto = new Map<string, FaltanteOT>();
+
+  // De la más vieja a la más nueva: así el último `set` de sku/nombre/detector
+  // es siempre el del faltante más reciente del producto.
+  const abiertos = [...ultimoPorOT.values()]
+    .filter((estado) => !estado.cubierto)
+    .sort((a, b) => a.ms - b.ms);
+
+  for (const estado of abiertos) {
+    const ocurridoEl = new Date(estado.ms).toISOString();
+    const orden = {
+      otId: estado.otId,
+      otNumero: estado.otNumero,
+      material: estado.material,
+      faltante: estado.faltante,
+      bloqueo: estado.bloqueo,
+      ocurridoEl,
+    };
+
+    const previo = porProducto.get(estado.productoId);
     if (previo) {
-      previo.faltante += cantidad;
-      previo.ordenes.push({
-        otId: texto(detalle.ot_id),
-        otNumero: entero(detalle.ot_numero),
-        material: texto(detalle.material),
-        faltante: cantidad,
-        ocurridoEl,
-      });
-      if (ms > aMs(previo.ultimoEl)) {
-        previo.ultimoEl = ocurridoEl;
-        previo.detectadoPor = fila.admin_nombre;
-      }
+      previo.faltante += estado.faltante;
+      previo.ordenes.push(orden);
+      previo.sku = estado.sku ?? previo.sku;
+      previo.nombre = estado.nombre ?? previo.nombre;
+      previo.ultimoEl = ocurridoEl;
+      previo.detectadoPor = estado.quien;
       continue;
     }
 
-    porProducto.set(fila.entidad_id, {
-      productoId: fila.entidad_id,
-      sku: texto(detalle.sku) ?? "—",
-      nombre: texto(detalle.nombre) ?? "Producto sin identificar",
-      faltante: cantidad,
-      ordenes: [
-        {
-          otId: texto(detalle.ot_id),
-          otNumero: entero(detalle.ot_numero),
-          material: texto(detalle.material),
-          faltante: cantidad,
-          ocurridoEl,
-        },
-      ],
+    porProducto.set(estado.productoId, {
+      productoId: estado.productoId,
+      sku: estado.sku ?? "—",
+      nombre: estado.nombre ?? "Producto sin identificar",
+      faltante: estado.faltante,
+      ordenes: [orden],
       ultimoEl: ocurridoEl,
-      detectadoPor: fila.admin_nombre,
+      detectadoPor: estado.quien,
     });
   }
 

@@ -102,18 +102,29 @@ export function FaltantesOT({ faltantes }: { faltantes: FaltanteFila[] }) {
 
               <ul role="list" className="mt-3 space-y-1.5 border-t border-slate-700 pt-3">
                 {f.ordenes.map((orden, indice) => (
-                  <li
-                    key={`${orden.otId ?? "sin-ot"}-${indice}`}
-                    className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs text-slate-300"
-                  >
-                    <span className="font-mono text-white">
-                      {orden.otNumero === null
-                        ? "OT sin número"
-                        : `OT #${String(orden.otNumero).padStart(4, "0")}`}
-                    </span>
-                    <span className="text-slate-400">faltaron {orden.faltante}</span>
-                    {orden.material && <span className="text-slate-400">· {orden.material}</span>}
-                    <span className="text-slate-400">· {fechaHora(orden.creadoEl)}</span>
+                  <li key={`${orden.otId ?? "sin-ot"}-${indice}`} className="min-w-0">
+                    <p className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs text-slate-300">
+                      <span className="font-mono text-white">
+                        {orden.otNumero === null
+                          ? "OT sin número"
+                          : `OT #${String(orden.otNumero).padStart(4, "0")}`}
+                      </span>
+                      <span className="text-slate-400">faltaron {orden.faltante}</span>
+                      {orden.material && <span className="text-slate-400">· {orden.material}</span>}
+                      <span className="text-slate-400">· {fechaHora(orden.creadoEl)}</span>
+                    </p>
+                    {/*
+                      Un faltante que NO viene de "no había suficiente" sino de un
+                      rechazo del depósito (el producto quedó convertido en kit,
+                      por ejemplo) se repite en cada visita y ningún ajuste lo
+                      cierra. Decir el motivo es lo único que lleva al operador a
+                      la causa en vez de al síntoma.
+                    */}
+                    {orden.bloqueo && (
+                      <p className="mt-0.5 text-xs text-amber-200">
+                        No se pudo descontar del depósito: {orden.bloqueo}
+                      </p>
+                    )}
                   </li>
                 ))}
               </ul>
