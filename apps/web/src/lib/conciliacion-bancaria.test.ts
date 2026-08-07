@@ -209,6 +209,26 @@ describe("proponerMatches", () => {
     expect(resultado.candidatos).toHaveLength(0);
   });
 
+  it("matchea por ref_externa guardada CON sufijo de acreditación (formato 'REF:xxxxxxxx')", () => {
+    const mov = movimiento({ descripcion: "Transferencia EI-ABCDEF123456 recibida" });
+    const p = pago({ id: "pago-sufijo", ref_externa: "EI-ABCDEF123456:ab12cd34" });
+
+    const [resultado] = proponerMatches([mov], [p]);
+    expect(resultado.clasificacion).toBe("confiable");
+    expect(resultado.motivo).toBe("ref_externa");
+    expect(resultado.pago_id).toBe("pago-sufijo");
+  });
+
+  it("matchea por ref_externa guardada SIN sufijo (formato viejo) exactamente igual que antes", () => {
+    const mov = movimiento({ descripcion: "Transferencia EI-ABCDEF123456 recibida" });
+    const p = pago({ id: "pago-viejo", ref_externa: "EI-ABCDEF123456" });
+
+    const [resultado] = proponerMatches([mov], [p]);
+    expect(resultado.clasificacion).toBe("confiable");
+    expect(resultado.motivo).toBe("ref_externa");
+    expect(resultado.pago_id).toBe("pago-viejo");
+  });
+
   it("descarta candidatos fuera de la ventana de ±2 días aunque el importe coincida", () => {
     const mov = movimiento();
     const pFueraDeVentana = pago({ id: "pago-lejos", updated_at: new Date(Date.UTC(2026, 5, 1)) }); // 30 días antes
