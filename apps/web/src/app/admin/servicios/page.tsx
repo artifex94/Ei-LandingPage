@@ -72,12 +72,25 @@ export default async function ServiciosAdminPage() {
     contratacionesPorServicio.map((fila) => [fila.servicio_id, fila._count._all]),
   );
 
+  // Escalones puros para resolver precios a cualquier fecha, no sólo a hoy.
+  const preciosPorCodigo = new Map(
+    servicios.map((s) => [
+      s.codigo,
+      s.precios.map((p) => ({ monto: Number(p.monto), vigente_desde: p.vigente_desde })),
+    ]),
+  );
+
   const filas: ServicioFila[] = servicios.map((servicio) => {
     const precios = servicio.precios.map((p) => ({
       monto: Number(p.monto),
       vigenteDesde: p.vigente_desde.toISOString().slice(0, 10),
       creadoPor: p.creado_por,
     }));
+
+    // `servicio.precios` viene del más nuevo al más viejo: el ÚLTIMO con fecha
+    // futura es el próximo que va a regir.
+    const futuros = servicio.precios.filter((p) => p.vigente_desde.getTime() > hoy.getTime());
+    const proximo = futuros[futuros.length - 1];
 
     return {
       id: servicio.id,
@@ -94,10 +107,14 @@ export default async function ServiciosAdminPage() {
       metadata: servicio.metadata,
       orden: servicio.orden,
       activo: servicio.activo,
-      precioVigente: precioVigente(
-        servicio.precios.map((p) => ({ monto: Number(p.monto), vigente_desde: p.vigente_desde })),
-        hoy,
-      ),
+      precioVigente: precioVigente(preciosPorCodigo.get(servicio.codigo) ?? [], hoy),
+      precioProgramado: proximo
+        ? {
+            monto: Number(proximo.monto),
+            vigenteDesde: proximo.vigente_desde.toISOString().slice(0, 10),
+            creadoPor: proximo.creado_por,
+          }
+        : null,
       precios,
       contratacionesVigentes: vigentesPorServicio.get(servicio.id) ?? 0,
     };
@@ -107,6 +124,14 @@ export default async function ServiciosAdminPage() {
 
   const cola: SolicitudFila[] = solicitudes.map((s) => {
     const servicio = porCodigo.get(s.servicio.codigo);
+    // A la fecha en que ARRANCARÍA la contratación, que es la misma que mira el
+    // guard de `confirmarContratacion`. Resolverlo a hoy pedía precio pactado
+    // para un servicio que sí tiene precio de lista el 1°, y ese precio pactado
+    // congela la contratación: nunca más sigue los escalones del catálogo.
+    const precioAlInicio = precioVigente(
+      preciosPorCodigo.get(s.servicio.codigo) ?? [],
+      s.vigente_desde,
+    );
     return {
       id: s.id,
       cantidad: s.cantidad,
@@ -114,8 +139,8 @@ export default async function ServiciosAdminPage() {
       solicitadaEl: s.created_at.toISOString(),
       servicioCodigo: s.servicio.codigo,
       servicioNombre: servicio?.nombre ?? s.servicio.codigo,
-      aCotizar: servicio?.precioVigente == null,
-      precioLista: servicio?.precioVigente ?? null,
+      aCotizar: precioAlInicio === null,
+      precioLista: precioAlInicio,
       cuentaId: s.cuenta.id,
       cuentaDescripcion: s.cuenta.descripcion,
       titularId: s.cuenta.perfil.id,

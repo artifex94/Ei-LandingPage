@@ -32,8 +32,15 @@ export interface ServicioFila {
   metadata: string | null;
   orden: number;
   activo: boolean;
-  /** Precio de lista vigente hoy. null = a cotizar. */
+  /** Precio de lista vigente hoy. null = todavía no rige ninguno. */
   precioVigente: number | null;
+  /**
+   * Próximo escalón programado (el más cercano con `vigente_desde` futuro).
+   * Es lo que hace legible la columna: los escalones se cargan para el 1° del
+   * mes que viene, así que un servicio recién cargado no tiene precio HOY pero
+   * tampoco es "a cotizar".
+   */
+  precioProgramado: PrecioFila | null;
   /** Historial completo, del escalón más nuevo al más viejo. */
   precios: PrecioFila[];
   /** Contrataciones abiertas (lo que se deja de cobrar si se da de baja). */

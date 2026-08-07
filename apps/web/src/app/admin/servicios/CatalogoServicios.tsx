@@ -47,11 +47,37 @@ function EstadoServicio({ activo }: { activo: boolean }) {
   );
 }
 
+/**
+ * Precio de lista. Un servicio cuyo primer escalón arranca el mes que viene no
+ * es "a cotizar": todavía no rige, que es otra cosa. Distinguirlo importa
+ * porque "a cotizar" obliga a pactar el precio al confirmar un pedido, y un
+ * precio pactado ya no sigue los escalones del catálogo.
+ */
 function PrecioCelda({ servicio }: { servicio: ServicioFila }) {
+  const programado = servicio.precioProgramado;
+
   if (servicio.precioVigente === null) {
-    return <span className="text-amber-300">{TEXTO_A_COTIZAR}</span>;
+    if (!programado) return <span className="text-amber-300">{TEXTO_A_COTIZAR}</span>;
+    return (
+      <span className="font-mono tabular-nums text-sky-300">
+        {pesos(programado.monto)}
+        <span className="ml-1 font-sans text-xs text-slate-400">
+          desde el {fechaCorta(programado.vigenteDesde)}
+        </span>
+      </span>
+    );
   }
-  return <span className="font-mono tabular-nums text-white">{pesos(servicio.precioVigente)}</span>;
+
+  return (
+    <span className="font-mono tabular-nums text-white">
+      {pesos(servicio.precioVigente)}
+      {programado && (
+        <span className="ml-1 font-sans text-xs text-sky-300">
+          → {pesos(programado.monto)} el {fechaCorta(programado.vigenteDesde)}
+        </span>
+      )}
+    </span>
+  );
 }
 
 export function CatalogoServicios({

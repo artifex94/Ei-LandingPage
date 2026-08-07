@@ -11,6 +11,7 @@ import {
   type ResumenTitular,
 } from "@/lib/servicios/resumen";
 import { precioVigente, type ContratacionVigente } from "@/lib/tarifario";
+import { proximoInicioDeMes } from "@/lib/constants/servicios";
 
 /**
  * Datos del panel "Servicios contratados" — lo consumen la ficha de la cuenta,
@@ -111,9 +112,20 @@ function aVigente(fila: FilaPanel): ContratacionVigente {
 
 const iso = (f: Date) => f.toISOString().slice(0, 10);
 
+/**
+ * `al` resuelve lo que se cobra HOY; `alContratar`, lo que pasaría si se
+ * contratara ahora mismo. Son fechas distintas a propósito: toda alta nace con
+ * `vigente_desde = proximoInicioDeMes()` (ver src/lib/actions/contrataciones.ts)
+ * y el patrón que promueve el catálogo es programar los escalones de precio para
+ * el 1°. Resolviendo las opciones a `al`, un servicio cuyo primer escalón arranca
+ * el mes que viene se ofrece como "A cotizar" con el botón "Pedir cotización"
+ * aunque el día en que empiece a regir tenga precio de lista, y una contratación
+ * ya confirmada que todavía no rige no bloquea el alta duplicada.
+ */
 export async function cargarPanelServicios(
   perfilId: string,
   al: Date = new Date(),
+  alContratar: Date = proximoInicioDeMes(al),
 ): Promise<PanelServicios> {
   const [cuentas, catalogo] = await Promise.all([
     prisma.cuenta.findMany({
@@ -181,7 +193,15 @@ export async function cargarPanelServicios(
       ambito,
       cantidad: fila.cantidad,
       precioPactado: fila.precio_pactado === null ? null : Number(fila.precio_pactado),
-      precioLista: servicio ? precioVigente(servicio.precios, al) : null,
+      // A la fecha desde la que RIGE la contratación, no a hoy: una confirmada
+      // que arranca el 1° del mes que viene leería "A cotizar" si su primer
+      // escalón de precio empieza ese mismo día.
+      precioLista: servicio
+        ? precioVigente(
+            servicio.precios,
+            fila.vigente_desde.getTime() > al.getTime() ? fila.vigente_desde : al,
+          )
+        : null,
       estado: fila.estado,
       origen: fila.origen,
       vigenteDesde: iso(fila.vigente_desde),
@@ -227,14 +247,14 @@ export async function cargarPanelServicios(
     const deCuenta = opcionesContratables({
       catalogo,
       vigentes: vigentesPorCuenta.get(cuenta.id) ?? [],
-      al,
+      al: alContratar,
       cuentaId: cuenta.id,
     }).filter((o) => o.servicio.ambito === "CUENTA");
 
     const deTitular = opcionesContratables({
       catalogo,
       vigentes: vigentesTitular,
-      al,
+      al: alContratar,
       cuentaId: cuenta.id,
     }).filter((o) => o.servicio.ambito === "TITULAR");
 
@@ -265,7 +285,7 @@ export async function cargarPanelServicios(
       servicio,
       vigentes: vigentesTitular,
       porDefecto: portadoraPorDefecto,
-      al,
+      al: alContratar,
     });
     const opcion = (portadora ? opcionesPorCuenta[portadora] ?? [] : []).find(
       (o) => o.codigo === servicio.codigo,
