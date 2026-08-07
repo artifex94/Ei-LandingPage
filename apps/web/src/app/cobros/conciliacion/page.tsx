@@ -13,8 +13,13 @@ export default async function ConciliacionBancariaPage() {
       orderBy: { fecha: "desc" },
       take: 200,
     }),
+    // Candidatos: además de los avisados (PROCESANDO) y los del período
+    // corriente (PENDIENTE), entran los VENCIDO — el barrido diario puede
+    // haber revertido un aviso no confirmado conservando su ref EI-, y la
+    // transferencia tardía tiene que poder matchearse contra ese pago
+    // (`conciliarMovimientos` ya acepta VENCIDO; el filtro era el único bloqueo).
     prisma.pago.findMany({
-      where: { estado: { in: ["PROCESANDO", "PENDIENTE"] } },
+      where: { estado: { in: ["PROCESANDO", "PENDIENTE", "VENCIDO"] } },
       include: { cuenta: { include: { perfil: { select: { nombre: true } } } } },
       take: 500,
     }),

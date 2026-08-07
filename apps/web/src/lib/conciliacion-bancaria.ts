@@ -356,7 +356,7 @@ function diferenciaEnDias(a: Date, b: Date): number {
 
 /**
  * Propone un match por movimiento contra la lista de pagos pendientes
- * (PROCESANDO/PENDIENTE, ya filtrados por el caller). Prioridad:
+ * (PROCESANDO/PENDIENTE/VENCIDO, ya filtrados por el caller). Prioridad:
  *   1. La descripción contiene la ref_externa de un pago Y el importe coincide
  *      → "confiable" (ref_externa).
  *   1b. La descripción contiene la ref_externa pero el importe NO coincide →
