@@ -13,7 +13,11 @@ import { registrarAuditTx } from "@/lib/audit";
 import { construirDatosOTDesdeSolicitud, type OverridesOT } from "@/lib/ot-desde-solicitud";
 import { evaluarConflictosAgenda } from "@/lib/agenda-conflictos";
 import { validarCantidadMaterial, validarCierreOT } from "@/lib/ot-materiales";
-import { conciliarStockDeOT, type ResumenConsumoOT } from "@/lib/ot-consumo-stock";
+import {
+  conciliarStockDeOT,
+  TX_CONCILIACION_STOCK,
+  type ResumenConsumoOT,
+} from "@/lib/ot-consumo-stock";
 import type { Perfil } from "@/generated/prisma/client";
 
 const MESES_ES = ["enero","febrero","marzo","abril","mayo","junio","julio","agosto","septiembre","octubre","noviembre","diciembre"];
@@ -389,6 +393,11 @@ export async function cambiarEstadoOT(
   // `conciliarStockDeOT` NUNCA lanza: si falta stock descuenta lo que hay y
   // registra el faltante. El cierre de una orden no se bloquea por inventario.
   //
+  // Por eso mismo la transacción lleva `TX_CONCILIACION_STOCK`: con el timeout
+  // por default de Prisma (5 s) una OT con muchos insumos vinculados se pasaba
+  // de tiempo contra una base lejana y el P2028 rollbackeaba el cierre entero.
+  // Un hipo de inventario no puede costar la visita.
+  //
   // COMPLETADA → CANCELADA (lo único que un ADMIN puede hacer desde acá) NO
   // devuelve el stock a propósito: el material quedó instalado en la casa del
   // cliente y el estado administrativo de la orden no lo trae de vuelta.
@@ -408,7 +417,7 @@ export async function cambiarEstadoOT(
             actor: { id: usuario.id, nombre: usuario.nombre ?? "Usuario" },
           });
           return { ot: actualizada, consumo: resumen };
-        })
+        }, TX_CONCILIACION_STOCK)
       : {
           ot: await prisma.ordenTrabajo.update({ where: { id: ot_id }, data: updateData }),
           consumo: null,
@@ -653,12 +662,14 @@ async function conciliarSiEstaCerrada(
   });
   if (ot?.estado !== "COMPLETADA") return;
 
-  await prisma.$transaction((tx) =>
-    conciliarStockDeOT(tx, {
-      otId: ot_id,
-      otNumero: ot.numero,
-      actor: { id: usuario.id, nombre: usuario.nombre ?? "Usuario" },
-    }),
+  await prisma.$transaction(
+    (tx) =>
+      conciliarStockDeOT(tx, {
+        otId: ot_id,
+        otNumero: ot.numero,
+        actor: { id: usuario.id, nombre: usuario.nombre ?? "Usuario" },
+      }),
+    TX_CONCILIACION_STOCK,
   );
   revalidatePath("/admin/productos");
 }
