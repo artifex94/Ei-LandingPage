@@ -56,9 +56,17 @@ export async function POST(req: Request) {
           ? evento.data.price.amount
           : undefined;
 
+    // `data.id` (id del cobro en Talo) tampoco viene en el shape documentado;
+    // si alguna versión lo trae, se usa como ref de pasarela. Sin él NO se
+    // manda refPasarela: caer en `externalId` pisaría `ref_externa` (el id
+    // interno de Talo guardado por crearIntencionTalo — la única traza para
+    // reclamos) con el propio pago.id. `acreditarReferencia` conserva la
+    // ref_externa existente cuando refPasarela no viene.
+    const refPasarela = evento.data?.id != null ? String(evento.data.id) : undefined;
+
     await acreditarReferencia(parsearReferenciaExterna(externalId), {
       metodo: "TALO_CVU",
-      refPasarela: String(evento.data?.id ?? externalId),
+      ...(refPasarela !== undefined ? { refPasarela } : {}),
       montoInformado,
       origen: "TALO",
     });

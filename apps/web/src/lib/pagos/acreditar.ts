@@ -34,8 +34,13 @@ export const RUTAS_REVALIDAR_COBROS = [
 
 export interface DatosAcreditacion {
   metodo: MetodoPago;
-  /** Id del pago en la pasarela (payment id de MP / id de Talo). */
-  refPasarela: string;
+  /**
+   * Id del pago en la pasarela (payment id de MP / id del cobro en Talo). Si
+   * la pasarela no lo informa (Talo: el payload documentado no trae `data.id`),
+   * se omite y `ref_externa` se CONSERVA — ahí vive el id interno de Talo
+   * guardado por crearIntencionTalo, la única traza para reclamos/soporte.
+   */
+  refPasarela?: string;
   /** Monto que la pasarela dice haber cobrado; si viene, se verifica contra los pagos (H7). */
   montoInformado?: number;
   origen: "MP" | "TALO";
@@ -74,7 +79,7 @@ export async function acreditarReferencia(
   if (ref.tipo === "DESCONOCIDA") {
     console.error(`${tag} referencia externa desconocida — no se acredita nada`, {
       raw: ref.raw,
-      refPasarela: datos.refPasarela,
+      refPasarela: datos.refPasarela ?? null,
       montoInformado: datos.montoInformado ?? null,
     });
     return { pagosAcreditados: 0, motivo: "referencia_desconocida" };
@@ -84,15 +89,17 @@ export async function acreditarReferencia(
     // La tienda todavía no existe: el branch se activa en un PR posterior.
     console.log(`${tag} referencia de pedido recibida — acreditación de pedidos pendiente de la tienda`, {
       pedidoId: ref.pedidoId,
-      refPasarela: datos.refPasarela,
+      refPasarela: datos.refPasarela ?? null,
     });
     return { pagosAcreditados: 0, motivo: "pedido" };
   }
 
   // Los ya PAGADO se ignoran (idempotencia entre reintentos del webhook).
+  // `ref_externa` se lee para dejar en la auditoría la ref previa (la que se
+  // pisa al acreditar, o la que se conserva si la pasarela no informa la suya).
   const pagos = await prisma.pago.findMany({
     where: { id: { in: ref.pagoIds }, estado: { not: "PAGADO" } },
-    select: { id: true, cuenta_id: true, estado: true, importe: true },
+    select: { id: true, cuenta_id: true, estado: true, importe: true, ref_externa: true },
   });
 
   if (pagos.length === 0) {
@@ -101,7 +108,7 @@ export async function acreditarReferencia(
     const existentes = await prisma.pago.count({ where: { id: { in: ref.pagoIds } } });
     if (existentes === 0) {
       console.error(`${tag} ${MSG_SIN_PAGO_LOCAL[datos.origen]}`, {
-        refPasarela: datos.refPasarela,
+        refPasarela: datos.refPasarela ?? null,
         pagoIds: ref.pagoIds,
         monto: datos.montoInformado ?? null,
       });
@@ -139,7 +146,7 @@ export async function acreditarReferencia(
             pagoIds: pagos.map((p) => p.id),
             montoInformado: datos.montoInformado,
             montoEsperado,
-            refPasarela: datos.refPasarela,
+            refPasarela: datos.refPasarela ?? null,
             origen: datos.origen,
           },
         });
@@ -183,7 +190,11 @@ export async function acreditarReferencia(
         data: {
           estado: "PAGADO",
           metodo: datos.metodo,
-          ref_externa: refExternaAcreditada(datos.refPasarela, pago.id, esBulk),
+          // Sin refPasarela se conserva la ref_externa existente (id interno
+          // de Talo de la intención) en vez de pisarla — ver DatosAcreditacion.
+          ...(datos.refPasarela !== undefined
+            ? { ref_externa: refExternaAcreditada(datos.refPasarela, pago.id, esBulk) }
+            : {}),
           acreditado_en: acreditadoEn,
           procesando_desde: null,
         },
@@ -199,8 +210,15 @@ export async function acreditarReferencia(
       entidad_id: entidadId,
       state_transition: { prior_state: estadosPrevios, new_state: "PAGADO" },
       detalle: {
-        pagos: pagos.map((p) => ({ id: p.id, cuenta_id: p.cuenta_id, importe: Number(p.importe) })),
-        refPasarela: datos.refPasarela,
+        pagos: pagos.map((p) => ({
+          id: p.id,
+          cuenta_id: p.cuenta_id,
+          importe: Number(p.importe),
+          // Traza: la ref que había antes de acreditar (se pisa con la de la
+          // pasarela, o se conserva si la pasarela no informó la suya).
+          ref_externa_previa: p.ref_externa,
+        })),
+        refPasarela: datos.refPasarela ?? null,
         montoInformado: datos.montoInformado ?? null,
         origen: datos.origen,
       },
