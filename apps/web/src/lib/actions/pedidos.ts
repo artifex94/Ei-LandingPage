@@ -33,6 +33,7 @@ import { acreditarPedido, ErrorAcreditacionPedido } from "@/lib/pedidos/acredita
 import { ACCION_INCIDENTE_RESUELTO } from "@/lib/pedidos/incidentes-pago";
 import { liberarReservasVencidas as liberarReservasVencidasLib } from "@/lib/pedidos/liberar-reservas";
 import { DIAS_VENCE_AVISO_TRANSFERENCIA } from "@/lib/constants/billing";
+import { Prisma } from "@/generated/prisma/client";
 import type { MetodoPago } from "@/generated/prisma/client";
 
 /**
@@ -263,15 +264,19 @@ export async function crearPedido(input: {
       // componentes, en un solo statement y ordenado por id (mismo criterio
       // anti-deadlock que la reserva). `guardarComponenteKit` toma el mismo lock
       // sobre la fila del kit, así que uno de los dos espera al otro.
-      const idsDelCarrito = normalizados.items.map((i) => i.productoId);
+      // `Prisma.join` y no un array como parámetro: con el driver adapter, un
+      // `= ANY($1)` depende de cómo el driver serialice el array de JS, y esta
+      // consulta está en el camino crítico de toda compra. `normalizarItemsPedido`
+      // ya garantizó que la lista no viene vacía.
+      const idsSql = Prisma.join(normalizados.items.map((i) => i.productoId));
       await tx.$queryRaw`
         SELECT p.id
           FROM productos p
-         WHERE p.id = ANY(${idsDelCarrito})
+         WHERE p.id IN (${idsSql})
             OR p.id IN (
                  SELECT pc.componente_id
                    FROM producto_componentes pc
-                  WHERE pc.kit_id = ANY(${idsDelCarrito})
+                  WHERE pc.kit_id IN (${idsSql})
                )
          ORDER BY p.id
            FOR UPDATE

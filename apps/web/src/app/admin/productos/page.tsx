@@ -65,7 +65,7 @@ const TUTORIAL_PRODUCTOS = [
 ];
 
 export default async function ProductosAdminPage() {
-  const [productos, materiales, vinculables, filasAudit] = await Promise.all([
+  const [productos, materiales, candidatosVinculo, filasAudit] = await Promise.all([
     prisma.producto.findMany({
       orderBy: [{ activo: "desc" }, { categoria: "asc" }, { nombre: "asc" }],
       include: {
@@ -160,7 +160,7 @@ export default async function ProductosAdminPage() {
     usos: m._count.usos,
   }));
 
-  const vinculablesFila: ProductoVinculable[] = vinculables.map((p) => ({
+  const candidatosVinculoFila: ProductoVinculable[] = candidatosVinculo.map((p) => ({
     id: p.id,
     sku: p.sku,
     nombre: p.nombre,
@@ -224,7 +224,7 @@ export default async function ProductosAdminPage() {
           Lo que el técnico carga al cerrar una visita: cable, precintos, tarugos. No se venden ni tienen stock propio.
           Si vinculás uno con un producto de la tienda, cerrar la orden descuenta esas unidades del depósito.
         </p>
-        <CatalogoMateriales materiales={filasMateriales} productos={vinculablesFila} />
+        <CatalogoMateriales materiales={filasMateriales} productos={candidatosVinculoFila} />
       </section>
 
       <TutorialContextual
