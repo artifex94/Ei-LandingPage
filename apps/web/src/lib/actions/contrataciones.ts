@@ -452,6 +452,7 @@ export const confirmarContratacion = accionAdmin(
         estado: true,
         precio_pactado: true,
         vigente_desde: true,
+        vigente_hasta: true,
         cuenta: { select: { id: true, perfil_id: true } },
         servicio: { select: { codigo: true, nombre: true } },
       },
@@ -459,6 +460,13 @@ export const confirmarContratacion = accionAdmin(
     if (!contratacion) return { error: "La solicitud ya no existe." };
     if (contratacion.estado !== "SOLICITADA") {
       return { error: "Esa solicitud ya fue procesada." };
+    }
+    // El estado no alcanza: la baja de un prerequisito o la BAJA_DEFINITIVA de
+    // la cuenta le ponen `vigente_hasta` a una fila que sigue SOLICITADA.
+    // Activarla la dejaría con un intervalo vacío: nunca se cobraría, no
+    // aparecería en ningún panel y el admin creería que activó algo.
+    if (contratacion.vigente_hasta !== null) {
+      return { error: `El pedido de ${contratacion.servicio.nombre} quedó cerrado antes de confirmarse. Si el cliente lo sigue queriendo, contratalo de nuevo desde la ficha de la cuenta.` };
     }
 
     // Servicio a cotizar: sin precio de lista y sin precio pactado, la
@@ -606,6 +614,9 @@ export const darDeBajaContratacion = accionAdmin(
     });
     if (!contratacion) return { error: "La contratación ya no existe." };
     if (contratacion.estado === "CANCELADA") return { error: "Esa contratación fue cancelada." };
+    if (contratacion.estado === "SOLICITADA") {
+      return { error: "Todavía es un pedido sin confirmar: rechazalo desde la cola de /admin/servicios." };
+    }
     if (contratacion.vigente_hasta !== null) {
       return { error: "Esa contratación ya tiene fecha de baja." };
     }
@@ -623,7 +634,7 @@ export const darDeBajaContratacion = accionAdmin(
           ? { cuenta: { perfil_id: contratacion.cuenta.perfil_id, estado: { not: "BAJA_DEFINITIVA" as const } } }
           : { cuenta_id: contratacion.cuenta.id }),
       },
-      select: { id: true, servicio: { select: { codigo: true, nombre: true } } },
+      select: { id: true, estado: true, servicio: { select: { codigo: true, nombre: true } } },
     });
 
     if (dependientes.length > 0 && !cerrarDependientes) {
@@ -634,16 +645,31 @@ export const darDeBajaContratacion = accionAdmin(
     }
 
     const iso = vigenteHasta.toISOString().slice(0, 10);
-    const aCerrar = [contratacion.id, ...dependientes.map((d) => d.id)];
+    // Un dependiente que todavía es un PEDIDO nunca llegó a cobrar: se cancela,
+    // no se cierra con fecha. Cerrarlo dejaba una fila SOLICITADA con
+    // `vigente_hasta` que la cola de /admin/servicios seguía ofreciendo
+    // confirmar, y confirmarla la dejaba ACTIVA con un intervalo vacío.
+    const aCancelar = dependientes.filter((d) => d.estado === "SOLICITADA").map((d) => d.id);
+    const aCerrar = [
+      contratacion.id,
+      ...dependientes.filter((d) => d.estado !== "SOLICITADA").map((d) => d.id),
+    ];
 
     await prisma.$transaction(async (tx) => {
       await tx.cuentaServicio.updateMany({
         where: { id: { in: aCerrar } },
         data: { vigente_hasta: vigenteHasta },
       });
+      if (aCancelar.length > 0) {
+        await tx.cuentaServicio.updateMany({
+          where: { id: { in: aCancelar } },
+          data: { estado: "CANCELADA", confirmado_por: ctx.id },
+        });
+      }
 
-      for (const id of aCerrar) {
+      for (const id of [...aCerrar, ...aCancelar]) {
         const esElPrincipal = id === contratacion.id;
+        const cancelada = aCancelar.includes(id);
         await registrarAuditTx(tx, {
           admin_id: ctx.id,
           admin_nombre: ctx.nombre,
@@ -655,10 +681,12 @@ export const darDeBajaContratacion = accionAdmin(
               ? contratacion.servicio.codigo
               : dependientes.find((d) => d.id === id)?.servicio.codigo,
             cuenta_id: contratacion.cuenta.id,
-            vigente_hasta: iso,
+            ...(cancelada ? {} : { vigente_hasta: iso }),
             ...(esElPrincipal ? {} : { arrastrada_por: contratacion.servicio.codigo }),
           },
-          state_transition: { prior_state: "VIGENTE", new_state: `CERRADA_AL_${iso}` },
+          state_transition: cancelada
+            ? { prior_state: "SOLICITADA", new_state: "CANCELADA" }
+            : { prior_state: "VIGENTE", new_state: `CERRADA_AL_${iso}` },
         });
       }
     });

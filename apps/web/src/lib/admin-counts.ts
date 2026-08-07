@@ -72,8 +72,11 @@ export async function contarPendientesAdmin(): Promise<PendientesAdmin> {
           WHERE estado = 'PENDIENTE')::int AS cambios_turno_pendientes,
         (SELECT count(*) FROM eventos_alarma
           WHERE estado = 'NUEVO')::int AS eventos_sin_procesar,
+        -- Mismo filtro que la cola de /admin/servicios: una solicitud ya cerrada
+        -- (arrastrada por la baja de su prerequisito o de la cuenta) no es
+        -- accionable, así que no puede inflar el badge.
         (SELECT count(*) FROM cuenta_servicios
-          WHERE estado = 'SOLICITADA')::int AS servicios_solicitados,
+          WHERE estado = 'SOLICITADA' AND vigente_hasta IS NULL)::int AS servicios_solicitados,
         (SELECT count(DISTINCT c.perfil_id) FROM cuentas c
           WHERE c.estado <> 'BAJA_DEFINITIVA'
             AND EXISTS (

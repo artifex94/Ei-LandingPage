@@ -48,8 +48,11 @@ export default async function ServiciosAdminPage() {
       where: { vigente_hasta: null, estado: { not: "CANCELADA" } },
       _count: { _all: true },
     }),
+    // `vigente_hasta: null` además del estado: una solicitud arrastrada por la
+    // baja de su prerequisito o por la BAJA_DEFINITIVA de la cuenta ya está
+    // cerrada, y confirmarla la dejaría ACTIVA con un intervalo vacío.
     prisma.cuentaServicio.findMany({
-      where: { estado: "SOLICITADA" },
+      where: { estado: "SOLICITADA", vigente_hasta: null },
       orderBy: { created_at: "asc" },
       select: {
         id: true,

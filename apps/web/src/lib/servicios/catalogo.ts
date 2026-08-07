@@ -236,8 +236,8 @@ export async function contratacionesDelTitular(perfilId: string, al: Date): Prom
 }
 
 /**
- * Cierra (`vigente_hasta = al`) las contrataciones abiertas de una cuenta.
- * Se llama cuando la instalación se da de BAJA_DEFINITIVA.
+ * Cierra las contrataciones abiertas de una cuenta. Se llama cuando la
+ * instalación se da de BAJA_DEFINITIVA.
  *
  * Por qué hace falta: el cierre mensual sólo recorre cuentas ACTIVA, así que
  * una contratación que queda abierta en una cuenta muerta deja de cobrarse
@@ -246,16 +246,27 @@ export async function contratacionesDelTitular(perfilId: string, al: Date): Prom
  * re-alta en otra cuenta del mismo titular. Cerrarlas deja el estado explícito:
  * si el cliente sigue usando la app, se vuelve a contratar en una cuenta viva.
  *
+ * Las SOLICITADA se CANCELAN en vez de cerrarse con fecha: nunca llegaron a
+ * cobrar, así que "estuvo vigente hasta el X" sería falso. Además, una fila
+ * SOLICITADA con `vigente_hasta` seguía apareciendo en la cola de
+ * /admin/servicios como si se pudiera confirmar.
+ *
  * Best-effort: mientras el SQL del catálogo no esté aplicado la tabla no
  * existe y la baja de la cuenta ya se guardó igual.
  */
 export async function cerrarContratacionesDeCuenta(cuentaId: string, al: Date): Promise<number> {
   try {
-    const { count } = await prisma.cuentaServicio.updateMany({
-      where: { cuenta_id: cuentaId, vigente_hasta: null, estado: { not: "CANCELADA" } },
-      data: { vigente_hasta: al },
-    });
-    return count;
+    const [canceladas, cerradas] = await prisma.$transaction([
+      prisma.cuentaServicio.updateMany({
+        where: { cuenta_id: cuentaId, vigente_hasta: null, estado: "SOLICITADA" },
+        data: { estado: "CANCELADA" },
+      }),
+      prisma.cuentaServicio.updateMany({
+        where: { cuenta_id: cuentaId, vigente_hasta: null, estado: "ACTIVA" },
+        data: { vigente_hasta: al },
+      }),
+    ]);
+    return canceladas.count + cerradas.count;
   } catch (err) {
     console.warn("[servicios/catalogo] no se pudieron cerrar las contrataciones de la cuenta:", err);
     return 0;
