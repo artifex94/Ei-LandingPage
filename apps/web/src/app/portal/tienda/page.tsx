@@ -114,7 +114,13 @@ export default async function TiendaPage({
             <ul className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3" role="list">
               {mostrados.map((producto) => (
                 <li key={producto.id} className="min-w-0">
-                  <TarjetaProducto producto={producto} />
+                  {/*
+                    Cada tarjeta recibe la vitrina ENTERA: un kit y sus partes
+                    comparten estante, así que cuánto se puede agregar de este
+                    producto depende de lo que el carrito ya se llevó de los
+                    otros (ver src/lib/tienda/carrito-limites.ts).
+                  */}
+                  <TarjetaProducto producto={producto} catalogo={vitrina} />
                 </li>
               ))}
             </ul>
@@ -152,7 +158,13 @@ function FiltroCategoria({
   );
 }
 
-function TarjetaProducto({ producto }: { producto: ProductoVitrina }) {
+function TarjetaProducto({
+  producto,
+  catalogo,
+}: {
+  producto: ProductoVitrina;
+  catalogo: ProductoVitrina[];
+}) {
   return (
     <article className="portal-panel flex h-full flex-col overflow-hidden">
       {producto.imagenUrl ? (
@@ -227,7 +239,7 @@ function TarjetaProducto({ producto }: { producto: ProductoVitrina }) {
           <AgregarAlCarrito
             productoId={producto.id}
             nombre={producto.nombre}
-            disponible={producto.disponible}
+            catalogo={catalogo}
           />
         </div>
       </div>

@@ -111,7 +111,7 @@ export default async function ProductoPage({ params }: { params: Promise<{ sku: 
               <ul role="list" className="space-y-2">
                 {ficha.componentes.map((parte) => (
                   <li
-                    key={parte.nombre}
+                    key={parte.productoId}
                     className="flex items-baseline gap-2.5 text-sm text-slate-200"
                   >
                     <Package className="h-4 w-4 shrink-0 translate-y-0.5 text-slate-400" aria-hidden="true" />
@@ -147,7 +147,7 @@ export default async function ProductoPage({ params }: { params: Promise<{ sku: 
             <SelectorCantidad
               productoId={ficha.id}
               nombre={ficha.nombre}
-              disponible={ficha.disponible}
+              catalogo={vitrina}
               precio={ficha.precio}
             />
           )}

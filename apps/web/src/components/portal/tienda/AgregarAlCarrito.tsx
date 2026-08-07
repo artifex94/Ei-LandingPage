@@ -1,8 +1,10 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ShoppingCart } from "lucide-react";
 import { cn } from "@/lib/ui/cn";
+import { topeDeRenglon } from "@/lib/tienda/carrito-limites";
+import type { ProductoVitrina } from "@/lib/tienda/vitrina";
 import { useCarrito } from "./carrito";
 
 /**
@@ -15,16 +17,23 @@ import { useCarrito } from "./carrito";
  *
  * Cuando ya no quedan unidades libres el botón se deshabilita con un texto
  * explícito: deshabilitar sin decir por qué deja al cliente probando de nuevo.
+ *
+ * El tope NO es el `disponible` de la ficha sino el que deja el RESTO del
+ * carrito: un kit y sus partes salen del mismo estante, así que agregar cinco
+ * combos baja lo que se puede llevar del sensor suelto (ver
+ * src/lib/tienda/carrito-limites.ts). Topear cada tarjeta por su cuenta armaba
+ * carritos que el checkout rechazaba siempre.
  */
 export function AgregarAlCarrito({
   productoId,
   nombre,
-  disponible,
+  catalogo,
   className,
 }: {
   productoId: string;
   nombre: string;
-  disponible: number;
+  /** Vitrina completa: sin las recetas no se puede saber qué comparte estante. */
+  catalogo: ProductoVitrina[];
   className?: string;
 }) {
   const { items, agregar } = useCarrito();
@@ -34,10 +43,14 @@ export function AgregarAlCarrito({
   useEffect(() => () => clearTimeout(timer.current), []);
 
   const enCarrito = items.find((i) => i.productoId === productoId)?.cantidad ?? 0;
-  const sinMargen = enCarrito >= disponible;
+  const { tope, limitadoPor } = useMemo(
+    () => topeDeRenglon(productoId, items, catalogo),
+    [productoId, items, catalogo],
+  );
+  const sinMargen = enCarrito >= tope;
 
   function alAgregar() {
-    agregar(productoId, 1, disponible);
+    agregar(productoId, 1, tope);
     setConfirmado(true);
     clearTimeout(timer.current);
     timer.current = setTimeout(() => setConfirmado(false), 2000);
@@ -65,7 +78,9 @@ export function AgregarAlCarrito({
 
       <p aria-live="polite" className="min-h-[1rem] text-xs text-slate-400">
         {sinMargen
-          ? `Ya tenés las ${disponible} unidad(es) disponibles en el carrito.`
+          ? limitadoPor.length > 0
+            ? `No podés sumar más: lo que hay de ${limitadoPor.join(" y ")} ya está tomado por el resto de tu carrito.`
+            : `Ya tenés las ${tope} unidad(es) disponibles en el carrito.`
           : enCarrito > 0
             ? `${enCarrito} en tu carrito`
             : ""}

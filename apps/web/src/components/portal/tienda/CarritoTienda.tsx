@@ -11,6 +11,7 @@ import Textarea from "@/components/ui/Textarea";
 import Input from "@/components/ui/Input";
 import { pesos } from "@/lib/constants/servicios";
 import { crearPedido } from "@/lib/actions/pedidos";
+import { renglonesExcedidos, topeDeRenglon } from "@/lib/tienda/carrito-limites";
 import type { CuentaElegible, ProductoVitrina } from "@/lib/tienda/vitrina";
 import { useCarrito } from "./carrito";
 import { OpcionesPagoPedido } from "./OpcionesPagoPedido";
@@ -59,9 +60,18 @@ export function CarritoTienda({
   // Un producto que se agotó (o se discontinuó) mientras el carrito estaba
   // armado ya no viene en el catálogo: se muestra aparte en vez de desaparecer
   // en silencio, así el total que se ve es el que se va a cobrar.
-  const renglones = items
-    .map((item) => ({ item, producto: porId.get(item.productoId) }))
-    .filter((r): r is { item: typeof r.item; producto: ProductoVitrina } => Boolean(r.producto));
+  //
+  // Cada renglón viaja con SU tope, que no es el `disponible` de la ficha: lo
+  // que se puede llevar de un sensor baja cuando el carrito ya tiene un kit que
+  // lo lleva adentro.
+  const renglones = useMemo(
+    () =>
+      items
+        .map((item) => ({ item, producto: porId.get(item.productoId) }))
+        .filter((r): r is { item: typeof r.item; producto: ProductoVitrina } => Boolean(r.producto))
+        .map((r) => ({ ...r, limite: topeDeRenglon(r.producto.id, items, productos) })),
+    [items, porId, productos],
+  );
 
   const idsPerdidos = items
     .filter((item) => !porId.has(item.productoId))
@@ -74,6 +84,14 @@ export function CarritoTienda({
   const unidadesVendibles = renglones.reduce((suma, r) => suma + r.item.cantidad, 0);
   const necesitaInstalacion = renglones.some((r) => r.producto.requiereInstalacion);
   const eligioOtro = cuentaId === OTRO_DOMICILIO;
+
+  // Un kit y sus partes salen del MISMO estante, así que el tope de cada
+  // renglón depende de lo que se llevan los otros. Sin esto, el carrito dejaba
+  // armar 5 kits + 10 sensores (los dos topes eran ciertos por separado) y el
+  // checkout lo rechazaba siempre, nombrando un producto que la ficha nunca
+  // mostró con menos de 10 (ver src/lib/tienda/carrito-limites.ts).
+  const excedidos = useMemo(() => renglonesExcedidos(items, productos), [items, productos]);
+  const hayExcedidos = excedidos.length > 0;
 
   /** Saca del carrito lo que ya no está a la venta (no tiene renglón, ni tacho). */
   function sacarPerdidos() {
@@ -231,8 +249,30 @@ export function CarritoTienda({
                 </div>
               ) : (
                 <>
+                  {hayExcedidos && (
+                    <div
+                      role="alert"
+                      className="space-y-1.5 rounded-lg border border-amber-700/60 bg-amber-900/30 px-4 py-3 text-sm text-amber-100"
+                    >
+                      <p className="font-semibold">
+                        Hay renglones que comparten mercadería y no entran juntos
+                      </p>
+                      <ul role="list" className="space-y-1 text-xs">
+                        {excedidos.map((renglon) => (
+                          <li key={renglon.productoId}>
+                            <span className="font-semibold">{renglon.nombre}</span>: bajalo a{" "}
+                            {renglon.tope} o menos
+                            {renglon.limitadoPor.length > 0 &&
+                              ` — se arma con ${renglon.limitadoPor.join(" y ")}, y el resto de tu carrito ya se los lleva`}
+                            .
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
                   <ul className="space-y-2" role="list">
-                    {renglones.map(({ item, producto }) => (
+                    {renglones.map(({ item, producto, limite }) => (
                       <li key={producto.id} className="portal-row px-3 py-2.5">
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0">
@@ -249,9 +289,7 @@ export function CarritoTienda({
                         <div className="mt-2 flex items-center gap-2">
                           <button
                             type="button"
-                            onClick={() =>
-                              fijarCantidad(producto.id, item.cantidad - 1, producto.disponible)
-                            }
+                            onClick={() => fijarCantidad(producto.id, item.cantidad - 1)}
                             className="flex h-11 w-11 items-center justify-center rounded-lg border border-slate-600 text-slate-200 hover:bg-slate-700"
                           >
                             <Minus className="h-4 w-4" aria-hidden="true" />
@@ -263,9 +301,9 @@ export function CarritoTienda({
                           <button
                             type="button"
                             onClick={() =>
-                              fijarCantidad(producto.id, item.cantidad + 1, producto.disponible)
+                              fijarCantidad(producto.id, item.cantidad + 1, limite.tope)
                             }
-                            disabled={item.cantidad >= producto.disponible}
+                            disabled={item.cantidad >= limite.tope}
                             className="flex h-11 w-11 items-center justify-center rounded-lg border border-slate-600 text-slate-200 hover:bg-slate-700 disabled:opacity-50"
                           >
                             <Plus className="h-4 w-4" aria-hidden="true" />
@@ -281,9 +319,11 @@ export function CarritoTienda({
                           </button>
                         </div>
 
-                        {item.cantidad >= producto.disponible && (
+                        {item.cantidad >= limite.tope && (
                           <p className="mt-1 text-xs text-amber-200">
-                            Es todo lo que nos queda de este producto.
+                            {limite.limitadoPor.length > 0
+                              ? `Es todo lo que entra: se arma con ${limite.limitadoPor.join(" y ")}, que el resto del carrito ya se lleva.`
+                              : "Es todo lo que nos queda de este producto."}
                           </p>
                         )}
                       </li>
@@ -356,7 +396,12 @@ export function CarritoTienda({
                   <button
                     type="button"
                     onClick={confirmar}
-                    disabled={isPending || renglones.length === 0 || (eligioOtro && necesitaInstalacion && direccion.trim().length < 5)}
+                    disabled={
+                      isPending ||
+                      renglones.length === 0 ||
+                      hayExcedidos ||
+                      (eligioOtro && necesitaInstalacion && direccion.trim().length < 5)
+                    }
                     className="portal-action portal-action-primary w-full"
                   >
                     {isPending ? "Confirmando…" : "Confirmar pedido"}

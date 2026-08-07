@@ -15,8 +15,17 @@ import { SELECT_COMPONENTES_STOCK } from "@/lib/tienda/kits";
 
 /** Una parte de un kit, tal como se le muestra al cliente. */
 export interface ParteDeKit {
+  /** El producto FÍSICO que la aporta: el kit y su venta suelta lo comparten. */
+  productoId: string;
   nombre: string;
   cantidad: number;
+  /**
+   * Unidades libres de la parte. No se muestra: es lo que le permite al carrito
+   * topear el kit y el componente suelto CONTRA EL MISMO estante (ver
+   * src/lib/tienda/carrito-limites.ts). Sin esto, la vitrina ofrecía 5 kits y
+   * 10 sensores a la vez y el checkout rechazaba la suma.
+   */
+  disponibleParte: number;
 }
 
 /** Producto tal como lo ve el cliente. `Decimal` ya proyectado a `number`. */
@@ -91,10 +100,16 @@ export async function cargarVitrina(): Promise<ProductoVitrina[]> {
       disponible: disponible(p),
       requiereInstalacion: p.requiere_instalacion,
       imagenUrl: p.imagen_url,
-      // Sólo el nombre y la cantidad: el stock de cada parte es información del
-      // depósito y el cliente no tiene nada que hacer con ella.
+      // Lo que se MUESTRA sigue siendo el nombre y la cantidad; el id y las
+      // unidades libres viajan para que el carrito pueda contar el estante que
+      // el kit comparte con sus partes.
       componentes: esVirtual(p)
-        ? p.componentes.map((c) => ({ nombre: c.componente.nombre, cantidad: c.cantidad }))
+        ? p.componentes.map((c) => ({
+            productoId: c.componente.id,
+            nombre: c.componente.nombre,
+            cantidad: c.cantidad,
+            disponibleParte: disponible(c.componente),
+          }))
         : [],
     }));
 }
