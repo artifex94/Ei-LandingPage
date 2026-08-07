@@ -15,14 +15,20 @@ import { CATEGORIA_PRODUCTO_LABEL } from "@/lib/constants/stock";
  * y el stock (se mueve por el depósito, con su movimiento de kardex).
  */
 
+/**
+ * Todo string, incluso los números: estos valores llenan `defaultValue` y
+ * pueden venir del producto guardado O del eco de un intento fallido (lo que el
+ * usuario tenía tipeado). Pasarlos por `Number` en el camino de vuelta perdería
+ * lo que escribió cuando justamente el problema fue que no era un número.
+ */
 export interface ValoresProducto {
   nombre?: string;
-  descripcion?: string | null;
+  descripcion?: string;
   categoria?: string;
-  precioVenta?: number;
-  costoReferencia?: number | null;
-  stockMinimo?: number;
-  imagenUrl?: string | null;
+  precioVenta?: string;
+  costoReferencia?: string;
+  stockMinimo?: string;
+  imagenUrl?: string;
   requiereInstalacion?: boolean;
 }
 
@@ -141,7 +147,7 @@ export function CamposProducto({ valores }: { valores: ValoresProducto }) {
               min={0}
               max={99999}
               step={1}
-              defaultValue={valores.stockMinimo ?? 0}
+              defaultValue={valores.stockMinimo ?? "0"}
             />
           )}
         </FormField>

@@ -140,6 +140,59 @@ export function ordenarParaReserva<T extends { producto_id: string }>(items: T[]
 export type ResultadoValidacion = { ok: true } | { ok: false; error: string };
 
 /**
+ * Techo de unidades de una sola operación. No es un límite del negocio (nadie
+ * compra un millón de sensores): es la red contra un cero de más al tipear, que
+ * en un ajuste dejaría el depósito con un número absurdo y un movimiento de
+ * kardex que lo respalda.
+ */
+export const MAX_UNIDADES = 999_999;
+
+/** Qué hacer con un conteo del estante. */
+export type ResultadoConteo =
+  | { tipo: "SIN_CAMBIO" }
+  | { tipo: "MOVER"; delta: number }
+  | { tipo: "INVALIDO"; error: string };
+
+/**
+ * Traduce un CONTEO ("en el estante hay 7") al delta que hay que aplicar.
+ *
+ * La base es `stockVisto`: el número que el operario TENÍA A LA VISTA cuando
+ * contó, no una lectura nueva del servidor. Eso es lo que convierte "contá 7"
+ * en "dejá 7" y no en "restá 3 sobre lo que haya ahora".
+ *
+ * El detalle importa porque el delta viaja solo hasta el UPDATE: si la base
+ * fuese una lectura fresca del servidor, dos conteos concurrentes de 7 sobre un
+ * stock de 10 calcularían -3 cada uno, el segundo se aplicaría sobre el 7 que
+ * dejó el primero y el depósito quedaría en 4 — con un kardex encadenado y
+ * coherente, o sea con el error invisible para siempre. Con el número visto como
+ * base, el llamador puede exigir ESE valor en el UPDATE (ver `stockEsperado` en
+ * `moverStockFisico`) y el segundo conteo aborta en vez de restar de nuevo.
+ */
+export function resolverConteoStock(
+  stockVisto: number,
+  unidadesContadas: number,
+): ResultadoConteo {
+  if (!Number.isInteger(unidadesContadas) || unidadesContadas < 0) {
+    return {
+      tipo: "INVALIDO",
+      error: "El stock contado tiene que ser un número entero de cero para arriba.",
+    };
+  }
+  if (unidadesContadas > MAX_UNIDADES) {
+    return { tipo: "INVALIDO", error: "La cantidad es demasiado alta." };
+  }
+  if (!Number.isInteger(stockVisto) || stockVisto < 0) {
+    return {
+      tipo: "INVALIDO",
+      error: "No se pudo leer el stock que tenías en pantalla. Recargá y volvé a contar.",
+    };
+  }
+
+  const delta = unidadesContadas - stockVisto;
+  return delta === 0 ? { tipo: "SIN_CAMBIO" } : { tipo: "MOVER", delta };
+}
+
+/**
  * ¿Se puede mover el stock físico en `delta` unidades?
  *
  * Dos cosas que nunca pueden pasar:

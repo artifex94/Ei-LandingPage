@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  MAX_UNIDADES,
   disponible,
   estaDisponible,
   necesitaReposicion,
   nivelStock,
   ordenarParaReserva,
+  resolverConteoStock,
   totalPedido,
   validarAjusteStock,
 } from "./stock";
@@ -227,5 +229,56 @@ describe("validarAjusteStock", () => {
 
   it("rechaza un delta no numérico (NaN de un input vacío)", () => {
     expect(validarAjusteStock({ stock: 5, stock_reservado: 0 }, Number.NaN).ok).toBe(false);
+  });
+});
+
+describe("resolverConteoStock", () => {
+  it("contar menos de lo cargado pide sacar la diferencia", () => {
+    expect(resolverConteoStock(10, 7)).toEqual({ tipo: "MOVER", delta: -3 });
+  });
+
+  it("contar más de lo cargado pide sumar la diferencia", () => {
+    expect(resolverConteoStock(10, 14)).toEqual({ tipo: "MOVER", delta: 4 });
+  });
+
+  it("contar lo mismo no mueve nada", () => {
+    expect(resolverConteoStock(10, 10)).toEqual({ tipo: "SIN_CAMBIO" });
+  });
+
+  it("contar cero sobre un depósito con stock lo vacía", () => {
+    expect(resolverConteoStock(3, 0)).toEqual({ tipo: "MOVER", delta: -3 });
+  });
+
+  it("el delta sale del número VISTO, no de una lectura nueva", () => {
+    // Dos conteos concurrentes de 7: los dos calculan -3 contra el 10 que vieron.
+    // Que la base sea la misma es lo que deja al UPDATE condicional detectar al
+    // segundo (exige stock = 10 y ya vale 7) en vez de restar 3 otra vez.
+    expect(resolverConteoStock(10, 7)).toEqual({ tipo: "MOVER", delta: -3 });
+    expect(resolverConteoStock(7, 7)).toEqual({ tipo: "SIN_CAMBIO" });
+  });
+
+  it("rechaza un conteo negativo", () => {
+    const r = resolverConteoStock(10, -1);
+    expect(r.tipo).toBe("INVALIDO");
+    expect(r.tipo === "INVALIDO" && r.error).toContain("cero para arriba");
+  });
+
+  it("rechaza un conteo con decimales", () => {
+    expect(resolverConteoStock(10, 7.5).tipo).toBe("INVALIDO");
+  });
+
+  it("rechaza un conteo no numérico (input vacío)", () => {
+    expect(resolverConteoStock(10, Number.NaN).tipo).toBe("INVALIDO");
+  });
+
+  it("rechaza un conteo por encima del techo", () => {
+    expect(resolverConteoStock(0, MAX_UNIDADES).tipo).toBe("MOVER");
+    expect(resolverConteoStock(0, MAX_UNIDADES + 1).tipo).toBe("INVALIDO");
+  });
+
+  it("rechaza un stock visto inválido: sin base no hay conteo confiable", () => {
+    const r = resolverConteoStock(Number.NaN, 7);
+    expect(r.tipo).toBe("INVALIDO");
+    expect(r.tipo === "INVALIDO" && r.error).toContain("Recargá");
   });
 });

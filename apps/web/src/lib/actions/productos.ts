@@ -7,7 +7,7 @@ import { registrarAudit, registrarAuditTx } from "@/lib/audit";
 import { accionAdmin } from "@/lib/auth/guard";
 import { requireCapacidad } from "@/lib/auth/session";
 import { UUID_RE } from "@/lib/constants/validation";
-import { validarAjusteStock } from "@/lib/stock";
+import { MAX_UNIDADES, resolverConteoStock, validarAjusteStock } from "@/lib/stock";
 import type { TipoMovimientoStock } from "@/generated/prisma/client";
 
 /**
@@ -20,12 +20,32 @@ import type { TipoMovimientoStock } from "@/generated/prisma/client";
  *     técnico es quien abre las cajas, cuenta y sabe qué hay en el depósito.
  *     ADMIN nunca pierde acceso (`requireCapacidad` siempre deja pasar a ADMIN).
  *
+ * OJO — hoy la ÚNICA pantalla que llama a las acciones de depósito es
+ * /admin/productos, y todo /admin está detrás de `requireAdmin` (ver
+ * src/app/admin/layout.tsx): en la práctica sólo entra ADMIN. El guard por
+ * capacidad no es la puerta de hoy, es la que permite abrir mañana una pantalla
+ * de depósito bajo /tecnico sin tocar ni una línea de este archivo. Hasta que esa
+ * pantalla exista, `puede_instalar` no habilita a nadie por sí solo.
+ *
  * REGLA DE ORO DEL KARDEX: `MovimientoStock` no puede contradecir a
  * `Producto.stock`. Ver `moverStockFisico` — es el ÚNICO camino por el que el
  * stock físico se escribe desde la app.
  */
 
-type EstadoAccion = { ok?: boolean; error?: string; mensaje?: string };
+/**
+ * `valores` es el ECO de lo que el usuario tipeó, y sólo viaja cuando la acción
+ * falla. React 19 resetea todo `<form action={fn}>` en CADA submit —también
+ * cuando la acción devuelve error— y los campos vuelven a su `defaultValue`.
+ * Devolver los valores es el único modo de que ese reset los restaure en vez de
+ * borrarlos: el reset corre DESPUÉS de que el commit escribió los `defaultValue`
+ * nuevos. Sin esto, un SKU repetido vacía las diez casillas del alta.
+ */
+type EstadoAccion = {
+  ok?: boolean;
+  error?: string;
+  mensaje?: string;
+  valores?: Record<string, string>;
+};
 
 const RUTAS_A_REVALIDAR = ["/admin/productos", "/portal/tienda"];
 
@@ -137,6 +157,34 @@ function leerCamposComunes(formData: FormData) {
   };
 }
 
+/**
+ * Eco del formulario para devolverlo con el error (ver `EstadoAccion.valores`).
+ * Los checkboxes viajan como "on" / ausente, igual que en el FormData: así el
+ * cliente distingue "no vino nada" (primera pintada) de "vino destildado".
+ */
+function ecoFormulario(formData: FormData, campos: readonly string[]): Record<string, string> {
+  const eco: Record<string, string> = {};
+  for (const campo of campos) {
+    const valor = formData.get(campo);
+    if (typeof valor === "string") eco[campo] = valor;
+  }
+  return eco;
+}
+
+const CAMPOS_COMUNES_FORM = [
+  "nombre",
+  "descripcion",
+  "categoria",
+  "precio_venta",
+  "costo_referencia",
+  "stock_minimo",
+  "imagen_url",
+  "requiere_instalacion",
+] as const;
+
+const CAMPOS_ALTA_FORM = ["sku", "stock_inicial", ...CAMPOS_COMUNES_FORM] as const;
+const CAMPOS_EDICION_FORM = [...CAMPOS_COMUNES_FORM, "activo"] as const;
+
 // ── Alta de producto ────────────────────────────────────────────────────────
 
 const crearSchema = z.object({
@@ -152,21 +200,27 @@ const crearSchema = z.object({
 
 export const crearProducto = accionAdmin(
   async (ctx, _prev: EstadoAccion | null, formData: FormData): Promise<EstadoAccion> => {
+    // Se arma ANTES de validar: cualquier salida por error tiene que poder
+    // devolverle al usuario lo que ya había tipeado.
+    const valores = ecoFormulario(formData, CAMPOS_ALTA_FORM);
+
     const input = crearSchema.safeParse({
       sku: texto(formData, "sku"),
       ...leerCamposComunes(formData),
       stock_inicial: texto(formData, "stock_inicial"),
     });
-    if (!input.success) return { error: input.error.issues[0]?.message ?? "Datos inválidos." };
+    if (!input.success) {
+      return { error: input.error.issues[0]?.message ?? "Datos inválidos.", valores };
+    }
 
     const imagen = validarImagen(input.data.imagen_url);
-    if (!imagen.ok) return { error: imagen.error };
+    if (!imagen.ok) return { error: imagen.error, valores };
 
     const yaExiste = await prisma.producto.findUnique({
       where: { sku: input.data.sku },
       select: { id: true },
     });
-    if (yaExiste) return { error: `Ya existe un producto con el SKU ${input.data.sku}.` };
+    if (yaExiste) return { error: `Ya existe un producto con el SKU ${input.data.sku}.`, valores };
 
     const stockInicial = input.data.stock_inicial;
 
@@ -252,14 +306,18 @@ const actualizarSchema = z.object({
  */
 export const actualizarProducto = accionAdmin(
   async (ctx, _prev: EstadoAccion | null, formData: FormData): Promise<EstadoAccion> => {
+    const valores = ecoFormulario(formData, CAMPOS_EDICION_FORM);
+
     const input = actualizarSchema.safeParse({
       id: texto(formData, "id"),
       ...leerCamposComunes(formData),
     });
-    if (!input.success) return { error: input.error.issues[0]?.message ?? "Datos inválidos." };
+    if (!input.success) {
+      return { error: input.error.issues[0]?.message ?? "Datos inválidos.", valores };
+    }
 
     const imagen = validarImagen(input.data.imagen_url);
-    if (!imagen.ok) return { error: imagen.error };
+    if (!imagen.ok) return { error: imagen.error, valores };
 
     const anterior = await prisma.producto.findUnique({ where: { id: input.data.id } });
     if (!anterior) return { error: "El producto ya no existe." };
@@ -330,7 +388,16 @@ export const actualizarProducto = accionAdmin(
  *     reservado — decidiendo sobre datos que no cambiaron bajo sus pies. El
  *     costo es un "reintentá" ocasional en una operación que hace una persona
  *     por vez; el beneficio es no poder prometer mercadería que no existe.
- *  5. Los CHECK de la tabla (`stock >= 0`, `stock_reservado <= stock`) son la
+ *  5. `stockEsperado` (OPCIONAL) extiende la condición HACIA ATRÁS, hasta antes
+ *     de que se abriera la transacción. Los puntos 2-4 sólo cubren la ventana
+ *     entre la lectura interna y el UPDATE (microsegundos); un delta calculado
+ *     afuera —el "conté 7 sobre los 10 que decía la pantalla" de `ajustarStock`—
+ *     nació contra OTRO número, y sin este parámetro se aplicaría tal cual sobre
+ *     lo que haya ahora. Dos conteos de 7 sobre un stock de 10 dejarían el
+ *     depósito en 4, con los dos operarios viendo "listo" y un kardex encadenado
+ *     que hace el error indetectable. Con `stockEsperado`, el segundo cae en el
+ *     mismo camino de conflicto que el punto 2.
+ *  6. Los CHECK de la tabla (`stock >= 0`, `stock_reservado <= stock`) son la
  *     última red: cubren lo que entre por SQL a mano o por un script.
  */
 const CONFLICTO = "STOCK_CONFLICTO" as const;
@@ -342,8 +409,14 @@ async function moverStockFisico(params: {
   tipo: TipoMovimientoStock;
   motivo: string | null;
   accionAudit: string;
+  /**
+   * Stock contra el que el llamador calculó `delta`. Si al abrir la transacción
+   * el producto no vale exactamente eso, la operación aborta: el delta ya no
+   * significa lo que significaba cuando se calculó.
+   */
+  stockEsperado?: number;
 }): Promise<EstadoAccion> {
-  const { actor, productoId, delta, tipo, motivo, accionAudit } = params;
+  const { actor, productoId, delta, tipo, motivo, accionAudit, stockEsperado } = params;
 
   if (!UUID_RE.test(productoId)) return { error: "Producto inválido." };
 
@@ -354,6 +427,11 @@ async function moverStockFisico(params: {
         select: { id: true, sku: true, nombre: true, stock: true, stock_reservado: true },
       });
       if (!producto) return { error: "El producto ya no existe." } satisfies EstadoAccion;
+
+      // Punto 5: el delta viene de una cuenta hecha contra otro número.
+      if (stockEsperado !== undefined && producto.stock !== stockEsperado) {
+        throw new Error(CONFLICTO);
+      }
 
       const validacion = validarAjusteStock(producto, delta);
       if (!validacion.ok) return { error: validacion.error } satisfies EstadoAccion;
@@ -420,7 +498,8 @@ async function moverStockFisico(params: {
   } catch (error) {
     if (error instanceof Error && error.message === CONFLICTO) {
       return {
-        error: "Otra persona movió el stock de este producto hace un instante. Volvé a mirar el número y reintentá.",
+        error:
+          "El stock de este producto cambió desde el número que tenías a la vista: alguien registró un movimiento en el medio. Cerrá, mirá el stock actualizado y volvé a cargarlo.",
       };
     }
     throw error;
@@ -444,7 +523,7 @@ export async function registrarIngresoStock(params: {
   if (!Number.isInteger(cantidad) || cantidad <= 0) {
     return { error: "La cantidad que ingresa tiene que ser un número entero mayor a cero." };
   }
-  if (cantidad > 999_999) return { error: "La cantidad es demasiado alta." };
+  if (cantidad > MAX_UNIDADES) return { error: "La cantidad es demasiado alta." };
 
   const motivo = params.motivo?.trim().slice(0, 500) || null;
 
@@ -463,15 +542,25 @@ export async function registrarIngresoStock(params: {
 /**
  * Corrección del stock físico: conteo, rotura, unidad prestada, error de carga.
  *
- * Acepta el número FINAL (`nuevoStock`, lo natural después de contar el
- * estante) o la diferencia (`delta`, lo natural cuando se rompió una unidad).
+ * Dos formas de expresarlo, y NO son intercambiables:
+ *
+ *   - `nuevoStock` + `stockVisto` — el conteo del estante. `stockVisto` es el
+ *     número que la pantalla le mostraba al operario cuando contó: es la base
+ *     del delta Y la condición que el UPDATE va a exigir (`stockEsperado`). Que
+ *     los dos salgan del MISMO valor es lo que hace que "conté 7" termine en 7 o
+ *     en un error, nunca en un 4 silencioso porque alguien movió el stock entre
+ *     medio (ver punto 5 de `moverStockFisico`). El servidor NO vuelve a leer
+ *     para calcular el delta: eso reabriría la ventana que este parámetro cierra.
+ *   - `delta` — la diferencia suelta ("se rompió una"). Es relativa por
+ *     definición y se aplica sobre lo que haya, sin `stockEsperado`.
+ *
  * El motivo es OBLIGATORIO: un ajuste sin explicación es un agujero en el
  * inventario que nadie puede auditar después.
  */
 export async function ajustarStock(
   params: { productoId: string; motivo: string } & (
-    | { nuevoStock: number; delta?: never }
-    | { delta: number; nuevoStock?: never }
+    | { nuevoStock: number; stockVisto: number; delta?: never }
+    | { delta: number; nuevoStock?: never; stockVisto?: never }
   ),
 ): Promise<EstadoAccion> {
   const actor = await requireCapacidad("puede_instalar");
@@ -484,6 +573,7 @@ export async function ajustarStock(
   if (!UUID_RE.test(params.productoId)) return { error: "Producto inválido." };
 
   let delta: number;
+  let stockEsperado: number | undefined;
 
   if (params.delta !== undefined) {
     delta = Number(params.delta);
@@ -491,29 +581,16 @@ export async function ajustarStock(
       return { error: "La diferencia tiene que ser un número entero de unidades." };
     }
   } else {
-    const nuevoStock = Number(params.nuevoStock);
-    if (!Number.isInteger(nuevoStock) || nuevoStock < 0) {
-      return { error: "El stock contado tiene que ser un número entero de cero para arriba." };
-    }
-    if (nuevoStock > 999_999) return { error: "La cantidad es demasiado alta." };
-
-    // El delta se calcula contra el stock ACTUAL, y `moverStockFisico` vuelve a
-    // leer y a exigir ese mismo valor en el UPDATE: si el stock cambió en el
-    // medio, la operación aborta en vez de aplicar un delta calculado sobre un
-    // número viejo (que dejaría el stock final distinto del contado).
-    const actual = await prisma.producto.findUnique({
-      where: { id: params.productoId },
-      select: { stock: true },
-    });
-    if (!actual) return { error: "El producto ya no existe." };
-
-    delta = nuevoStock - actual.stock;
-    if (delta === 0) {
+    const conteo = resolverConteoStock(Number(params.stockVisto), Number(params.nuevoStock));
+    if (conteo.tipo === "INVALIDO") return { error: conteo.error };
+    if (conteo.tipo === "SIN_CAMBIO") {
       return { ok: true, mensaje: "El stock contado es el que ya estaba cargado: no se registró ningún movimiento." };
     }
+    delta = conteo.delta;
+    stockEsperado = Number(params.stockVisto);
   }
 
-  if (Math.abs(delta) > 999_999) return { error: "La cantidad es demasiado alta." };
+  if (Math.abs(delta) > MAX_UNIDADES) return { error: "La cantidad es demasiado alta." };
 
   return moverStockFisico({
     actor,
@@ -522,6 +599,7 @@ export async function ajustarStock(
     tipo: "AJUSTE",
     motivo: motivo.slice(0, 500),
     accionAudit: "STOCK_AJUSTE",
+    stockEsperado,
   });
 }
 

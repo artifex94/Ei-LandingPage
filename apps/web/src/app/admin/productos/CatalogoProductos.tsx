@@ -1,7 +1,7 @@
 "use client";
 
-import { useActionState, useEffect, useMemo, useState } from "react";
-import { CheckCircle2, CircleSlash, PackageSearch, Plus } from "lucide-react";
+import { useActionState, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CheckCircle2, CircleSlash, PackageSearch, Plus, X } from "lucide-react";
 import { DataTable, type Column } from "@/components/ui/DataTable";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { Badge } from "@/components/ui/Badge";
@@ -27,13 +27,50 @@ import {
   getKardexProducto,
   registrarIngresoStock,
 } from "@/lib/actions/productos";
-import { CamposProducto, FlagCheckbox } from "./ProductoFormFields";
+import { CamposProducto, FlagCheckbox, type ValoresProducto } from "./ProductoFormFields";
 import type { MovimientoFila, ProductoFila } from "./tipos";
 
 const btn =
   "inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold min-h-[44px] transition-colors";
 
-type EstadoAccion = { ok?: boolean; error?: string; mensaje?: string };
+type EstadoAccion = {
+  ok?: boolean;
+  error?: string;
+  mensaje?: string;
+  /** Eco de lo tipeado cuando la acción falla. Ver `EstadoAccion` en src/lib/actions/productos.ts. */
+  valores?: Record<string, string>;
+};
+
+/** Ficha guardada → valores del formulario (todo string, como el DOM). */
+function valoresDeProducto(p: ProductoFila): ValoresProducto {
+  return {
+    nombre: p.nombre,
+    descripcion: p.descripcion ?? "",
+    categoria: p.categoria,
+    precioVenta: String(p.precioVenta),
+    costoReferencia: p.costoReferencia === null ? "" : String(p.costoReferencia),
+    stockMinimo: String(p.stockMinimo),
+    imagenUrl: p.imagenUrl ?? "",
+    requiereInstalacion: p.requiereInstalacion,
+  };
+}
+
+/**
+ * Eco del intento fallido → valores del formulario. Los checkboxes llegan como
+ * "on" o directamente no llegan, igual que en el FormData.
+ */
+function valoresDelEco(eco: Record<string, string>): ValoresProducto {
+  return {
+    nombre: eco.nombre,
+    descripcion: eco.descripcion,
+    categoria: eco.categoria,
+    precioVenta: eco.precio_venta,
+    costoReferencia: eco.costo_referencia,
+    stockMinimo: eco.stock_minimo,
+    imagenUrl: eco.imagen_url,
+    requiereInstalacion: eco.requiere_instalacion === "on",
+  };
+}
 
 type Dialogo =
   | { tipo: "nuevo" }
@@ -80,23 +117,49 @@ function Numero({ valor, tono }: { valor: number; tono?: string }) {
 
 // ── Mensajes de formulario ──────────────────────────────────────────────────
 
+/**
+ * Error de una acción, dentro del formulario.
+ *
+ * Se trae solo a la vista: el mensaje se pinta ARRIBA del form y el alta entra
+ * en un modal con scroll propio. Sin esto, quien manda desde el celular con el
+ * pulgar abajo de todo no ve nada cambiar y vuelve a apretar.
+ *
+ * El éxito NO se muestra acá: el diálogo se cierra y el aviso queda en la
+ * pantalla de atrás, junto a la tabla ya actualizada (ver `cerrarConExito`).
+ */
 function MensajeAccion({ estado }: { estado: EstadoAccion | null }) {
-  if (!estado) return null;
-  if (estado.error) {
-    return (
-      <p role="alert" className="rounded-lg border border-red-800/60 bg-red-950/40 px-3 py-2 text-sm text-red-200">
-        {estado.error}
-      </p>
-    );
-  }
-  if (estado.ok && estado.mensaje) {
-    return (
-      <p role="status" className="rounded-lg border border-emerald-800/60 bg-emerald-950/30 px-3 py-2 text-sm text-emerald-200">
-        {estado.mensaje}
-      </p>
-    );
-  }
-  return null;
+  const ref = useRef<HTMLParagraphElement>(null);
+
+  useEffect(() => {
+    if (!estado?.error) return;
+    ref.current?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    ref.current?.focus?.();
+  }, [estado]);
+
+  if (!estado?.error) return null;
+  return (
+    <p
+      ref={ref}
+      role="alert"
+      tabIndex={-1}
+      className="rounded-lg border border-red-800/60 bg-red-950/40 px-3 py-2 text-sm text-red-200 outline-none"
+    >
+      {estado.error}
+    </p>
+  );
+}
+
+/**
+ * Cierra el diálogo cuando la acción salió bien y le pasa el mensaje a la
+ * pantalla de atrás. Vive acá y no en cada diálogo para que ninguno se olvide:
+ * un modal que queda abierto después de guardar muestra los números viejos que
+ * capturó al abrirse, contradice a su propio mensaje de éxito y empuja a
+ * reenviar — que en un ingreso de stock suma la mercadería dos veces.
+ */
+function useCerrarAlGuardar(estado: EstadoAccion | null, onExito: (mensaje: string) => void) {
+  useEffect(() => {
+    if (estado?.ok) onExito(estado.mensaje ?? "Listo.");
+  }, [estado, onExito]);
 }
 
 function BotonEnviar({ pendiente, children }: { pendiente: boolean; children: string }) {
@@ -117,6 +180,19 @@ export function CatalogoProductos({ productos }: { productos: ProductoFila[] }) 
   const [dialogo, setDialogo] = useState<Dialogo>(null);
   const [categoria, setCategoria] = useState<string>(TODAS);
   const [soloFaltante, setSoloFaltante] = useState(false);
+  const [aviso, setAviso] = useState<string | null>(null);
+
+  // Estable: los diálogos la pasan a un efecto y una identidad nueva por render
+  // lo dispararía de nuevo.
+  const cerrarConExito = useCallback((mensaje: string) => {
+    setAviso(mensaje);
+    setDialogo(null);
+  }, []);
+
+  const abrir = (d: Dialogo) => {
+    setAviso(null);
+    setDialogo(d);
+  };
 
   /**
    * "Con faltante" = el producto SE VENDE y su nivel no es NORMAL (se quedó sin
@@ -143,28 +219,28 @@ export function CatalogoProductos({ productos }: { productos: ProductoFila[] }) 
     <div className={cn("flex flex-wrap gap-1.5", ancho === "fila" ? "justify-end" : "")}>
       <button
         type="button"
-        onClick={() => setDialogo({ tipo: "ingreso", producto: p })}
+        onClick={() => abrir({ tipo: "ingreso", producto: p })}
         className={cn(btn, ancho === "card" && "flex-1", "bg-emerald-900/50 text-emerald-200 hover:bg-emerald-900/80")}
       >
         Ingreso<span className="sr-only"> de stock de {p.nombre}</span>
       </button>
       <button
         type="button"
-        onClick={() => setDialogo({ tipo: "ajuste", producto: p })}
+        onClick={() => abrir({ tipo: "ajuste", producto: p })}
         className={cn(btn, ancho === "card" && "flex-1", "bg-amber-900/50 text-amber-200 hover:bg-amber-900/80")}
       >
         Ajustar<span className="sr-only"> el stock de {p.nombre}</span>
       </button>
       <button
         type="button"
-        onClick={() => setDialogo({ tipo: "kardex", producto: p })}
+        onClick={() => abrir({ tipo: "kardex", producto: p })}
         className={cn(btn, ancho === "card" && "flex-1", "bg-slate-700 text-slate-200 hover:bg-slate-600")}
       >
         Kardex<span className="sr-only"> de {p.nombre}</span>
       </button>
       <button
         type="button"
-        onClick={() => setDialogo({ tipo: "editar", producto: p })}
+        onClick={() => abrir({ tipo: "editar", producto: p })}
         className={cn(btn, ancho === "card" && "flex-1", "bg-slate-700 text-slate-200 hover:bg-slate-600")}
       >
         Editar<span className="sr-only"> {p.nombre}</span>
@@ -254,13 +330,35 @@ export function CatalogoProductos({ productos }: { productos: ProductoFila[] }) 
 
         <button
           type="button"
-          onClick={() => setDialogo({ tipo: "nuevo" })}
+          onClick={() => abrir({ tipo: "nuevo" })}
           className={cn(btn, "bg-orange-500 text-slate-900 hover:bg-orange-400")}
         >
           <Plus className="h-4 w-4" aria-hidden="true" />
           Nuevo producto
         </button>
       </div>
+
+      {/*
+        El aviso de éxito vive ACÁ y no adentro del diálogo: al cerrarse el modal
+        queda a la vista junto a la tabla ya revalidada, así el mensaje y los
+        números que se leen abajo cuentan la misma historia.
+      */}
+      {aviso && (
+        <div
+          role="status"
+          className="flex items-start gap-3 rounded-lg border border-emerald-800/60 bg-emerald-950/30 px-3 py-2 text-sm text-emerald-200"
+        >
+          <p className="min-w-0 flex-1">{aviso}</p>
+          <button
+            type="button"
+            onClick={() => setAviso(null)}
+            className="-m-2 flex h-11 w-11 flex-shrink-0 items-center justify-center rounded-lg text-emerald-300 hover:bg-emerald-900/40"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+            <span className="sr-only">Cerrar el aviso</span>
+          </button>
+        </div>
+      )}
 
       <p className="text-sm text-slate-400" role="status">
         {filtrados.length} de {productos.length} producto{productos.length === 1 ? "" : "s"}.
@@ -277,7 +375,7 @@ export function CatalogoProductos({ productos }: { productos: ProductoFila[] }) 
               icon={PackageSearch}
               title="La tienda está vacía"
               description="Cargá el primer producto para poder ofrecerlo a los clientes."
-              action={{ label: "Nuevo producto", onClick: () => setDialogo({ tipo: "nuevo" }) }}
+              action={{ label: "Nuevo producto", onClick: () => abrir({ tipo: "nuevo" }) }}
             />
           ) : (
             <EmptyState
@@ -335,15 +433,29 @@ export function CatalogoProductos({ productos }: { productos: ProductoFila[] }) 
         )}
       />
 
-      {dialogo?.tipo === "nuevo" && <DialogoNuevo onClose={() => setDialogo(null)} />}
+      {dialogo?.tipo === "nuevo" && (
+        <DialogoNuevo onClose={() => setDialogo(null)} onExito={cerrarConExito} />
+      )}
       {dialogo?.tipo === "editar" && (
-        <DialogoEditar producto={dialogo.producto} onClose={() => setDialogo(null)} />
+        <DialogoEditar
+          producto={dialogo.producto}
+          onClose={() => setDialogo(null)}
+          onExito={cerrarConExito}
+        />
       )}
       {dialogo?.tipo === "ingreso" && (
-        <DialogoIngreso producto={dialogo.producto} onClose={() => setDialogo(null)} />
+        <DialogoIngreso
+          producto={dialogo.producto}
+          onClose={() => setDialogo(null)}
+          onExito={cerrarConExito}
+        />
       )}
       {dialogo?.tipo === "ajuste" && (
-        <DialogoAjuste producto={dialogo.producto} onClose={() => setDialogo(null)} />
+        <DialogoAjuste
+          producto={dialogo.producto}
+          onClose={() => setDialogo(null)}
+          onExito={cerrarConExito}
+        />
       )}
       {dialogo?.tipo === "kardex" && (
         <DialogoKardex producto={dialogo.producto} onClose={() => setDialogo(null)} />
@@ -354,8 +466,23 @@ export function CatalogoProductos({ productos }: { productos: ProductoFila[] }) 
 
 // ── Alta ────────────────────────────────────────────────────────────────────
 
-function DialogoNuevo({ onClose }: { onClose: () => void }) {
-  const [estado, accion, pendiente] = useActionState(crearProducto, null);
+function DialogoNuevo({
+  onClose,
+  onExito,
+}: {
+  onClose: () => void;
+  onExito: (mensaje: string) => void;
+}) {
+  // El tipo se fija acá porque `accionAdmin` ensancha el retorno con su propio
+  // `{ error }` de "sin permisos", que no trae el resto del contrato.
+  const [estado, accion, pendiente] = useActionState<EstadoAccion | null, FormData>(
+    crearProducto,
+    null,
+  );
+  useCerrarAlGuardar(estado, onExito);
+
+  // Si la acción falló, los campos se repueblan con lo que había tipeado.
+  const eco = estado?.valores;
 
   return (
     <Modal
@@ -371,7 +498,15 @@ function DialogoNuevo({ onClose }: { onClose: () => void }) {
         <div className="grid gap-4 sm:grid-cols-2">
           <FormField label="SKU" required hint="MAYÚSCULAS, números y guiones. No se edita después.">
             {(field) => (
-              <Input {...field} name="sku" required maxLength={30} placeholder="SENS-PIR-01" className="font-mono" />
+              <Input
+                {...field}
+                name="sku"
+                required
+                maxLength={30}
+                placeholder="SENS-PIR-01"
+                className="font-mono"
+                defaultValue={eco?.sku ?? ""}
+              />
             )}
           </FormField>
 
@@ -380,12 +515,20 @@ function DialogoNuevo({ onClose }: { onClose: () => void }) {
             hint="Lo que ya hay en el depósito. Queda registrado como ingreso en el kardex."
           >
             {(field) => (
-              <Input {...field} name="stock_inicial" type="number" min={0} max={999999} step={1} defaultValue={0} />
+              <Input
+                {...field}
+                name="stock_inicial"
+                type="number"
+                min={0}
+                max={999999}
+                step={1}
+                defaultValue={eco?.stock_inicial ?? "0"}
+              />
             )}
           </FormField>
         </div>
 
-        <CamposProducto valores={{ requiereInstalacion: true }} />
+        <CamposProducto valores={eco ? valoresDelEco(eco) : { requiereInstalacion: true }} />
 
         <BotonEnviar pendiente={pendiente}>Crear producto</BotonEnviar>
       </form>
@@ -395,8 +538,22 @@ function DialogoNuevo({ onClose }: { onClose: () => void }) {
 
 // ── Edición ─────────────────────────────────────────────────────────────────
 
-function DialogoEditar({ producto, onClose }: { producto: ProductoFila; onClose: () => void }) {
-  const [estado, accion, pendiente] = useActionState(actualizarProducto, null);
+function DialogoEditar({
+  producto,
+  onClose,
+  onExito,
+}: {
+  producto: ProductoFila;
+  onClose: () => void;
+  onExito: (mensaje: string) => void;
+}) {
+  const [estado, accion, pendiente] = useActionState<EstadoAccion | null, FormData>(
+    actualizarProducto,
+    null,
+  );
+  useCerrarAlGuardar(estado, onExito);
+
+  const eco = estado?.valores;
 
   return (
     <Modal
@@ -410,24 +567,13 @@ function DialogoEditar({ producto, onClose }: { producto: ProductoFila; onClose:
         <input type="hidden" name="id" value={producto.id} />
         <MensajeAccion estado={estado} />
 
-        <CamposProducto
-          valores={{
-            nombre: producto.nombre,
-            descripcion: producto.descripcion,
-            categoria: producto.categoria,
-            precioVenta: producto.precioVenta,
-            costoReferencia: producto.costoReferencia,
-            stockMinimo: producto.stockMinimo,
-            imagenUrl: producto.imagenUrl,
-            requiereInstalacion: producto.requiereInstalacion,
-          }}
-        />
+        <CamposProducto valores={eco ? valoresDelEco(eco) : valoresDeProducto(producto)} />
 
         <FlagCheckbox
           name="activo"
           label="Se sigue vendiendo"
           ayuda="Desmarcado: sale de la tienda. El stock que quede en el depósito no se toca."
-          defaultChecked={producto.activo}
+          defaultChecked={eco ? eco.activo === "on" : producto.activo}
         />
 
         <BotonEnviar pendiente={pendiente}>Guardar cambios</BotonEnviar>
@@ -438,26 +584,39 @@ function DialogoEditar({ producto, onClose }: { producto: ProductoFila; onClose:
 
 // ── Ingreso de stock ────────────────────────────────────────────────────────
 
+/**
+ * Los rótulos van en `text-slate-400` y no en el `text-slate-500` de las tarjetas
+ * del listado: acá el fondo es el `bg-slate-800` del modal, donde slate-500 da
+ * ~3.1:1 y no llega al 4.5:1 que WCAG 2.2 AA (1.4.3) pide para texto de 12px.
+ */
 function ResumenStock({ producto }: { producto: ProductoFila }) {
   return (
     <dl className="grid grid-cols-3 gap-2 rounded-lg border border-slate-700 bg-slate-900/50 px-3 py-2.5 text-xs">
       <div>
-        <dt className="text-slate-500">En el depósito</dt>
+        <dt className="text-slate-400">En el depósito</dt>
         <dd className="font-mono tabular-nums text-white">{producto.stock}</dd>
       </div>
       <div>
-        <dt className="text-slate-500">Reservado</dt>
+        <dt className="text-slate-400">Reservado</dt>
         <dd className="font-mono tabular-nums text-sky-300">{producto.stockReservado}</dd>
       </div>
       <div>
-        <dt className="text-slate-500">Disponible</dt>
+        <dt className="text-slate-400">Disponible</dt>
         <dd className="font-mono tabular-nums text-white">{producto.disponible}</dd>
       </div>
     </dl>
   );
 }
 
-function DialogoIngreso({ producto, onClose }: { producto: ProductoFila; onClose: () => void }) {
+function DialogoIngreso({
+  producto,
+  onClose,
+  onExito,
+}: {
+  producto: ProductoFila;
+  onClose: () => void;
+  onExito: (mensaje: string) => void;
+}) {
   const [estado, accion, pendiente] = useActionState(
     async (_prev: EstadoAccion | null, formData: FormData): Promise<EstadoAccion> =>
       registrarIngresoStock({
@@ -467,6 +626,7 @@ function DialogoIngreso({ producto, onClose }: { producto: ProductoFila; onClose
       }),
     null,
   );
+  useCerrarAlGuardar(estado, onExito);
 
   return (
     <Modal
@@ -499,16 +659,29 @@ function DialogoIngreso({ producto, onClose }: { producto: ProductoFila; onClose
 
 // ── Ajuste de stock ─────────────────────────────────────────────────────────
 
-function DialogoAjuste({ producto, onClose }: { producto: ProductoFila; onClose: () => void }) {
+function DialogoAjuste({
+  producto,
+  onClose,
+  onExito,
+}: {
+  producto: ProductoFila;
+  onClose: () => void;
+  onExito: (mensaje: string) => void;
+}) {
   const [estado, accion, pendiente] = useActionState(
     async (_prev: EstadoAccion | null, formData: FormData): Promise<EstadoAccion> =>
       ajustarStock({
         productoId: producto.id,
         nuevoStock: Number(formData.get("nuevo_stock")),
+        // El número que este diálogo tiene A LA VISTA. Es la base del delta y la
+        // condición que el UPDATE va a exigir: si el stock ya no vale esto, el
+        // ajuste aborta en vez de restar la diferencia sobre otro número.
+        stockVisto: producto.stock,
         motivo: String(formData.get("motivo") ?? ""),
       }),
     null,
   );
+  useCerrarAlGuardar(estado, onExito);
 
   return (
     <Modal
@@ -635,7 +808,7 @@ function DialogoKardex({ producto, onClose }: { producto: ProductoFila; onClose:
       cell: (m) => (
         <span className="font-mono tabular-nums text-white">
           {m.stockDespues}
-          <span className="ml-1 font-sans text-xs text-slate-500">(venía de {m.stockAntes})</span>
+          <span className="ml-1 font-sans text-xs text-slate-400">(venía de {m.stockAntes})</span>
         </span>
       ),
     },
@@ -692,7 +865,9 @@ function DialogoKardex({ producto, onClose }: { producto: ProductoFila; onClose:
                 {m.stockAntes})
               </p>
               {m.motivo && <p className="mt-1 text-xs text-slate-400">{m.motivo}</p>}
-              <p className="mt-1 text-xs text-slate-500">
+              {/* Quién y cuándo es el dato de auditoría del kardex, y ésta es la
+                  única vista en celular: va al mismo slate-400 que el motivo. */}
+              <p className="mt-1 text-xs text-slate-400">
                 {fechaHora(m.creadoEl)} · {m.registradoPor}
               </p>
             </Card>
@@ -700,7 +875,9 @@ function DialogoKardex({ producto, onClose }: { producto: ProductoFila; onClose:
         />
       )}
 
-      <p className="mt-4 text-xs text-slate-500">
+      {/* Es el texto que desambigua el color del triple canal: no puede ser el
+          menos legible del modal. */}
+      <p className="mt-4 text-xs text-slate-400">
         Referencia de niveles: {NIVEL_STOCK.SIN_STOCK.label} = sin unidades libres · {NIVEL_STOCK.BAJO.label} = llegó al
         mínimo · {NIVEL_STOCK.NORMAL.label} = con margen.
       </p>
