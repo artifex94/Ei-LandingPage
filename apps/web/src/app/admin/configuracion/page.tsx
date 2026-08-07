@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import { prisma } from "@/lib/prisma/client";
 import { ConfiguracionForm } from "@/components/admin/configuracion/ConfiguracionForm";
 import { ParametrosNegocioForm, type ParametroDisplay } from "@/components/admin/configuracion/ParametrosNegocioForm";
-import { TARIFA_FALLBACK_PESOS } from "@/lib/constants/billing";
+import { tarifaEstandarVigente } from "@/lib/servicios/catalogo";
 import { CATALOGO_PARAMETROS } from "@/lib/parametros";
 import { TutorialContextual } from "@/components/admin/TutorialContextual";
 
@@ -28,8 +28,12 @@ const TUTORIAL_CONFIGURACION = [
 export const metadata: Metadata = { title: "Configuración" };
 
 export default async function ConfiguracionPage() {
-  const [ultimaTarifa, filasParametros] = await Promise.all([
-    prisma.tarifaHistorico.findFirst({ orderBy: { vigente_desde: "desc" } }),
+  // La tarifa que se muestra es la EFECTIVA (la misma que usa el cierre
+  // mensual), no la última fila de `tarifas_historico`: desde que el catálogo
+  // tiene precio de ABONO_BASE las dos pueden diferir y la pantalla no puede
+  // mostrar un número distinto al que se cobra.
+  const [tarifaVigente, filasParametros] = await Promise.all([
+    tarifaEstandarVigente(new Date()),
     prisma.parametroNegocio.findMany(),
   ]);
 
@@ -58,7 +62,7 @@ export default async function ConfiguracionPage() {
         </p>
       </div>
 
-      <ConfiguracionForm tarifaActual={ultimaTarifa ? Number(ultimaTarifa.monto) : TARIFA_FALLBACK_PESOS} />
+      <ConfiguracionForm tarifaActual={tarifaVigente} />
 
       <ParametrosNegocioForm parametros={parametros} />
 

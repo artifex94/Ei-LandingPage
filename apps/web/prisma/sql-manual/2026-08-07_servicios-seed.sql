@@ -16,9 +16,10 @@
 -- esté vacía, el importe de cada cuenta lo sigue calculando el camino legacy.
 --
 -- ⚠ OJO CON LA FECHA DEL PRECIO — leer antes de aplicar ⚠
--- `tarifaEstandarVigente` (src/lib/servicios/catalogo.ts) consulta primero el
--- precio de ABONO_BASE y recién después `tarifas_historico`. O sea: desde el
--- día en que rija el precio de ABONO_BASE, las cuentas con `costo_mensual`
+-- `tarifaEstandarVigente` (src/lib/servicios/catalogo.ts) resuelve la tarifa
+-- estándar entre DOS fuentes —el escalón de ABONO_BASE de acá y la última
+-- `tarifas_historico`— y gana la que empezó a regir MÁS TARDE. O sea: desde el
+-- día en que rija el escalón de ABONO_BASE, las cuentas con `costo_mensual`
 -- NULL pasan a pagar ESE monto en vez de la tarifa estándar de hoy. Es un
 -- cambio de precio real, no un detalle técnico.
 -- Por eso el escalón inicial arranca el 2026-09-01 (primer día del ciclo
@@ -26,6 +27,14 @@
 -- abono nuevo entra en el cierre mensual del 1/9. Cambiá `PRECIO_DESDE` abajo
 -- si querés otra fecha; ponerle una pasada no reescribe pagos ya creados, pero
 -- sí afecta a los borradores de factura que se generen para ese período.
+--
+-- El panel de /admin/configuracion NO se muere con este seed: cada vez que se
+-- edita la tarifa se escribe la fila de `tarifas_historico` Y el escalón de hoy
+-- de ABONO_BASE (ver `actualizarTarifa` en src/lib/actions/configuracion.ts),
+-- y como manda el escalón más reciente, una edición posterior a este seed
+-- vuelve a mover el importe del cierre siguiente. Lo que sí conviene saber: una
+-- edición hecha ANTES del 1/9 queda pisada por el escalón del 1/9 de acá abajo,
+-- que es una suba PROGRAMADA.
 -- ─────────────────────────────────────────────────────────────────────────────
 
 -- ── 1) Catálogo ──────────────────────────────────────────────────────────────
@@ -121,6 +130,11 @@ ON CONFLICT ("servicio_id", "vigente_desde") DO NOTHING;
 -- La tarifa estándar histórica ERA el abono base, así que su historial pasa a
 -- ser el historial de precios de ABONO_BASE. Sirve para reconstruir cuánto
 -- valía el abono en cualquier mes pasado sin depender de `tarifas_historico`.
+--
+-- Copiar el historial con fechas PASADAS no desconecta el panel de tarifas
+-- porque la regla es "manda el escalón más reciente", no "manda el catálogo":
+-- lo copiado empata con lo que ya decía `tarifas_historico` (mismo monto,
+-- misma fecha) y cualquier edición futura del admin le gana por fecha.
 --
 -- `tarifas_historico.vigente_desde` es TIMESTAMP y `servicio_precios` guarda
 -- DATE: el DISTINCT ON se queda con la tarifa MÁS NUEVA de cada día para que
