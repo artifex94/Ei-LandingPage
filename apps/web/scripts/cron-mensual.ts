@@ -30,6 +30,7 @@ async function main() {
   console.log(`   Sin teléfono:         ${r.sinTelefono}`);
   console.log(`   Sin deuda vencida:    ${r.sinDeudaVencida}`);
   console.log(`   Errores de envío:     ${r.erroresEnvio}`);
+  console.log(`   Envíos sin confirmar: ${r.enviosSinConfirmar}`);
   console.log(
     `   Cola suspensión:      ${r.candidatosSuspensionCreados} nuevos, ` +
       `${r.candidatosSuspensionActualizados} actualizados, ${r.candidatosSuspensionCerradosPago} cerrados por pago`,

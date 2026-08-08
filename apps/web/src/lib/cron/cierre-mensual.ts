@@ -3,7 +3,7 @@ import { enviarWhatsApp, enviarWhatsAppTemplate } from "@/lib/twilio";
 import { prepararBorradoresFactura } from "@/lib/facturacion/preparar-borradores";
 import { DIAS_SUSPENSION } from "@/lib/constants/billing";
 import { calcDPD } from "@/lib/billing-state";
-import { filtroPagoVencido, type Periodo } from "@/lib/deuda-vencida";
+import { filtroPagoCobrable, filtroPagoVencido, type Periodo } from "@/lib/deuda-vencida";
 import { prepararAvisoMorosidad } from "@/lib/aviso-morosidad";
 import {
   conceptosDeCuenta,
@@ -67,7 +67,14 @@ export interface ResumenCierreMensual {
   sinTelefono: number;
   /** Descartados en memoria por no tener deuda vencida con monto > 0 (ver `prepararAvisoMorosidad`). */
   sinDeudaVencida: number;
+  /** Twilio respondió que no, o falló el registro del intento. Se reintentan en la próxima corrida. */
   erroresEnvio: number;
+  /**
+   * El `fetch` a Twilio reventó: el intento quedó registrado como PENDIENTE y
+   * NO se reintenta este mes. Si este número no es 0, alguien tiene que mirar
+   * el historial de notificaciones y decidir a mano.
+   */
+  enviosSinConfirmar: number;
   candidatosSuspensionCreados: number;
   candidatosSuspensionActualizados: number;
   candidatosSuspensionCerradosPago: number;
@@ -217,14 +224,24 @@ export async function ejecutarCierreMensual(
     },
   });
 
-  // Clientes que YA recibieron el aviso AUTOMÁTICO este mes (solo ENVIADA; los FALLIDA se
-  // reintentan). Filtra por canal "whatsapp" (Twilio) para NO confundirse con los avisos
+  // Clientes a los que este mes YA se les intentó el aviso AUTOMÁTICO. Cuenta
+  // ENVIADA (llegó) y también PENDIENTE (se registró el intento y el envío
+  // quedó sin confirmar: el fetch a Twilio reventó y no sabemos si el mensaje
+  // salió). Solo los FALLIDA —Twilio respondió que NO— se reintentan: ante la
+  // duda no se le manda dos veces el mismo aviso a un cliente real.
+  //
+  // Filtra por canal "whatsapp" (Twilio) para NO confundirse con los avisos
   // manuales del hub de mensajería (canal "WHATSAPP_WALINK"), que no deben suprimir el cron.
   const inicioMes = new Date(anio, mes - 1, 1);
   const yaNotificados = new Set(
     (
       await prisma.notificacionCliente.findMany({
-        where: { origen: "COBRANZA", canal: "whatsapp", estado: "ENVIADA", fecha_envio: { gte: inicioMes } },
+        where: {
+          origen: "COBRANZA",
+          canal: "whatsapp",
+          estado: { in: ["ENVIADA", "PENDIENTE"] },
+          fecha_envio: { gte: inicioMes },
+        },
         select: { perfil_id: true },
       })
     ).map((n) => n.perfil_id),
@@ -235,6 +252,7 @@ export async function ejecutarCierreMensual(
   let sinTelefono = 0;
   let sinDeudaVencida = 0;
   let erroresEnvio = 0;
+  let enviosSinConfirmar = 0;
 
   const morosidadTemplateSid = process.env.TWILIO_TEMPLATE_MOROSIDAD;
 
@@ -263,46 +281,84 @@ export async function ejecutarCierreMensual(
 
     if (yaNotificados.has(perfil.id)) { yaAvisados++; continue; }
 
-    const nombre = perfil.nombre.split(" ")[0];
-    let ok: boolean;
+    // Borde de error POR TITULAR: `enviarWhatsApp*` usa `fetch` pelado, así que
+    // un problema de red (DNS, TLS, timeout) RECHAZA en vez de devolver false.
+    // Sin este try/catch, el titular #40 de 100 abortaba `ejecutarCierreMensual`
+    // entero: los 60 morosos restantes se quedaban sin aviso, la cola de
+    // suspensión del paso 4 no se reconstruía y los borradores de factura del
+    // paso 5 no se creaban en todo el mes.
+    try {
+      const nombre = perfil.nombre.split(" ")[0];
 
-    if (morosidadTemplateSid) {
-      ok = await enviarWhatsAppTemplate(perfil.telefono, morosidadTemplateSid, {
-        "1": nombre,
-        "2": new Intl.NumberFormat("es-AR").format(aviso.totalImporte),
-        "3": aviso.mesesTexto,
+      // Se registra el intento ANTES de enviar. El par envío + registro no es
+      // atómico y no hay unique que lo garantice; en ese orden, el peor caso es
+      // una fila PENDIENTE sin mensaje (visible en el historial, recuperable a
+      // mano). Al revés —enviar y después registrar— el peor caso era un
+      // WhatsApp entregado SIN rastro, y la re-corrida documentada en el
+      // runbook le mandaba un segundo aviso de morosidad el mismo mes.
+      const notificacion = await prisma.notificacionCliente.create({
+        data: {
+          perfil_id: perfil.id,
+          origen: "COBRANZA",
+          canal: "whatsapp",
+          destino: perfil.telefono,
+          asunto: "Recordatorio de pago",
+          cuerpo_resumen: aviso.resumen,
+          estado: "PENDIENTE",
+          fecha_envio: new Date(),
+          ref_externa: `cobranza-${perfil.id}-${anio}-${mes}`,
+        },
+        select: { id: true },
       });
-    } else {
-      ok = await enviarWhatsApp(
-        perfil.telefono,
-        `Hola ${nombre}! Te recordamos que tenés pagos vencidos en Escobar Instalaciones:\n\n` +
-          aviso.lineas.join("\n") +
-          `\n\nPodés abonar desde tu portal o al WhatsApp si necesitás ayuda.`,
+
+      // ENVIADA = Twilio aceptó · FALLIDA = Twilio dijo que no (se reintenta) ·
+      // PENDIENTE = el fetch reventó y no sabemos si salió (NO se reintenta).
+      let estadoEnvio: "ENVIADA" | "FALLIDA" | "PENDIENTE";
+      try {
+        const ok = morosidadTemplateSid
+          ? await enviarWhatsAppTemplate(perfil.telefono, morosidadTemplateSid, {
+              "1": nombre,
+              "2": new Intl.NumberFormat("es-AR").format(aviso.totalImporte),
+              "3": aviso.mesesTexto,
+            })
+          : await enviarWhatsApp(
+              perfil.telefono,
+              `Hola ${nombre}! Te recordamos que tenés pagos vencidos en Escobar Instalaciones:\n\n` +
+                aviso.lineas.join("\n") +
+                `\n\nPodés abonar desde tu portal o al WhatsApp si necesitás ayuda.`,
+            );
+        estadoEnvio = ok ? "ENVIADA" : "FALLIDA";
+      } catch (err) {
+        estadoEnvio = "PENDIENTE";
+        console.warn(`[cierre-mensual] envío sin confirmar a ${perfil.id}:`, err);
+      }
+
+      await prisma.notificacionCliente.update({
+        where: { id: notificacion.id },
+        data: { estado: estadoEnvio },
+      });
+
+      if (estadoEnvio === "ENVIADA") notificados++;
+      else if (estadoEnvio === "FALLIDA") erroresEnvio++;
+      else enviosSinConfirmar++;
+
+      log(
+        estadoEnvio === "ENVIADA"
+          ? `   ✓ ${perfil.nombre}`
+          : estadoEnvio === "FALLIDA"
+            ? `   ✗ ${perfil.nombre} — fallo de envío`
+            : `   ? ${perfil.nombre} — envío sin confirmar (no se reintenta este mes)`,
       );
+    } catch (err) {
+      erroresEnvio++;
+      console.warn(`[cierre-mensual] no se pudo avisar a ${perfil.id}, se continúa:`, err);
+      log(`   ✗ ${perfil.nombre} — ${err instanceof Error ? err.message : String(err)}`);
     }
-
-    if (ok) notificados++; else erroresEnvio++;
-
-    // Registrar el envío: habilita la idempotencia + deja historial de notificaciones.
-    await prisma.notificacionCliente.create({
-      data: {
-        perfil_id: perfil.id,
-        origen: "COBRANZA",
-        canal: "whatsapp",
-        destino: perfil.telefono,
-        asunto: "Recordatorio de pago",
-        cuerpo_resumen: aviso.resumen,
-        estado: ok ? "ENVIADA" : "FALLIDA",
-        fecha_envio: new Date(),
-        ref_externa: `cobranza-${perfil.id}-${anio}-${mes}`,
-      },
-    });
-
-    log(ok ? `   ✓ ${perfil.nombre}` : `   ✗ ${perfil.nombre} — fallo de envío`);
   }
   log(
     `💬 Avisos de morosidad: ${notificados} enviados de ${perfilesConDeuda.length} titulares con deuda vencida ` +
-      `(ya avisados ${yaAvisados} | sin tel ${sinTelefono} | sin deuda vencida ${sinDeudaVencida} | errores ${erroresEnvio})`,
+      `(ya avisados ${yaAvisados} | sin tel ${sinTelefono} | sin deuda vencida ${sinDeudaVencida} | ` +
+      `errores ${erroresEnvio} | sin confirmar ${enviosSinConfirmar})`,
   );
 
   // ── 4. Cola "A suspender hoy" (CandidatoSuspension) ────────────────────────
@@ -325,18 +381,26 @@ export async function ejecutarCierreMensual(
   try {
     const diasSuspension = await getParam("DIAS_SUSPENSION", DIAS_SUSPENSION);
 
+    // MISMO criterio que el paso 3 (`deuda-vencida.ts`): período ya cerrado y
+    // monto > 0. Sin esto, la cuota que el paso 1 acababa de emitir hacía que
+    // `deudaTotal` fuera > 0 para CUALQUIER cuenta activa, y la rama
+    // `deudaTotal <= 0 → CERRAR_PAGO_RECIBIDO` de `decidirCandidatoSuspension`
+    // era inalcanzable: el candidato de un cliente que ya había pagado todo
+    // quedaba abierto para siempre en la cola "A suspender hoy" de /cobros.
+    const filtroCobrable = filtroPagoCobrable(periodo);
+
     const cuentasParaEvaluar = await prisma.cuenta.findMany({
       where: {
         estado: "ACTIVA",
         OR: [
-          { pagos: { some: { estado: { in: ["PENDIENTE", "VENCIDO"] } } } },
+          { pagos: { some: filtroCobrable } },
           { candidatos_suspension: { some: { resuelto_en: null } } },
         ],
       },
       select: {
         id: true,
         pagos: {
-          where: { estado: { in: ["PENDIENTE", "VENCIDO"] } },
+          where: filtroCobrable,
           select: { estado: true, mes: true, anio: true, importe: true },
         },
         candidatos_suspension: {
@@ -408,6 +472,7 @@ export async function ejecutarCierreMensual(
     sinTelefono,
     sinDeudaVencida,
     erroresEnvio,
+    enviosSinConfirmar,
     candidatosSuspensionCreados,
     candidatosSuspensionActualizados,
     candidatosSuspensionCerradosPago,
