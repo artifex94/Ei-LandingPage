@@ -18,7 +18,7 @@
 
 import { PrismaClient } from "../src/generated/prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
-import { filtroPagoVencido, periodoDe } from "../src/lib/deuda-vencida";
+import { filtroPagoCobrable, periodoDe } from "../src/lib/deuda-vencida";
 import { calcDPD } from "../src/lib/billing-state";
 
 const adapter = new PrismaPg({ connectionString: process.env.DATABASE_URL! });
@@ -48,9 +48,9 @@ async function main() {
   console.log(`\n💳 Cobranza progresiva — ${ahora.toLocaleDateString("es-AR")}`);
   console.log("─".repeat(50));
 
-  // Criterio de deuda: el compartido de `deuda-vencida.ts` (VENCIDO, o
-  // PENDIENTE de un período YA CERRADO), el mismo del cierre mensual y de las
-  // pantallas de tesorería/morosidad.
+  // Criterio de deuda: el compartido COMPLETO de `deuda-vencida.ts` — período
+  // ya cerrado (VENCIDO, o PENDIENTE de un mes anterior) Y monto > 0, el mismo
+  // del cierre mensual y de las pantallas de tesorería/morosidad.
   //
   // Antes acá se traían todos los PENDIENTE/VENCIDO sin filtrar el período y la
   // mora se medía desde el PRIMER día del mes del pago: la cuota que el cierre
@@ -58,9 +58,16 @@ async function main() {
   // "tenés un saldo pendiente" a clientes que estaban al día. La mora ahora sale
   // de `calcDPD`, que vence el ÚLTIMO día del mes del período — la MISMA regla
   // que el estado financiero del portal, el aging y la cola de suspensión.
+  //
+  // La mitad del MONTO importa tanto como la del período, porque este script es
+  // el único canal que suspende SOLO: una cuenta bonificada emite cuotas de $0
+  // que vencen igual, y sin este filtro sus siete meses de $0 daban +189 días de
+  // mora → auto-suspensión del monitoreo + un WhatsApp que decía "tenés un saldo
+  // pendiente de *$0*", sin que ese titular hubiera aparecido nunca en
+  // /admin/morosidad ni en el hub de tesorería (los dos filtran por monto).
   const pagosVencidos = await prisma.pago.findMany({
     where: {
-      ...filtroPagoVencido(periodoDe(ahora)),
+      ...filtroPagoCobrable(periodoDe(ahora)),
       cuenta: { estado: { not: "BAJA_DEFINITIVA" } },
     },
     include: {
@@ -94,9 +101,13 @@ async function main() {
     const telefono = perfil.telefono;
     const nombre = perfil.nombre.split(" ")[0];
 
-    if (maxMora < 5) continue; // sin acción
-
     const totalDeuda = pagos.reduce((s, p) => s + Number(p.importe), 0);
+
+    if (maxMora < 5) continue; // sin acción
+    // Red de contención: el `where` ya descarta los pagos de $0, pero este es el
+    // único canal que suspende el monitoreo sin que lo mire un humano. Ante la
+    // duda, no reclama y no suspende.
+    if (totalDeuda <= 0) continue;
 
     // +30 → suspender
     if (maxMora >= 30) {
