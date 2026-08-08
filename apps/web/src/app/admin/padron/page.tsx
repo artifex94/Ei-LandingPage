@@ -1,8 +1,9 @@
 import type { Metadata } from "next";
 import { requireAdmin } from "@/lib/auth/session";
-import { armarVista } from "@/lib/padron/vista";
+import { armarVista, propuestasDeEntrada, type EntradaVista } from "@/lib/padron/vista";
 import { etiquetaPeriodo } from "@/lib/padron/parseo-treinta";
 import { fechaAR, horaCortaAR } from "@/lib/fecha-ar";
+import { cargarInformeBrecha } from "@/lib/padron/brecha-datos";
 import { cargarContextoPadron } from "@/lib/padron/repositorio";
 import { cargarSaneamientoCostos } from "@/lib/padron/saneamiento";
 import { tarifaEstandarVigente } from "@/lib/servicios/catalogo";
@@ -29,6 +30,7 @@ export default async function PadronPage() {
       <VistaPadronPantalla
         importacion={null}
         vista={null}
+        brecha={null}
         huerfanos={[]}
         saneamiento={{ desalineaciones: [], resumen: { cuentas: 0, titulares: 0, riesgoMensual: 0 } }}
         tarifaEstandar={0}
@@ -44,16 +46,29 @@ export default async function PadronPage() {
     tarifaEstandarVigente(ahora),
   ]);
 
-  const vista = periodo
-    ? armarVista({
-        periodo,
-        filas,
-        titulares,
-        decisiones,
-        vinculos,
-        cuentasPorTitular: contexto.cuentasPorTitular,
-      })
+  const entrada: EntradaVista | null = periodo
+    ? { periodo, filas, titulares, decisiones, vinculos, cuentasPorTitular: contexto.cuentasPorTitular }
     : null;
+
+  // El cruce se corre UNA vez y se reparte: la vista lo usa para armar la cola y
+  // la brecha para explicar de dónde sale la diferencia. Con dos llamadas, el
+  // matcheo de 104 contactos contra 138 titulares se pagaría dos veces por carga.
+  const propuestas = entrada ? propuestasDeEntrada(entrada) : null;
+  const vista = entrada && propuestas ? armarVista(entrada, propuestas) : null;
+
+  // Todo lo que decide plata se resuelve al PRIMER día del período auditado,
+  // igual que en `ejecutarCierreMensual` y en `scripts/auditar-padron.ts`. `ahora`
+  // es otra cosa: decide si la proyección de SoftGuard todavía sirve como prueba.
+  const brecha =
+    periodo && propuestas
+      ? await cargarInformeBrecha({
+          perfiles,
+          titulares,
+          propuestas,
+          al: new Date(periodo.anio, periodo.mes - 1, 1),
+          ahora,
+        })
+      : null;
 
   return (
     <VistaPadronPantalla
@@ -66,6 +81,7 @@ export default async function PadronPage() {
         filas: importacion.filas_total,
       }}
       vista={vista}
+      brecha={brecha}
       huerfanos={huerfanos.map((h) => ({
         vinculoId: h.id,
         contacto: h.contacto,

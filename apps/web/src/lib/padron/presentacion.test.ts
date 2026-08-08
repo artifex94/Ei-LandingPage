@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   conSigno,
   cuentas,
+  detalleGrupoBrecha,
   distintivoConfianza,
   distintivoDecision,
   distintivoEstadoCuenta,
   distintivoFaltante,
+  distintivoFuerza,
   etiquetaCandidato,
   explicacionCandidatas,
   explicacionDiferencia,
@@ -15,9 +17,16 @@ import {
   motivoDeSenal,
   motivoFaltanteDudoso,
   pesos,
+  tituloGrupoBrecha,
+  veredictoSubfacturacion,
 } from "./presentacion";
+import type { ClaseBrecha, FuerzaEvidencia } from "./brecha";
 import type { ConfianzaFaltante, MotivoDudoso } from "./faltantes";
 import type { CandidatoTitular, ConfianzaMatch, EstadoDecision, SenalMatch } from "./tipos";
+
+const FUERZAS: FuerzaEvidencia[] = ["FUERTE", "MEDIA", "DEBIL"];
+
+const CLASES_BRECHA: ClaseBrecha[] = ["FACTURADAS", "RECLAMADAS", "SIN_RASTRO"];
 
 const ESTADOS_CUENTA = ["ACTIVA", "SUSPENDIDA_PAGO", "EN_MANTENIMIENTO", "BAJA_DEFINITIVA"];
 
@@ -213,6 +222,94 @@ describe("nada de jerga interna en pantalla", () => {
         expect(d.glosa).not.toContain(palabra);
       }
     }
+  });
+});
+
+describe("la brecha, dicha en pantalla", () => {
+  it("cada nivel de evidencia trae los tres canales y se distingue por los tres", () => {
+    const etiquetas = FUERZAS.map((f) => distintivoFuerza(f).etiqueta);
+    const iconos = FUERZAS.map((f) => distintivoFuerza(f).icono);
+    const variantes = FUERZAS.map((f) => distintivoFuerza(f).variante);
+
+    for (const fuerza of FUERZAS) {
+      const d = distintivoFuerza(fuerza);
+      expect(d.etiqueta.length).toBeGreaterThan(0);
+      expect(d.glosa.length).toBeGreaterThan(0);
+    }
+    expect(new Set(etiquetas).size).toBe(FUERZAS.length);
+    expect(new Set(iconos).size).toBe(FUERZAS.length);
+    expect(new Set(variantes).size).toBe(FUERZAS.length);
+  });
+
+  it("ningún nivel de evidencia afirma que la cuenta esté de baja", () => {
+    // La planilla es de DEUDAS: ni con las tres señales se puede afirmar una
+    // baja. Lo máximo que puede decir la etiqueta más alta es cuántas señales
+    // hay, y la glosa tiene que terminar en una llamada, no en una acción.
+    for (const fuerza of FUERZAS) {
+      const d = distintivoFuerza(fuerza);
+      for (const palabra of ["dar de baja", "está de baja", "no es cliente"]) {
+        expect(d.etiqueta.toLowerCase()).not.toContain(palabra);
+        expect(d.glosa.toLowerCase()).not.toContain(palabra);
+      }
+    }
+  });
+
+  it("los tres grupos tienen título y explicación propios, sin jerga", () => {
+    const titulos = CLASES_BRECHA.map(tituloGrupoBrecha);
+
+    for (const clase of CLASES_BRECHA) {
+      expect(tituloGrupoBrecha(clase).length).toBeGreaterThan(0);
+      expect(detalleGrupoBrecha(clase).length).toBeGreaterThan(0);
+      for (const palabra of [...JERGA, clase]) {
+        expect(tituloGrupoBrecha(clase)).not.toContain(palabra);
+        expect(detalleGrupoBrecha(clase)).not.toContain(palabra);
+      }
+    }
+    expect(new Set(titulos).size).toBe(CLASES_BRECHA.length);
+  });
+
+  it("el grupo sin rastro dice que es un techo, no una certeza", () => {
+    expect(detalleGrupoBrecha("SIN_RASTRO")).toContain("techo");
+    expect(detalleGrupoBrecha("SIN_RASTRO")).toContain("pagado");
+  });
+
+});
+
+describe("veredictoSubfacturacion", () => {
+  it("no afirma que se pierda plata si Treinta no factura más de lo que el portal cobra", () => {
+    // El cliente de 9 cuentas al que Treinta le factura 7 y el portal le cobra
+    // 8: suspender otra no deja ninguna cuota de Treinta sin cobrar.
+    const veredicto = veredictoSubfacturacion({
+      cuentasEnTreinta: 7,
+      cuentasCobradasDelTitular: 8,
+      treintaFacturaDeMas: 0,
+    });
+
+    expect(veredicto.alerta).toBe(false);
+    expect(`${veredicto.titulo} ${veredicto.detalle}`).not.toContain("seguro");
+    expect(veredicto.detalle).toContain("nunca cuáles");
+  });
+
+  it("sólo alerta cuando Treinta factura MÁS cuentas de las que el portal cobra", () => {
+    const veredicto = veredictoSubfacturacion({
+      cuentasEnTreinta: 3,
+      cuentasCobradasDelTitular: 1,
+      treintaFacturaDeMas: 2,
+    });
+
+    expect(veredicto.alerta).toBe(true);
+    expect(veredicto.titulo).toContain("2 cuentas");
+  });
+
+  it("el titular ausente sigue diciendo que la planilla es de deudas", () => {
+    const veredicto = veredictoSubfacturacion({
+      cuentasEnTreinta: 0,
+      cuentasCobradasDelTitular: 1,
+      treintaFacturaDeMas: 0,
+    });
+
+    expect(veredicto.alerta).toBe(false);
+    expect(veredicto.detalle).toContain("deudas");
   });
 });
 

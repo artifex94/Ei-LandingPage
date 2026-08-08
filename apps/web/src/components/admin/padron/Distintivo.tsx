@@ -2,9 +2,12 @@ import {
   AlertTriangle,
   CheckCheck,
   CircleCheck,
+  CircleDashed,
   CircleHelp,
   CircleSlash,
   MinusCircle,
+  OctagonAlert,
+  TriangleAlert,
   UserCheck,
   UserPlus,
 } from "lucide-react";
@@ -31,6 +34,12 @@ const ICONOS: Record<IconoEstado, LucideIcon> = {
   "sin-candidato": CircleSlash,
   alta: UserPlus,
   fuera: MinusCircle,
+  // Los tres niveles de evidencia de la brecha llevan íconos de FORMA distinta
+  // (octógono, triángulo, círculo) y no tres colores del mismo círculo: la forma
+  // se distingue sin ver el color y sin leer el texto.
+  "evidencia-fuerte": OctagonAlert,
+  "evidencia-media": TriangleAlert,
+  "evidencia-debil": CircleDashed,
 };
 
 export function Distintivo({ datos, titulo }: { datos: DatosDistintivo; titulo?: string }) {

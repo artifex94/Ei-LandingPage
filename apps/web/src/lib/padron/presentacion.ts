@@ -18,11 +18,23 @@
  */
 
 import type { BadgeVariant } from "@/components/ui/Badge";
+import type { ClaseBrecha, FuerzaEvidencia } from "./brecha";
 import type { ConfianzaFaltante, MotivoDudoso } from "./faltantes";
 import type { CandidatoTitular, ConfianzaMatch, EstadoDecision, SenalMatch } from "./tipos";
 
 /** Clave de ícono. La vista la mapea a un componente concreto. */
-export type IconoEstado = "resuelto" | "seguro" | "casi" | "revisar" | "flojo" | "sin-candidato" | "alta" | "fuera";
+export type IconoEstado =
+  | "resuelto"
+  | "seguro"
+  | "casi"
+  | "revisar"
+  | "flojo"
+  | "sin-candidato"
+  | "alta"
+  | "fuera"
+  | "evidencia-fuerte"
+  | "evidencia-media"
+  | "evidencia-debil";
 
 export interface Distintivo {
   /** Qué dice el rótulo. Es el canal que funciona sin ver colores ni íconos. */
@@ -270,6 +282,146 @@ export function lecturasCuentasDeMas(periodoLargo: string): { titulo: string; de
     },
   ];
 }
+
+// ── La brecha ────────────────────────────────────────────────────────────────
+
+/**
+ * Cuánto se apoya la sospecha sobre una cuenta.
+ *
+ * NINGUNA de las tres dice "esta cuenta está de baja": la más alta dice que
+ * tres sistemas distintos apuntan para el mismo lado, que es lo máximo que se
+ * puede afirmar con un export de deudas. Por eso las tres glosas terminan en
+ * una llamada telefónica y ninguna en una acción del portal.
+ */
+const FUERZA: Record<FuerzaEvidencia, Distintivo> = {
+  FUERTE: {
+    etiqueta: "Tres señales",
+    glosa: "Treinta no la factura, la central la tiene caída y hace meses que no paga. Llamalo primero a este.",
+    icono: "evidencia-fuerte",
+    variante: "danger",
+  },
+  MEDIA: {
+    etiqueta: "Dos señales",
+    glosa: "Dos sistemas distintos apuntan para el mismo lado. Vale la llamada.",
+    icono: "evidencia-media",
+    variante: "warning",
+  },
+  DEBIL: {
+    etiqueta: "Una señal",
+    glosa: "Lo único que hay es que no figura en la planilla de deudas, y eso lo explica un pago.",
+    icono: "evidencia-debil",
+    variante: "neutral",
+  },
+};
+
+export function distintivoFuerza(fuerza: FuerzaEvidencia): Distintivo {
+  return FUERZA[fuerza];
+}
+
+/** Cómo se llama cada señal en pantalla, en la columna que la muestra. */
+export const NOMBRE_SENAL = {
+  ausenteEnTreinta: "No la factura Treinta",
+  softguardInactiva: "Caída en la central",
+  sinPagosRecientes: "Sin pagos recientes",
+} as const;
+
+/**
+ * Qué es cada uno de los tres grupos en los que se parte lo que el portal cobra.
+ *
+ * El orden importa y va de lo tranquilo a lo que preocupa: primero lo que
+ * Treinta factura (nada que hacer), después lo que probablemente factura bajo
+ * otro nombre (se resuelve en la cola), y recién al final lo que no tiene
+ * ningún rastro. Al revés, la pantalla abre con la cifra más alarmante y el
+ * contexto que la desinfla llega tarde.
+ */
+const GRUPO_BRECHA: Record<ClaseBrecha, { titulo: string; detalle: string }> = {
+  FACTURADAS: {
+    titulo: "Treinta las factura",
+    detalle:
+      "El cliente está identificado en los dos sistemas. Acá no hay nada que preguntar: lo que se cobra tiene su respaldo.",
+  },
+  RECLAMADAS: {
+    titulo: "Treinta las factura bajo otro nombre",
+    detalle:
+      "Hay un contacto de Treinta que se parece a este cliente pero todavía nadie confirmó que sea el mismo. Se resuelve en la cola de decisiones, no por teléfono.",
+  },
+  SIN_RASTRO: {
+    titulo: "Ningún rastro en Treinta",
+    detalle:
+      "Ningún contacto de la planilla se parece a este cliente. Acá está el techo de la brecha: puede ser que ya haya pagado, o que la cuenta esté de baja hace meses.",
+  },
+};
+
+export function tituloGrupoBrecha(clase: ClaseBrecha): string {
+  return GRUPO_BRECHA[clase].titulo;
+}
+
+export function detalleGrupoBrecha(clase: ClaseBrecha): string {
+  return GRUPO_BRECHA[clase].detalle;
+}
+
+/**
+ * Qué se puede afirmar de una cuenta que el portal NO cobra, dado lo que Treinta
+ * le factura a su titular.
+ *
+ * ACÁ NO SE DICE "SE PIERDE SEGURO" SIN CONTAR LAS CUENTAS, y es la corrección
+ * más importante de esta pantalla. Que el titular figure en Treinta prueba que
+ * Treinta le factura AL CLIENTE, nunca que le facture ESA cuenta: la planilla
+ * dice cuántas cuentas tiene, jamás cuáles (ver `armarBrecha`). Un cliente con 9
+ * cuentas al que Treinta le factura 7 puede tener una suspendida y seguir
+ * emitiendo 8 cuotas — no se pierde un peso, y la versión anterior de este texto
+ * empujaba a re-emitirle la cuota a un cliente suspendido por deuda o a sacarle
+ * una factura legítima de Treinta.
+ *
+ * Lo único que prueba una pérdida es la CANTIDAD: cuántas cuentas le factura
+ * Treinta por encima de las que el portal le cobra.
+ */
+export function veredictoSubfacturacion(cuenta: {
+  cuentasEnTreinta: number;
+  cuentasCobradasDelTitular: number;
+  treintaFacturaDeMas: number;
+}): { titulo: string; detalle: string; alerta: boolean } {
+  if (cuenta.treintaFacturaDeMas > 0) {
+    return {
+      alerta: true,
+      titulo: `Treinta le factura ${cuentas(cuenta.treintaFacturaDeMas)} más de las que el portal le cobra`,
+      detalle:
+        `Le factura ${cuentas(cuenta.cuentasEnTreinta)} y el portal le cobra ${cuenta.cuentasCobradasDelTitular}. ` +
+        "Ahí sí hay plata en juego: o se vuelve a cobrar, o se deja de facturar esa cantidad en Treinta.",
+    };
+  }
+
+  if (cuenta.cuentasEnTreinta > 0) {
+    return {
+      alerta: false,
+      titulo: "Treinta le factura al cliente, pero no necesariamente esta cuenta",
+      detalle:
+        `Le factura ${cuentas(cuenta.cuentasEnTreinta)} y el portal ya le cobra ${cuenta.cuentasCobradasDelTitular}: ` +
+        "alcanza para cubrirlas. La planilla dice cuántas cuentas, nunca cuáles, así que de acá no sale que se " +
+        "pierda plata. Confirmalo con el listado de contactos de Treinta.",
+    };
+  }
+
+  return {
+    alerta: false,
+    titulo: "No figura en esta planilla",
+    detalle:
+      "Pero la planilla es de deudas: puede estar facturándose igual. Confirmalo con el listado de contactos " +
+      "de Treinta.",
+  };
+}
+
+/**
+ * La antigüedad del pago NO se rotula acá: la escribe `detalleDePagos`
+ * (`brecha.ts`).
+ *
+ * Es la misma razón por la que `detalleDeSoftguard` tampoco vive en este módulo:
+ * la frase honesta interpola el período de la primera cuota emitida, que es un
+ * dato de esa evaluación y no un rótulo fijo que se pueda tabular. La versión
+ * tabulable que hubo acá —"Nunca registró un pago en el portal"— era cierta y a
+ * la vez engañosa: repetida en 52 filas se lee como 52 clientes que dejaron de
+ * pagar, cuando lo que pasa es que el portal recién empezó a emitir cuotas.
+ */
 
 /** Por qué el sistema propuso a este titular, sin nombres de variable. */
 const SENAL: Record<SenalMatch, string> = {
