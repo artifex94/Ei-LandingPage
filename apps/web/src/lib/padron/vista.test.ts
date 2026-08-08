@@ -400,3 +400,90 @@ describe("armarVista — clientes que no aparecen en la planilla", () => {
     expect(vista.titularesSinContacto.map((t) => t.nombre)).not.toContain("Cuenta de prueba");
   });
 });
+
+describe("armarVista — diferencias de cantidad", () => {
+  it("marca al titular al que Treinta le factura más cuentas que las que tiene el portal", () => {
+    // "El Molino S.A." matchea a "El Molino" por nombre y trae 2 cuentas contra
+    // la única que el portal tiene.
+    const vista = armarVista(
+      entrada({
+        filas: [
+          fila("El Molino S.A.", "Agosto", 3),
+          fila("El Molino S.A.", "Agosto", 4),
+        ],
+      }),
+    );
+
+    const molino = vista.diferencias.find((d) => d.titular === "El Molino")!;
+    expect(molino.cuentasEnTreinta).toBe(2);
+    expect(molino.cuentasEnPortal).toBe(1);
+    expect(molino.diferencia).toBe(1);
+    expect(molino.contactos).toEqual(["El Molino S.A."]);
+  });
+
+  it("marca también al titular que tiene MÁS cuentas en el portal", () => {
+    const vista = armarVista(entrada({ filas: [fila("Zaragoza Hnos", "Agosto", 3)] }));
+
+    const zaragoza = vista.diferencias.find((d) => d.titular === "Zaragoza Hnos")!;
+    expect(zaragoza.diferencia).toBe(-1);
+  });
+
+  it("un titular que cuadra NO aparece en la lista", () => {
+    const vista = armarVista(entrada({ filas: [fila("Leiza Juan Alberto", "Agosto", 3)] }));
+
+    expect(vista.diferencias.map((d) => d.titular)).not.toContain("Juan Alberto Leiza");
+  });
+
+  it("dos fichas de Treinta del mismo cliente se suman en vez de inventar dos diferencias", () => {
+    // Caso real: un cliente facturado en Treinta bajo dos nombres. Sueltas, cada
+    // ficha se compara contra el TOTAL de cuentas del titular y las dos
+    // reclaman cuentas fantasma; agregadas, la diferencia real es cero y no hay
+    // nada que preguntar. Una ficha queda firme por el código de abonado y la
+    // otra por una decisión humana, que es como pasa en la base.
+    const vista = armarVista(
+      entrada({
+        filas: [fila("Zaragoza 0044", "Agosto", 3), fila("Zaragoza Panadería", "Agosto", 4)],
+        titulares: [ZARAGOZA],
+        decisiones: [
+          {
+            contacto_externo: "Zaragoza Panadería",
+            estado: "VINCULADO",
+            titular: ZARAGOZA,
+            notas: null,
+          },
+        ],
+      }),
+    );
+
+    expect(vista.diferencias).toEqual([]);
+  });
+
+  it("trae las cuentas del portal para poder explicar las que sobran", () => {
+    const vista = armarVista(
+      entrada({
+        filas: [fila("Zaragoza Hnos", "Agosto", 3)],
+        cuentasPorTitular: {
+          "p-zaragoza": [
+            { ref: "ESI-0044", estado: "ACTIVA", descripcion: "Rawson 255" },
+            { ref: "ESI-0045", estado: "SUSPENDIDA_PAGO", descripcion: "Sarmiento 100" },
+          ],
+        },
+      }),
+    );
+
+    const zaragoza = vista.diferencias.find((d) => d.titular === "Zaragoza Hnos")!;
+    expect(zaragoza.cuentasPortal.map((c) => c.ref)).toEqual(["ESI-0044", "ESI-0045"]);
+  });
+
+  it("sin las cuentas del portal la sección sigue funcionando, con la lista vacía", () => {
+    const vista = armarVista(entrada({ filas: [fila("Zaragoza Hnos", "Agosto", 3)] }));
+
+    expect(vista.diferencias[0].cuentasPortal).toEqual([]);
+  });
+
+  it("el contador del tablero cuadra con la lista", () => {
+    const vista = armarVista(entrada());
+
+    expect(vista.resumen.titularesConDiferencia).toBe(vista.diferencias.length);
+  });
+});

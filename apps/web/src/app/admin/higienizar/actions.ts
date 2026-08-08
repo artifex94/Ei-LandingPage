@@ -1,10 +1,16 @@
 "use server";
 
-import { read, utils } from "xlsx";
 import { prisma } from "@/lib/prisma/client";
 import { MAX_UPLOAD_BYTES } from "@/lib/constants/billing";
 import { siteConfig } from "@/config/site";
 import { requireRol } from "@/lib/auth/session";
+import {
+  EXCLUSIONES_SOFTGUARD,
+  filasDeDatos,
+  normalizarHeaders,
+  parsearFilasXLS,
+  strVal,
+} from "@/lib/softguard/cuentas-xls";
 
 // ── Tipos ─────────────────────────────────────────────────────────────────────
 
@@ -44,12 +50,6 @@ export interface ResultadoAnalisis {
 }
 
 // ── Helpers de normalización ──────────────────────────────────────────────────
-
-// ESI-0000: cuenta de eventos del receptor (sistema Softguard)
-// _MP-0001: cuenta interna de Mercado Pago
-// ESI-999A: cuenta de pruebas — no importada
-// _SG-INTE: cuenta interna de Softguard — no importada
-const EXCLUSIONES = new Set(["ESI-0000", "_MP-0001", "ESI-999A", "_SG-INTE"]);
 
 const KEYWORDS_EMPRESA = [
   "S.A.", "S.R.L.", "SAS", "S.A.S", "S.C.", "SRL",
@@ -132,90 +132,13 @@ const CP_LOCALIDAD: Record<string, string> = {
   gualeguaychu: "2820",
 };
 
-function strVal(v: unknown): string {
-  if (v === null || v === undefined) return "";
-  return String(v).trim();
-}
-
-// ── Parsear el archivo XLS con SheetJS (o HTML-as-XLS de Softguard) ──────────
-
-function decodeHtmlEntities(str: string): string {
-  return str
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(parseInt(code)))
-    .replace(/&nbsp;/g, " ")
-    .trim();
-}
-
-function parseHtmlTable(html: string): Record<string, string>[] {
-  const headers = [...html.matchAll(/<th[^>]*>([\s\S]*?)<\/th>/g)]
-    .map(m => decodeHtmlEntities(m[1]));
-  if (headers.length === 0) return [];
-
-  const rows: Record<string, string>[] = [];
-  for (const trMatch of html.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)) {
-    const cells = [...trMatch[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)]
-      .map(m => decodeHtmlEntities(m[1]));
-    if (cells.length === 0) continue;
-
-    const row: Record<string, string> = {};
-    headers.forEach((h, i) => { row[h] = cells[i] ?? ""; });
-    rows.push(row);
-  }
-  return rows;
-}
-
-function parsearXLS(buffer: Buffer): Record<string, string>[] {
-  const content = buffer.toString("utf8");
-  const isHtml = content.trimStart().startsWith("/***") || content.includes("<!DOCTYPE html>");
-
-  if (isHtml) {
-    return parseHtmlTable(content);
-  }
-
-  const wb = read(buffer, { type: "buffer", raw: false });
-  const sheet = wb.Sheets[wb.SheetNames[0]];
-  return utils.sheet_to_json<Record<string, string>>(sheet, {
-    defval: "",
-    raw: false,
-  });
-}
-
-// ── Mapeo de encabezados Softguard → campos internos ─────────────────────────
-// El archivo puede tener encabezados exactos o con variaciones de spacing.
-const HEADER_MAP: Record<string, string> = {
-  "dealer/cuenta": "softguard_ref",
-  "nombre": "nombre",
-  "tipo de cuenta": "tipo_titular_raw",
-  "provincia-estado": "provincia",
-  "localidad": "localidad",
-  "calle": "calle",
-  "código postal": "codigo_postal",
-  "codigo postal": "codigo_postal",
-  "teléfono": "telefono",
-  "telefono": "telefono",
-  "email": "email",
-  "ubicacion de la cuenta": "gps",
-};
-
-function normalizarHeaders(row: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(row)) {
-    const keyNorm = k.toLowerCase().trim();
-    const mapped = HEADER_MAP[keyNorm];
-    if (mapped) {
-      out[mapped] = v;
-    } else {
-      out[keyNorm] = v;
-    }
-  }
-  return out;
-}
-
 // ── Server Action principal ───────────────────────────────────────────────────
+//
+// El parseo del archivo (HTML-as-XLS de SoftGuard incluido), el mapeo de
+// encabezados y las cuentas internas excluidas viven en
+// `src/lib/softguard/cuentas-xls.ts`: la conciliación del padrón lee el MISMO
+// reporte, y dos parsers del mismo archivo es la forma más barata de que dos
+// pantallas discrepen sobre qué cuentas existen.
 
 export async function analizarXLS(formData: FormData): Promise<ResultadoAnalisis> {
   await requireRol("ADMIN");
@@ -232,7 +155,7 @@ export async function analizarXLS(formData: FormData): Promise<ResultadoAnalisis
   try {
     const arrayBuffer = await archivo.arrayBuffer();
     const buffer = Buffer.from(arrayBuffer);
-    rows = parsearXLS(buffer);
+    rows = parsearFilasXLS(buffer);
   } catch {
     return { correcciones: [], estadisticas: { total: 0, excluidos: [], sin_email: 0, correcciones_por_campo: {} }, error: "No se pudo leer el archivo. Asegurate de subir el archivo XLS del Reporte de Cuentas." };
   }
@@ -250,19 +173,14 @@ export async function analizarXLS(formData: FormData): Promise<ResultadoAnalisis
   // La primera fila suele ser encabezados en este formato de Softguard.
   // sheet_to_json con defVal ya usa la primera fila como keys.
   // Pero el archivo HTML-as-XLS puede tener el encabezado en la primera fila como datos.
-  // Detectamos si la primera fila es un encabezado de datos.
-  const firstRow = rows[0] ?? {};
-  const firstKeys = Object.keys(firstRow);
-  const isHeaderRow = firstKeys.some((k) => k.toLowerCase().includes("dealer"));
-
-  const dataRows = isHeaderRow ? rows : rows.slice(1);
+  const dataRows = filasDeDatos(rows);
 
   for (const rawRow of dataRows) {
     const row = normalizarHeaders(rawRow);
 
     const softguard_ref = strVal(row["softguard_ref"]).replace(/\s+/g, "");
     if (!softguard_ref) continue;
-    if (EXCLUSIONES.has(softguard_ref)) {
+    if (EXCLUSIONES_SOFTGUARD.has(softguard_ref)) {
       excluidos.push(softguard_ref);
       continue;
     }
