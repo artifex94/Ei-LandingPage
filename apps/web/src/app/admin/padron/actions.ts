@@ -32,6 +32,7 @@ import {
   agruparPorContacto,
   etiquetaPeriodo,
   filasDeAbono,
+  parsearClavePeriodo,
   periodoMasReciente,
   productosDelPeriodo,
 } from "@/lib/padron/parseo-treinta";
@@ -41,6 +42,7 @@ import {
   cargarDecisiones,
   cargarPerfilesDelPadron,
   PLATAFORMA,
+  ultimaImportacion,
 } from "@/lib/padron/repositorio";
 import type { AccionDecision, EstadoAccionPadron, EstadoDecision } from "@/lib/padron/tipos";
 
@@ -180,6 +182,10 @@ export const importarExportTreinta = accionAdmin(
     }
 
     const contactos = agruparPorContacto(consolidado.filas, periodo);
+    // Qué mes está mirando la pantalla ANTES de esta importación: sin esto, subir
+    // el archivo de un mes viejo se confirma con un "importada" que no dice que
+    // la pantalla no se movió.
+    const vigente = await ultimaImportacion();
     const titulares = (await cargarPerfilesDelPadron()).map(aTitularBase);
     const { decisiones } = await cargarDecisiones(titulares);
     const { propuestasCrudas } = conciliar(contactos, titulares, decisiones);
@@ -202,11 +208,22 @@ export const importarExportTreinta = accionAdmin(
       ? `Ya habías subido esta misma planilla de ${etiquetaPeriodo(periodo)}: se actualizó.`
       : `Planilla de ${etiquetaPeriodo(periodo)} importada.`;
 
+    // La pantalla muestra siempre el mes más reciente que hay cargado. Si el
+    // archivo que se acaba de subir es de un mes anterior, quedó guardado pero
+    // NO es lo que se está viendo: decirlo evita seguir decidiendo vínculos
+    // creyendo que se mira el mes que se subió.
+    const vigenteEsMasNuevo = vigente !== null && vigente.periodo > resultado.periodo;
+    const periodoVigente = vigenteEsMasNuevo ? parsearClavePeriodo(vigente.periodo) : null;
+    const aviso = vigenteEsMasNuevo
+      ? ` OJO: la pantalla sigue mostrando ${periodoVigente ? etiquetaPeriodo(periodoVigente) : vigente.periodo}, ` +
+        `que es el mes más reciente que tenés cargado.`
+      : "";
+
     return {
       ok:
         `${encabezado} ${resultado.contactos} contactos con deuda, ${resultado.cuentas} cuentas. ` +
         `${resultado.vinculosCreados} contactos nuevos para revisar, ${resultado.vinculosActualizados} propuestas actualizadas ` +
-        `y ${resultado.vinculosRespetados} decisiones tuyas intactas.`,
+        `y ${resultado.vinculosRespetados} decisiones tuyas intactas.${aviso}`,
     };
   },
 );

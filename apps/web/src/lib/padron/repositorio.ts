@@ -169,11 +169,26 @@ export async function cargarDecisiones(titulares: TitularBase[]): Promise<Decisi
   return { decisiones, vinculos, huerfanos, pendientes };
 }
 
-/** La importación más reciente de la plataforma, o null si nunca se subió nada. */
+/**
+ * La importación del MES MÁS RECIENTE, o null si nunca se subió nada.
+ *
+ * Ordena por `periodo` y no por `created_at`, y la diferencia es cara: la
+ * pantalla entera —tablero, cola, resueltos, titulares sin contacto— se arma a
+ * partir de esta única fila y NO hay selector de importación. Con el orden por
+ * fecha de carga, subir por equivocación el export de un mes viejo (Treinta
+ * genera nombres opacos tipo "61656331-3066-...-070826155736.xlsx", imposibles de
+ * distinguir de un vistazo) hacía retroceder la pantalla un mes entero y dejaba
+ * el snapshot nuevo inalcanzable desde la interfaz. Con el orden por período, el
+ * archivo viejo se guarda —el histórico sirve— pero la pantalla sigue mostrando
+ * el mes que corresponde.
+ *
+ * `periodo` es "AAAA-MM", así que el orden alfabético ES el cronológico.
+ * `created_at` desempata: reimportar el mismo mes gana sobre la carga anterior.
+ */
 export async function ultimaImportacion() {
   return prisma.importacionExterna.findFirst({
     where: { plataforma: PLATAFORMA },
-    orderBy: { created_at: "desc" },
+    orderBy: [{ periodo: "desc" }, { created_at: "desc" }],
   });
 }
 
