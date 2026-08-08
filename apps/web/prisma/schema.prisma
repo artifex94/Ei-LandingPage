@@ -256,6 +256,7 @@ model Perfil {
   disponibilidad     DisponibilidadTecnico[] @relation("DisponibilidadTecnico")
   tickets_feedback   TicketFeedback[]
   pedidos            Pedido[]
+  vinculos_externos  VinculoExterno[]
 
   // ── Fase 2: datos fiscales del receptor ──────────────────────
   cuit             String? // CUIT del titular (para Factura C)
@@ -1313,7 +1314,7 @@ model Producto {
   /// Partes que componen este producto cuando es un KIT VIRTUAL. Si la lista
   /// tiene filas, el producto NO tiene stock propio: su disponibilidad se
   /// calcula desde los componentes y venderlo los descuenta a ellos.
-  componentes ProductoComponente[] @relation("KitComponentes")
+  componentes  ProductoComponente[] @relation("KitComponentes")
   /// Kits que incluyen este producto como parte.
   integra_kits ProductoComponente[] @relation("ComponenteDeKit")
 
@@ -1408,8 +1409,8 @@ model Pedido {
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
 
-  items               PedidoItem[]
-  movimientos_banco   MovimientoBancario[]
+  items             PedidoItem[]
+  movimientos_banco MovimientoBancario[]
 
   @@index([perfil_id])
   @@index([estado])
@@ -1434,4 +1435,166 @@ model PedidoItem {
 
   @@index([pedido_id])
   @@map("pedido_items")
+}
+
+// ─────────────────────────────────────────────────────────────
+// PADRÓN EXTERNO — auditoría Treinta ↔ portal (Fase 1)
+//
+// Treinta es la plataforma donde la empresa factura. Su export de deudas y el
+// padrón del portal describen los MISMOS clientes con nombres distintos, y
+// cruzarlos es un trabajo manual: el matcher resuelve solo lo inequívoco y deja
+// decenas de casos para que los resuelva un humano. Estas tres tablas existen
+// para que ese trabajo humano SOBREVIVA al próximo export.
+//
+// Ninguna pantalla las lee todavía (la UI llega en la Fase 2). Las escribe
+// `scripts/auditar-padron.ts --aplicar`; sin esa bandera el script sigue siendo
+// de sólo lectura.
+// ─────────────────────────────────────────────────────────────
+
+/// De qué sistema externo viene el contacto. Hoy sólo Treinta, pero el vínculo
+/// se guarda con la plataforma adentro de la clave para que sumar otra fuente
+/// (un CRM, otra facturadora) no obligue a migrar las decisiones ya tomadas.
+enum PlataformaExterna {
+  TREINTA
+}
+
+/// En qué quedó la revisión humana de un contacto externo.
+///
+/// El estado que más cuesta ganar es DESCARTADO: es memoria NEGATIVA — alguien
+/// miró los candidatos y dijo "ninguno". Sin persistirlo, el matcher vuelve a
+/// ofrecer los mismos candidatos en cada corrida y el humano vuelve a
+/// descartarlos, para siempre.
+enum EstadoVinculoExterno {
+  PENDIENTE // el matcher lo propuso, nadie lo confirmó
+  VINCULADO // confirmado: este contacto ES este titular del portal
+  DESCARTADO // "ninguno de los candidatos" — memoria negativa
+  SIN_CLIENTE // no existe en el portal: hay que darlo de alta
+  IGNORADO // no es cliente de abono (venta suelta, proveedor, etc.)
+}
+
+/// La decisión humana sobre UN contacto de la plataforma externa.
+///
+/// POR QUÉ EL UNIQUE VA SOBRE EL NOMBRE CRUDO Y NO SOBRE EL NORMALIZADO
+/// `contacto_norm` colapsa el orden de las palabras (token-sort), así que
+/// "Juan Perez" y "Perez Juan" normalizan IGUAL. Si la identidad fuera el
+/// normalizado, importar un export donde conviven los dos contactos fusionaría
+/// dos clientes distintos en una sola fila y la decisión tomada sobre uno se
+/// aplicaría al otro — en silencio, sin nada que lo delate. Con el crudo como
+/// identidad esa colisión se MUESTRA como dos filas y el informe la puede
+/// exponer como conflicto. El normalizado queda como llave de BÚSQUEDA (para
+/// detectar que un contacto ya decidido volvió con otra grafía), nunca de
+/// identidad.
+///
+/// `perfil_id` es opcional y su coherencia con `estado` la garantiza un CHECK
+/// en la base (ver prisma/sql-manual/2026-08-10_padron-externo.sql): VINCULADO
+/// exige titular, y DESCARTADO / SIN_CLIENTE / IGNORADO exigen que no lo haya.
+model VinculoExterno {
+  id         String            @id @default(uuid())
+  plataforma PlataformaExterna @default(TREINTA)
+
+  /// Nombre del contacto TAL COMO viene en el export, con trim y espacios
+  /// internos colapsados. Es la identidad: el export real trae "Cudini Marcelo"
+  /// y "Cudini Marcelo " (con espacio final) como si fueran dos personas.
+  contacto_externo String
+  /// Forma canónica del nombre (`normalizarNombre` de src/lib/padron). Sirve
+  /// para encontrar al mismo cliente cuando en Treinta le cambian la grafía.
+  contacto_norm    String
+
+  perfil_id String?
+  perfil    Perfil? @relation(fields: [perfil_id], references: [id])
+
+  estado EstadoVinculoExterno @default(PENDIENTE)
+
+  /// Confianza con la que el matcher propuso el vínculo ("ALTA", "MEDIA"…).
+  /// Es un dato HISTÓRICO de la propuesta, no de la decisión: nunca guarda
+  /// "DECIDIDA", que es la marca que el informe le pone en memoria a lo ya
+  /// resuelto.
+  confianza String?
+  /// Señal que disparó la propuesta ("codigo_abonado", "tokens"…).
+  senal     String?
+  /// Por qué se decidió así. Lo escribe el humano en la Fase 2.
+  notas     String?
+
+  decidido_por String?
+  decidido_en  DateTime?
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  @@unique([plataforma, contacto_externo])
+  @@index([plataforma, contacto_norm])
+  @@index([perfil_id])
+  @@index([estado])
+  @@map("vinculos_externos")
+}
+
+/// Snapshot de UNA corrida de importación del export externo.
+///
+/// `archivo_hash` (SHA-256 del contenido) es la identidad y es lo que hace
+/// idempotente al `--aplicar`: correr dos veces el mismo archivo actualiza esta
+/// fila en vez de crear una segunda importación con las mismas 157 filas.
+model ImportacionExterna {
+  id         String            @id @default(uuid())
+  plataforma PlataformaExterna @default(TREINTA)
+
+  archivo_nombre String
+  archivo_hash   String @unique
+
+  /// Período auditado en formato "AAAA-MM". Opcional porque el archivo puede
+  /// traer varios meses y el período lo elige quien corre el script.
+  periodo     String?
+  /// Cuándo lo generó la plataforma externa, si el archivo lo declara.
+  generado_el DateTime?
+
+  filas_total   Int
+  filas_abono   Int
+  contactos     Int
+  cuentas       Int
+  importe_total Decimal @db.Decimal(12, 2)
+
+  importado_por String
+  created_at    DateTime @default(now())
+
+  filas FilaExterna[]
+
+  @@map("importaciones_externas")
+}
+
+/// Una fila CRUDA del export, tal como se leyó.
+///
+/// Guardarlas cuesta poco (~157 filas por corrida) y compra tres cosas que sin
+/// ellas no se pueden hacer: diferenciar el próximo export contra éste,
+/// contestar "¿por qué decís que tiene 3 cuentas?" mostrando las 3 filas, y
+/// re-correr el matcheo sin volver a pedir el archivo.
+model FilaExterna {
+  id             String             @id @default(uuid())
+  importacion_id String
+  importacion    ImportacionExterna @relation(fields: [importacion_id], references: [id], onDelete: Cascade)
+
+  /// Número de fila en la planilla (1-based, como lo muestra Excel). Es la
+  /// trazabilidad: permite volver al archivo y ver la línea exacta.
+  fila Int
+
+  fecha            DateTime @db.Date
+  vendedor         String?
+  descripcion      String
+  /// Nombre del contacto con trim y espacios colapsados, igual que
+  /// `VinculoExterno.contacto_externo`: las dos columnas tienen que poder
+  /// juntarse por igualdad.
+  contacto_externo String
+  producto         String
+  /// ¿Esta línea es el abono mensual de monitoreo? Se evalúa contra el mes de
+  /// SU PROPIA fecha (`clasificarProducto`), no contra el período auditado: así
+  /// una fila de junio guardada en la corrida de agosto queda clasificada por
+  /// lo que es. Ojo con el histórico viejo: los períodos de 2025 usaban otros
+  /// nombres de producto y quedan en `false` aunque fueran abonos.
+  es_abono         Boolean  @default(false)
+
+  cantidad    Int
+  precio_unit Decimal @db.Decimal(10, 2)
+  total       Decimal @db.Decimal(12, 2)
+
+  @@index([importacion_id])
+  @@index([contacto_externo])
+  @@map("filas_externas")
 }
