@@ -505,6 +505,12 @@ export const decidirVinculos = accionAdmin(
  * así, y perderlas al deshacer haría imposible reconstruir el razonamiento. La
  * lógica de conciliación ignora por completo las notas de un vínculo sin
  * decidir, así que quedarse no cambia ningún número.
+ *
+ * Para que esa conservación no sea una promesa vacía, la nota viaja de vuelta a
+ * la cola: `armarVista` la expone como `notaGuardada` y la fila la precarga en su
+ * campo. Sin eso la nota quedaba invisible en la pantalla y la decisión
+ * siguiente la pisaba con null — la cola manda el estado completo de la fila, no
+ * una edición parcial.
  */
 export const deshacerDecision = accionAdmin(
   async (ctx, _prev: EstadoAccionPadron | null, formData: FormData): Promise<EstadoAccionPadron> => {

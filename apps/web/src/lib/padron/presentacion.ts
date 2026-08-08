@@ -156,6 +156,20 @@ export function conSigno(n: number): string {
   return n > 0 ? `+${n}` : String(n);
 }
 
+/**
+ * Qué significa esa diferencia de cuentas, en una frase.
+ *
+ * El número solo ("+2") no se puede leer sin saber de qué lado está el más, y el
+ * que lo lee es el dueño, no un técnico. Va escrito y no sólo en un `title` de
+ * hover: la pantalla se usa desde el celular y desde la tablet, donde el hover no
+ * existe, y es JUSTO la columna que sostiene la decisión de vincular o no.
+ */
+export function explicacionDiferencia(delta: number): string {
+  if (delta === 0) return "Coinciden: Treinta le factura las mismas cuentas que tiene en el portal.";
+  if (delta > 0) return `Treinta le factura ${cuentas(delta)} más de las que tiene en el portal.`;
+  return `En el portal tiene ${cuentas(-delta)} más de las que Treinta le factura.`;
+}
+
 /** "$20.000". Redondea: los centavos no ayudan a decidir nada acá. */
 export function pesos(n: number): string {
   return `$${Math.round(n).toLocaleString("es-AR")}`;

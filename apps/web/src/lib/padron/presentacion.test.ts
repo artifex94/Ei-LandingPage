@@ -5,6 +5,7 @@ import {
   distintivoConfianza,
   distintivoDecision,
   etiquetaCandidato,
+  explicacionDiferencia,
   fechaDeExport,
   motivoDeSenal,
   pesos,
@@ -155,6 +156,14 @@ describe("formatos", () => {
     expect(cuentas(0)).toBe("0 cuentas");
     expect(cuentas(1)).toBe("1 cuenta");
     expect(cuentas(2)).toBe("2 cuentas");
+  });
+
+  it("la diferencia de cuentas se explica escrita: el número solo no dice de qué lado está el más", () => {
+    expect(explicacionDiferencia(2)).toBe("Treinta le factura 2 cuentas más de las que tiene en el portal.");
+    expect(explicacionDiferencia(-1)).toBe("En el portal tiene 1 cuenta más de las que Treinta le factura.");
+    expect(explicacionDiferencia(0)).toBe(
+      "Coinciden: Treinta le factura las mismas cuentas que tiene en el portal.",
+    );
   });
 
   it("la fecha del export se lee en UTC: con el huso argentino mostraría el día anterior", () => {

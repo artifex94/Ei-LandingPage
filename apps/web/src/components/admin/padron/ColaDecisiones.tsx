@@ -10,7 +10,13 @@ import Input from "@/components/ui/Input";
 import Select from "@/components/ui/Select";
 import { useToast } from "@/components/ui/Toast";
 import { cn } from "@/lib/ui/cn";
-import { conSigno, cuentas, distintivoConfianza, pesos } from "@/lib/padron/presentacion";
+import {
+  conSigno,
+  cuentas,
+  distintivoConfianza,
+  explicacionDiferencia,
+  pesos,
+} from "@/lib/padron/presentacion";
 import type { EstadoAccionPadron } from "@/lib/padron/tipos";
 import type { CasoPadron } from "@/lib/padron/vista";
 import { decidirVinculos } from "@/app/admin/padron/actions";
@@ -51,21 +57,73 @@ const OPCIONES_SIN_TITULAR: { valor: string; texto: string }[] = [
   { valor: "ignorar", texto: "Ninguno — no es cliente de abono" },
 ];
 
+/** Cuántos nombres entran en un aviso antes de que deje de leerse. */
+const MAX_NOMBRES_EN_AVISO = 5;
+
+/** "A, B, C y 12 más": la cola puede traer 98 filas y el aviso, no. */
+function listaCorta(casos: CasoPadron[]): string {
+  const nombres = casos.map((c) => c.contacto);
+  if (nombres.length <= MAX_NOMBRES_EN_AVISO) return nombres.join(", ");
+  return `${nombres.slice(0, MAX_NOMBRES_EN_AVISO).join(", ")} y ${nombres.length - MAX_NOMBRES_EN_AVISO} más`;
+}
+
 function accionPorDefecto(caso: CasoPadron): string {
   return caso.firme && caso.elegido ? `vincular:${caso.elegido.perfil_id}` : "";
 }
 
 function estadoInicial(casos: CasoPadron[]) {
   const acciones: Record<string, string> = {};
+  const notas: Record<string, string> = {};
   const seleccion = new Set<string>();
   for (const caso of casos) {
     acciones[caso.contacto] = accionPorDefecto(caso);
+    // La nota que ya estaba guardada arranca cargada. Si no viajara de vuelta,
+    // guardar la fila la pisaría con null: el formulario manda el estado
+    // COMPLETO de la fila, no una edición parcial de lo que se tocó.
+    if (caso.notaGuardada) notas[caso.contacto] = caso.notaGuardada;
     // Sólo lo que el sistema ya da por firme llega tildado. Tildar lo ambiguo
     // convertiría "revisar" en "apretar guardar", que es justo lo que esta
     // pantalla viene a evitar.
     if (caso.firme) seleccion.add(caso.contacto);
   }
-  return { acciones, seleccion };
+  return { acciones, notas, seleccion };
+}
+
+/**
+ * La diferencia de cuentas entre los dos sistemas, con lo que significa escrito.
+ *
+ * El número va con su explicación al lado y no escondida en un `title`: la
+ * pantalla se usa desde el celular y la tablet, donde no hay hover, y es la
+ * columna sobre la que se decide si el contacto es o no ese cliente.
+ */
+function Diferencia({ caso, enPortal }: { caso: CasoPadron; enPortal: number | null }) {
+  if (enPortal === null) {
+    return (
+      <span className="text-slate-400">
+        —<span className="sr-only"> sin titular elegido todavía</span>
+      </span>
+    );
+  }
+
+  const delta = caso.cuentasEnTreinta - enPortal;
+  return (
+    <span
+      className={cn("tabular-nums font-semibold", delta === 0 ? "text-emerald-300" : "text-amber-300")}
+      title={explicacionDiferencia(delta)}
+    >
+      {conSigno(delta)}
+      <span className="sr-only">: {explicacionDiferencia(delta)}</span>
+    </span>
+  );
+}
+
+/** La nota que quedó de una decisión que se deshizo: se ve y vuelve a viajar. */
+function NotaGuardada({ texto }: { texto: string }) {
+  return (
+    <p className="text-xs text-slate-400">
+      <span className="font-semibold text-slate-300">Nota guardada:</span> “{texto}”
+    </p>
+  );
 }
 
 export function ColaDecisiones({
@@ -86,7 +144,7 @@ export function ColaDecisiones({
   const [inicial] = useState(() => estadoInicial(casos));
   const [acciones, setAcciones] = useState(inicial.acciones);
   const [seleccion, setSeleccion] = useState(inicial.seleccion);
-  const [notas, setNotas] = useState<Record<string, string>>({});
+  const [notas, setNotas] = useState<Record<string, string>>(inicial.notas);
   const [filtroConfianza, setFiltroConfianza] = useState("TODAS");
   const [soloConDiferencia, setSoloConDiferencia] = useState(false);
 
@@ -111,6 +169,10 @@ export function ColaDecisiones({
 
   const tildadas = casos.filter((c) => seleccion.has(c.contacto));
   const sinElegir = tildadas.filter((c) => !acciones[c.contacto]);
+  // El caso inverso: hay una decisión elegida pero la fila quedó destildada a
+  // mano. No se manda —destildar es una intención explícita— pero se avisa, que
+  // es lo que faltaba cuando el trabajo manual se descartaba en silencio.
+  const elegidosSinTildar = casos.filter((c) => !seleccion.has(c.contacto) && acciones[c.contacto]);
   const hayFiltro = filtroConfianza !== "TODAS" || soloConDiferencia;
 
   function alternar(contacto: string) {
@@ -118,6 +180,26 @@ export function ColaDecisiones({
       const proxima = new Set(previa);
       if (proxima.has(contacto)) proxima.delete(contacto);
       else proxima.add(contacto);
+      return proxima;
+    });
+  }
+
+  /**
+   * Elegir qué hacer con un contacto lo mete en el lote.
+   *
+   * Sin esto, resolver a mano las 32 filas ambiguas —que es el trabajo caro de
+   * la pantalla, y el que la cola pone PRIMERO— no cambiaba nada: al guardar
+   * viajaban sólo las que venían tildadas de fábrica y lo elegido se descartaba
+   * sin un solo mensaje. Elegir un titular ES decir "quiero guardar esto"; el
+   * tilde queda para poder sacarlo del lote a propósito.
+   */
+  function elegirAccion(contacto: string, valor: string) {
+    setAcciones((previas) => ({ ...previas, [contacto]: valor }));
+    setSeleccion((previa) => {
+      if (previa.has(contacto) === Boolean(valor)) return previa;
+      const proxima = new Set(previa);
+      if (valor) proxima.add(contacto);
+      else proxima.delete(contacto);
       return proxima;
     });
   }
@@ -194,7 +276,7 @@ export function ColaDecisiones({
           <Select
             aria-label={`Qué hacemos con ${caso.contacto}`}
             value={acciones[caso.contacto] ?? ""}
-            onChange={(e) => setAcciones((previas) => ({ ...previas, [caso.contacto]: e.target.value }))}
+            onChange={(e) => elegirAccion(caso.contacto, e.target.value)}
             className="text-sm"
           >
             <option value="">Elegí qué hacer…</option>
@@ -210,7 +292,7 @@ export function ColaDecisiones({
             ))}
           </Select>
 
-          {seleccion.has(caso.contacto) && (
+          {seleccion.has(caso.contacto) ? (
             <Input
               type="text"
               maxLength={500}
@@ -220,6 +302,8 @@ export function ColaDecisiones({
               aria-label={`Nota sobre ${caso.contacto}`}
               className="!py-2 text-xs"
             />
+          ) : (
+            caso.notaGuardada && <NotaGuardada texto={caso.notaGuardada} />
           )}
         </div>
       ),
@@ -237,28 +321,9 @@ export function ColaDecisiones({
     },
     {
       id: "delta",
-      header: "Δ",
+      header: "Diferencia en cuentas",
       align: "right",
-      cell: (caso) => {
-        const enPortal = cuentasElegidas(caso);
-        if (enPortal === null) return <span className="text-slate-400">—</span>;
-        const delta = caso.cuentasEnTreinta - enPortal;
-        return (
-          <span
-            className={cn(
-              "tabular-nums font-semibold",
-              delta === 0 ? "text-emerald-300" : "text-amber-300",
-            )}
-            title={
-              delta === 0
-                ? "Coinciden las cuentas de los dos sistemas"
-                : "Las cuentas no coinciden: revisá cuáles sobran o cuáles ya se pagaron"
-            }
-          >
-            {conSigno(delta)}
-          </span>
-        );
-      },
+      cell: (caso) => <Diferencia caso={caso} enPortal={cuentasElegidas(caso)} />,
     },
     {
       id: "confianza",
@@ -280,7 +345,11 @@ export function ColaDecisiones({
           </h2>
           <p className="mt-1 text-sm text-slate-400">
             Cada fila es un contacto al que Treinta le factura {periodoLargo}. Decidí a qué cliente del portal
-            corresponde, o cerralo sin cliente.
+            corresponde, o cerralo sin cliente. En cuanto elegís, la fila entra en el lote a guardar.
+          </p>
+          <p className="mt-1 text-sm text-slate-400">
+            «Diferencia en cuentas» es cuántas cuentas le factura Treinta de más (+) o de menos (−) que las que
+            el cliente tiene en el portal.
           </p>
         </div>
 
@@ -345,68 +414,107 @@ export function ColaDecisiones({
               />
             )
           }
-          renderCard={(caso) => (
-            <Card className="space-y-3 p-4">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <p className="font-medium text-white">{caso.contacto}</p>
-                  <p className="mt-0.5 text-xs text-slate-400 tabular-nums">
-                    Le factura {cuentas(caso.cuentasEnTreinta)} · {pesos(caso.importeEnTreinta)}
-                  </p>
+          /*
+            La tarjeta tiene que traer TODO lo que trae la fila. Es la única de
+            las cuatro tablas de esta pantalla sobre la que se decide algo, y en
+            el celular se decidía a ciegas: sin las cuentas del portal, sin la
+            diferencia y sin el aviso de conflicto de titular, confirmar el
+            cliente equivocado no tenía ninguna señal en contra.
+          */
+          renderCard={(caso) => {
+            const enPortal = cuentasElegidas(caso);
+            return (
+              <Card className="space-y-3 p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="font-medium text-white">{caso.contacto}</p>
+                    <p className="mt-0.5 text-xs text-slate-400 tabular-nums">
+                      Le factura {cuentas(caso.cuentasEnTreinta)} · {pesos(caso.importeEnTreinta)}
+                    </p>
+                  </div>
+                  <Distintivo datos={distintivoConfianza(caso.confianza)} />
                 </div>
-                <Distintivo datos={distintivoConfianza(caso.confianza)} />
-              </div>
 
-              <label className="flex min-h-[44px] cursor-pointer items-center gap-2 text-sm text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={seleccion.has(caso.contacto)}
-                  onChange={() => alternar(caso.contacto)}
-                  className="h-5 w-5 cursor-pointer accent-tactical-500"
-                />
-                Incluir en el lote a guardar
-              </label>
+                {caso.conflictoTitular && (
+                  <p className="inline-flex items-start gap-1 text-xs text-amber-300">
+                    <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    Los códigos de este contacto caen en titulares distintos
+                  </p>
+                )}
 
-              <Select
-                aria-label={`Qué hacemos con ${caso.contacto}`}
-                value={acciones[caso.contacto] ?? ""}
-                onChange={(e) => setAcciones((previas) => ({ ...previas, [caso.contacto]: e.target.value }))}
-                className="text-sm"
-              >
-                <option value="">Elegí qué hacer…</option>
-                {caso.candidatos.map((candidato) => (
-                  <option key={candidato.perfil_id} value={`vincular:${candidato.perfil_id}`}>
-                    {candidato.etiqueta}
-                  </option>
-                ))}
-                {OPCIONES_SIN_TITULAR.map((opcion) => (
-                  <option key={opcion.valor} value={opcion.valor}>
-                    {opcion.texto}
-                  </option>
-                ))}
-              </Select>
+                <label className="flex min-h-[44px] cursor-pointer items-center gap-2 text-sm text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={seleccion.has(caso.contacto)}
+                    onChange={() => alternar(caso.contacto)}
+                    className="h-5 w-5 cursor-pointer accent-tactical-500"
+                  />
+                  Incluir en el lote a guardar
+                </label>
 
-              {seleccion.has(caso.contacto) && (
-                <Input
-                  type="text"
-                  maxLength={500}
-                  placeholder="Nota (opcional)"
-                  value={notas[caso.contacto] ?? ""}
-                  onChange={(e) => setNotas((previas) => ({ ...previas, [caso.contacto]: e.target.value }))}
-                  aria-label={`Nota sobre ${caso.contacto}`}
-                  className="!py-2 text-xs"
-                />
-              )}
+                <Select
+                  aria-label={`Qué hacemos con ${caso.contacto}`}
+                  value={acciones[caso.contacto] ?? ""}
+                  onChange={(e) => elegirAccion(caso.contacto, e.target.value)}
+                  className="text-sm"
+                >
+                  <option value="">Elegí qué hacer…</option>
+                  {caso.candidatos.map((candidato) => (
+                    <option key={candidato.perfil_id} value={`vincular:${candidato.perfil_id}`}>
+                      {candidato.etiqueta}
+                    </option>
+                  ))}
+                  {OPCIONES_SIN_TITULAR.map((opcion) => (
+                    <option key={opcion.valor} value={opcion.valor}>
+                      {opcion.texto}
+                    </option>
+                  ))}
+                </Select>
 
-              <button
-                type="button"
-                onClick={() => onVerLineas(caso)}
-                className="min-h-[44px] text-xs font-semibold text-orange-400 transition-colors hover:text-orange-300"
-              >
-                Ver las {caso.filas.length} líneas del export
-              </button>
-            </Card>
-          )}
+                <p className="text-xs text-slate-400 tabular-nums">
+                  Cuentas en el portal: <span className="text-slate-200">{enPortal ?? "—"}</span>
+                  {enPortal !== null && (
+                    <>
+                      {" · "}
+                      <span
+                        className={cn(
+                          "font-semibold",
+                          caso.cuentasEnTreinta - enPortal === 0 ? "text-emerald-300" : "text-amber-300",
+                        )}
+                      >
+                        {conSigno(caso.cuentasEnTreinta - enPortal)}
+                      </span>{" "}
+                      <span className="text-slate-400">
+                        {explicacionDiferencia(caso.cuentasEnTreinta - enPortal)}
+                      </span>
+                    </>
+                  )}
+                </p>
+
+                {seleccion.has(caso.contacto) ? (
+                  <Input
+                    type="text"
+                    maxLength={500}
+                    placeholder="Nota (opcional)"
+                    value={notas[caso.contacto] ?? ""}
+                    onChange={(e) => setNotas((previas) => ({ ...previas, [caso.contacto]: e.target.value }))}
+                    aria-label={`Nota sobre ${caso.contacto}`}
+                    className="!py-2 text-xs"
+                  />
+                ) : (
+                  caso.notaGuardada && <NotaGuardada texto={caso.notaGuardada} />
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => onVerLineas(caso)}
+                  className="min-h-[44px] text-xs font-semibold text-orange-400 transition-colors hover:text-orange-300"
+                >
+                  Ver las {caso.filas.length} líneas del export
+                </button>
+              </Card>
+            );
+          }}
         />
 
         {/*
@@ -433,8 +541,14 @@ export function ColaDecisiones({
 
         {sinElegir.length > 0 && (
           <p role="status" className="text-sm text-amber-200">
-            Falta elegir qué hacer con {sinElegir.length} contacto(s) tildado(s):{" "}
-            {sinElegir.map((c) => c.contacto).join(", ")}.
+            Falta elegir qué hacer con {sinElegir.length} contacto(s) tildado(s): {listaCorta(sinElegir)}.
+          </p>
+        )}
+
+        {elegidosSinTildar.length > 0 && (
+          <p role="status" className="text-sm text-amber-200">
+            {elegidosSinTildar.length} contacto(s) tienen una decisión elegida pero están destildados, así que
+            NO se van a guardar: {listaCorta(elegidosSinTildar)}.
           </p>
         )}
 
