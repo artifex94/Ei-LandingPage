@@ -145,6 +145,25 @@ describe("adaptador crm", () => {
     expect(res.datos).toHaveLength(1);
   });
 
+  it("un contacto cargado dos veces en la central NO deja la lista incompleta para siempre", async () => {
+    // /Rest/Search/Telefonos no proyecta clave primaria (ver FILA_TELEFONO):
+    // un contacto duplicado en la carga produce dos filas idénticas campo por
+    // campo, y las dos son reales. Si el ACL descartara una, la lista quedaría
+    // en completo:false eterno y /portal/cuentas/[id] no mostraría NUNCA los
+    // contactos de aviso de esa cuenta.
+    const { fetchMock } = mockSoftguardFetch({
+      "/Rest/Search/Telefonos": () =>
+        restList([FILA_TELEFONO, { ...FILA_TELEFONO }, { ...FILA_TELEFONO, tel_cnombre: "Otro" }], 3),
+    });
+
+    const res = await fetchContactosCuenta(16);
+
+    expect(res.completo).toBe(true);
+    expect(res.datos).toHaveLength(3);
+    // y sin pedir una página de más para "confirmar" el final
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).includes("Telefonos"))).toHaveLength(1);
+  });
+
   it("fetchContactosCuenta mapea los teléfonos de la cuenta y ordena por orden", async () => {
     mockSoftguardFetch({
       "/Rest/Search/Telefonos": () =>

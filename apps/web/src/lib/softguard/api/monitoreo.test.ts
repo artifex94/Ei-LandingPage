@@ -114,6 +114,31 @@ describe("adaptador monitoreo", () => {
     expect(res.datos.map((e) => e.id_evento)).toEqual(["900", "901", "902", "903", "904"]);
   });
 
+  it("fetchEventosPendientes con maxPaginas=1 hace UN request y avisa que la cola no entró", async () => {
+    // Es como lo llama el feed que se pollea cada 10 s: acota el gasto contra
+    // la central sin mentir — lo que no entra sale como completo:false.
+    const cola = Array.from({ length: 6 }, (_, i) => ({
+      ...FILA_EVENTO_PENDIENTE,
+      rec_iid: String(900 + i),
+    }));
+    const { fetchMock } = mockSoftguardFetch({
+      "/Rest/search/EventosPendientes": (url) => {
+        const start = Number(url.searchParams.get("start"));
+        const limit = Number(url.searchParams.get("limit"));
+        return restList(cola.slice(start, start + limit), cola.length);
+      },
+    });
+
+    const res = await fetchEventosPendientes(undefined, 2, 1);
+
+    expect(res.datos).toHaveLength(2);
+    expect(res.total).toBe(6);
+    expect(res.completo).toBe(false);
+    expect(
+      fetchMock.mock.calls.filter(([u]) => String(u).includes("EventosPendientes")),
+    ).toHaveLength(1);
+  });
+
   it("fetchEventosPendientes marca la cola INCOMPLETA cuando la central entrega menos alarmas de las que declara", async () => {
     // El caso más grave del ACL: alarmas sin atender que el portal no vio.
     // Tiene que salir con completo:false, nunca como una cola vacía y sana.

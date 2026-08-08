@@ -333,7 +333,8 @@ export async function syncEventosWebApi(): Promise<{
     if (listaIncompleta) {
       console.error(
         `[syncEventosWebApi] ALARMAS SIN IMPORTAR: la central informa ${pendientes.total} eventos ` +
-        `sin atender y solo se pudieron traer ${eventos.length} — el portal NO tiene la cola completa.`,
+        `sin atender y solo se pudieron traer ${eventos.length} (motivo: ${pendientes.motivo ?? "desconocido"}) ` +
+        `— el portal NO tiene la cola completa.`,
       );
     }
   } catch (err) {
@@ -345,20 +346,39 @@ export async function syncEventosWebApi(): Promise<{
   let nuevos = 0;
   let errors = 0;
 
+  // Las cuentas del lote, en UNA query. La cola puede traer miles de eventos y
+  // repite muchísimo la misma cuenta (una alarma por zona, reintentos del
+  // panel): resolverla por evento era un findFirst secuencial contra Supabase
+  // por cada fila, el triple de round-trips que upsertear el evento en sí.
+  const refs = [...new Set(eventos.map((e) => e.softguard_ref))];
+  const cuentasPorRef = new Map<string, { id: string; iid_softguard: number | null }>();
+  try {
+    const filas = await prisma.cuenta.findMany({
+      where:  { softguard_ref: { in: refs } },
+      select: { id: true, softguard_ref: true, iid_softguard: true },
+    });
+    for (const c of filas) cuentasPorRef.set(c.softguard_ref, { id: c.id, iid_softguard: c.iid_softguard });
+  } catch (err) {
+    // Sin el mapa los eventos se guardan igual, sin cuenta asociada (mismo
+    // resultado que una ref que no matchea) — no se pierde ninguna alarma.
+    console.error("[syncEventosWebApi] no se pudieron precargar las cuentas del lote:", err);
+    errors++;
+  }
+
   for (const ev of eventos) {
     try {
-      const cuenta = await prisma.cuenta.findFirst({
-        where:  { softguard_ref: ev.softguard_ref },
-        select: { id: true },
-      });
+      const cuenta = cuentasPorRef.get(ev.softguard_ref);
 
       // Backfill del iid interno de la central: solo viaja en los eventos (rec_iidcuenta),
       // no en el grid de cuentas. Lo necesita el portal para traer los contactos de aviso.
-      if (cuenta?.id && ev.iid_cuenta > 0) {
+      // Una sola vez por cuenta: el mapa se actualiza y los eventos siguientes
+      // de la misma cuenta ya no vuelven a escribir.
+      if (cuenta && cuenta.iid_softguard === null && ev.iid_cuenta > 0) {
         await prisma.cuenta.updateMany({
           where: { id: cuenta.id, iid_softguard: null },
           data:  { iid_softguard: ev.iid_cuenta },
         });
+        cuenta.iid_softguard = ev.iid_cuenta;
       }
 
       // Eventos pendientes = alarmas sin atender → estado NUEVO en el portal.

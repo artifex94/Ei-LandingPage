@@ -5,7 +5,11 @@ import { SoftGuardModulosPanel } from "@/components/admin/SoftGuardModulosPanel"
 import { SaludCronsPanel } from "@/components/admin/SaludCronsPanel";
 import { prisma } from "@/lib/prisma/client";
 import { obtenerSaludCrons, obtenerUltimasCorridasCron, obtenerUltimoResumenCron } from "@/lib/cron-salud";
-import { motivoAbortoAusenciasDeResumen } from "@/lib/softguard/resumen-cron";
+import {
+  motivoAbortoAusenciasDeResumen,
+  listasIncompletasDeResumen,
+  LISTAS_DEL_SYNC,
+} from "@/lib/softguard/resumen-cron";
 import { TutorialContextual } from "@/components/admin/TutorialContextual";
 
 const TUTORIAL_SOFTGUARD = [
@@ -62,6 +66,11 @@ export default async function SyncSoftGuardPage() {
   ]);
 
   const motivoAbortoAusencias = motivoAbortoAusenciasDeResumen(resumenSync);
+  // Listas que la central declaró más grandes de lo que entregó en la última
+  // corrida. Vivían enterradas en el JSON del resumen (el panel de crons lo
+  // trunca a 60 caracteres) y en un console.error del servidor: para el admin
+  // no existían.
+  const listasIncompletas = listasIncompletasDeResumen(resumenSync);
 
   return (
     <div className="max-w-2xl space-y-6">
@@ -126,6 +135,35 @@ export default async function SyncSoftGuardPage() {
           <span className="text-emerald-400 text-sm font-medium">Al día</span>
         )}
       </Link>
+
+      {/* Listas que la última corrida NO pudo traer enteras. Es lo más grave
+          que puede pasar en esta integración (alarmas sin atender que el portal
+          no importó) y hasta acá no se veía en ninguna pantalla. */}
+      {listasIncompletas.length > 0 && (
+        <section
+          role="status"
+          aria-labelledby="sg-incompletas-heading"
+          className="rounded-lg border border-amber-500/40 bg-amber-500/5 p-5 space-y-2"
+        >
+          <h2 id="sg-incompletas-heading" className="text-sm font-semibold text-amber-300">
+            La última sincronización trajo listas cortadas
+          </h2>
+          <p className="text-xs text-slate-400">
+            La central declara más filas de las que entregó, así que el portal está viendo{" "}
+            <strong className="text-slate-300">menos de lo que hay</strong> en:
+          </p>
+          <ul className="space-y-1 text-sm text-amber-300">
+            {listasIncompletas.map((lista) => (
+              <li key={lista}>· {LISTAS_DEL_SYNC[lista]}</li>
+            ))}
+          </ul>
+          <p className="text-xs text-slate-400">
+            Suele ser la central sobrecargada o una lista que se mueve mientras se la
+            recorre: la corrida siguiente puede traerla entera. Si se repite, revisá la
+            suite con el proveedor antes de confiar en estos números.
+          </p>
+        </section>
+      )}
 
       {/* Cuentas que la central dejó de listar — señal de baja, no baja.
           Se renderiza SIEMPRE: un recorrido inverso apagado (guarda abortada)

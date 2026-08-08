@@ -17,7 +17,7 @@ import {
   fetchModulosDesktop,
   fetchCodigosAlarma,
   fetchEventosHistoricoMM,
-  fetchEventosPendientes,
+  fetchEventosPendientesCount,
   fetchCuentasCount,
   fetchOrdenesServicioCount,
   type ModuloSuite,
@@ -108,11 +108,14 @@ export async function GET() {
     sondar("Eventos (grilla multimonitor)", () => fetchEventosHistoricoMM(1),
       (r) => (r.datos.length > 0 ? `último: ${r.datos[0].codigo} ${r.datos[0].descripcion}` : "sin eventos"),
     ),
-    // La sonda más importante del panel: si la cola de alarmas sin atender
-    // llega cortada, el portal está mirando menos alarmas de las que hay.
-    sondar("Cola de eventos pendientes", () => fetchEventosPendientes(),
-      (r) => (r.completo ? `${r.datos.length} sin atender` : `${r.datos.length} de ${r.total} sin atender`),
-      (r) => !r.completo,
+    // Cuántas alarmas sin atender tiene la central. Como `fetchCuentasCount`:
+    // el número sale del encabezado `total` en UN request. Drenar la cola acá
+    // (hasta 20 requests secuenciales) para imprimir un número sería pegarle a
+    // la central de producción por un diagnóstico. Si la cola llega cortada al
+    // portal, quien lo reporta es el cron en /admin/sync-softguard, que es el
+    // único que la drena entera.
+    sondar("Cola de eventos pendientes", () => fetchEventosPendientesCount(), (n) =>
+      `${n} sin atender`,
     ),
     sondar("Órdenes de servicio (SerTec)", () => fetchOrdenesServicioCount(), (n) =>
       `${n} órdenes`,

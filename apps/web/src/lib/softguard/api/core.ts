@@ -223,6 +223,24 @@ export const TAMANIO_PAGINA_DEFAULT = 500;
  */
 export const MAX_PAGINAS_DEFAULT = 20;
 
+/**
+ * Por qué una lista quedó incompleta. Es diagnóstico para el log/panel: los
+ * cuatro motivos se arreglan distinto (subir el tope, revisar la grilla,
+ * reintentar más tarde), y sin esto todos se ven como "vino cortada".
+ *
+ *   - `entrego-menos`   la central declara N filas y entregó menos.
+ *   - `sin-progreso`    una página repitió entera a las anteriores (la grilla
+ *                       ignora `start`).
+ *   - `tope-paginas`    se agotó `maxPaginas` (incluye los llamadores que lo
+ *                       fijan a propósito en 1).
+ *   - `conjunto-movido` la lista cambió MIENTRAS se la recorría (ver abajo).
+ */
+export type MotivoIncompleto =
+  | "entrego-menos"
+  | "sin-progreso"
+  | "tope-paginas"
+  | "conjunto-movido";
+
 /** Resultado crudo de recorrer todas las páginas de una grilla. */
 export interface ListaPaginada<T> {
   rows: T[];
@@ -232,6 +250,8 @@ export interface ListaPaginada<T> {
   completo: boolean;
   /** Páginas efectivamente pedidas (diagnóstico). */
   paginas: number;
+  /** Por qué quedó incompleta, o null si vino entera. */
+  motivo: MotivoIncompleto | null;
 }
 
 /**
@@ -249,16 +269,24 @@ export interface RespuestaSoftguard<T> {
   total: number;
   /** false = la lista vino INCOMPLETA (falta parte de lo que la central declara). */
   completo: boolean;
+  /**
+   * Por qué quedó incompleta (opcional: lo propagan los adaptadores de las
+   * listas cuyo corte hay que explicar en un log o en una pantalla).
+   */
+  motivo?: MotivoIncompleto | null;
 }
 
 /**
  * Huella de una fila para detectar páginas repetidas.
  *
- * Las filas de estas grillas son registros con clave única (`rec_iid`,
- * `cue_ncuenta`, `stc_inumero`, `cod_ccodigo`…), así que dos filas idénticas
- * campo por campo son LA MISMA fila servida dos veces, no dos registros
- * distintos. El orden de claves viene del JSON de la respuesta y es estable
- * entre páginas, así que serializar alcanza.
+ * OJO con qué se puede concluir de dos huellas iguales: no todas las grillas
+ * proyectan una clave primaria (`/Rest/Search/Telefonos` devuelve nombre,
+ * número, lista y orden — dos contactos cargados dos veces en la central son
+ * dos filas idénticas y AMBAS son reales). Por eso la comparación es por
+ * multiconjunto y por página: repetir dentro de la MISMA página es legítimo,
+ * repetir lo de una página ANTERIOR es la misma fila servida dos veces.
+ * El orden de claves viene del JSON de la respuesta y es estable entre
+ * páginas, así que serializar alcanza.
  */
 function huellaFila(fila: unknown): string {
   try {
@@ -284,6 +312,19 @@ function huellaFila(fila: unknown): string {
  *   - una página no trajo ninguna fila nueva  → completo: false (ver abajo)
  *   - se agotó `maxPaginas`                   → completo: false
  *
+ * ── El offset se aplica sobre un blanco móvil ────────────────────────────────
+ * Paginar por `start`/`limit` solo es correcto si entre request y request la
+ * lista es LA MISMA. La cola de alarmas sin atender no lo es: los operadores la
+ * vacían desde la suite mientras el portal la recorre. Si el conjunto se achica,
+ * el `start` de la página siguiente cae más adelante de lo que corresponde y las
+ * filas del corte NUNCA SE PIDEN — con un contador que igual cierra, porque
+ * `total` también bajó. Dos señales delatan ese movimiento y las dos fuerzan
+ * `completo: false` aunque las cuentas den:
+ *   - `total` DECRECE entre páginas → la lista se achicó bajo el offset.
+ *   - una página trae filas que ya vinieron en páginas anteriores → el orden no
+ *     es estable o la ventana se corrió (se ven las repetidas; las salteadas no).
+ * Es la regla de la casa: ante la duda, incompleta.
+ *
  * Un error de red/sesión que sobreviva al reintento de `restGet` PROPAGA y
  * tira toda la llamada: media lista con `completo: false` sería indistinguible
  * de una lista cortada por la central, y los llamadores ya saben degradar
@@ -299,10 +340,15 @@ export async function restGetTodo<T>(
   const maxPaginas    = Math.max(1, Math.trunc(opts.maxPaginas ?? MAX_PAGINAS_DEFAULT));
 
   const rows: T[] = [];
-  const vistas = new Set<string>();
+  /** huella → cuántas copias de esa fila ya se aceptaron en páginas ANTERIORES. */
+  const vistas = new Map<string, number>();
   let totalDeclarado: number | null = null;
+  let totalAnterior: number | null = null;
+  let conjuntoMovido = false;
   let paginas  = 0;
   let completo = false;
+  // Si el `for` termina sin ningún break, se agotó el tope de páginas.
+  let motivo: MotivoIncompleto | null = "tope-paginas";
 
   /**
    * `total` sirve de objetivo SOLO si es un número no negativo que no declara
@@ -324,7 +370,15 @@ export async function restGetTodo<T>(
     paginas = pagina;
 
     const t = Number(res?.total);
-    if (Number.isFinite(t) && t >= 0) totalDeclarado = Math.trunc(t);
+    if (Number.isFinite(t) && t >= 0) {
+      const declarado = Math.trunc(t);
+      // La lista SE ACHICÓ entre requests (típico: un operador atendió alarmas
+      // mientras recorríamos la cola). El `start` de esta página ya no apunta
+      // a donde apuntaba: hay filas que quedaron sin pedir.
+      if (totalAnterior !== null && declarado < totalAnterior) conjuntoMovido = true;
+      totalAnterior  = declarado;
+      totalDeclarado = declarado;
+    }
 
     const lote = Array.isArray(res?.rows) ? res.rows : [];
 
@@ -334,16 +388,27 @@ export async function restGetTodo<T>(
     if (lote.length === 0) {
       const meta = objetivo();
       completo = meta === null || rows.length >= meta;
+      motivo   = completo ? null : "entrego-menos";
       break;
     }
 
-    let nuevas = 0;
+    // Repetidas contra las páginas ANTERIORES, no contra esta: dos filas
+    // idénticas dentro del mismo lote son dos registros reales de una grilla
+    // que no proyecta clave (ver `huellaFila`), y descartar una sería perder
+    // un contacto de aviso de verdad.
+    const usadas = new Map<string, number>();
+    let nuevas    = 0;
+    let repetidas = 0;
     for (const fila of lote) {
-      const huella = huellaFila(fila);
-      if (vistas.has(huella)) continue;
-      vistas.add(huella);
+      const huella    = huellaFila(fila);
+      const enEstaPag = usadas.get(huella) ?? 0;
+      usadas.set(huella, enEstaPag + 1);
+      if (enEstaPag < (vistas.get(huella) ?? 0)) { repetidas++; continue; }
       rows.push(fila);
       nuevas++;
+    }
+    for (const [huella, veces] of usadas) {
+      vistas.set(huella, Math.max(vistas.get(huella) ?? 0, veces));
     }
 
     // SIN PROGRESO: la página trajo filas pero TODAS ya estaban. Es la firma
@@ -354,14 +419,28 @@ export async function restGetTodo<T>(
     // completo: true.
     if (nuevas === 0) {
       completo = false;
+      motivo   = "sin-progreso";
       break;
     }
+
+    // Solapamiento PARCIAL: parte de la página ya había venido. El orden que
+    // sirve la grilla no es estable o la ventana se corrió; en los dos casos
+    // puede haber filas salteadas que no dejan rastro.
+    if (repetidas > 0) conjuntoMovido = true;
 
     const meta = objetivo();
     if (meta !== null && rows.length >= meta) {
       completo = true;
+      motivo   = null;
       break;
     }
+  }
+
+  // El contador puede cerrar sobre un conjunto que cambió debajo: eso NO es
+  // una lista entera. Se devuelve lo que se pudo juntar, declarado incompleto.
+  if (conjuntoMovido) {
+    if (completo) motivo = "conjunto-movido";
+    completo = false;
   }
 
   return {
@@ -371,6 +450,7 @@ export async function restGetTodo<T>(
     total: Math.max(totalDeclarado ?? 0, rows.length),
     completo,
     paginas,
+    motivo,
   };
 }
 

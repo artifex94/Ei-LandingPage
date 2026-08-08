@@ -19,6 +19,7 @@ import {
   num,
   refCuenta,
   TAMANIO_PAGINA_DEFAULT,
+  MAX_PAGINAS_DEFAULT,
   type RespuestaSoftguard,
 } from "./core";
 import { parseFechaSoftguard } from "@/lib/fecha-ar";
@@ -177,18 +178,25 @@ export async function fetchEventosPendientesCount(): Promise<number> {
  * la descripción legible.
  *
  * ⚠ ES LA LISTA MÁS SENSIBLE DEL ACL: son alarmas que NADIE atendió todavía.
- * Acá la cola se DRENA ENTERA (a diferencia del histórico, que es "los últimos
- * N"): `tamanioPagina` es cuántas filas por request, no un tope de eventos.
- * Un `completo: false` significa que hay alarmas sin atender que el portal no
- * vio — el llamador tiene que reportarlo, nunca tragárselo.
+ * Por default la cola se DRENA ENTERA (a diferencia del histórico, que es "los
+ * últimos N"): `tamanioPagina` es cuántas filas por request, no un tope de
+ * eventos. Un `completo: false` significa que hay alarmas sin atender que el
+ * portal no vio — el llamador TIENE QUE REPORTARLO (log, sonda o cartel),
+ * nunca tragárselo. Esta función no loguea: el mismo dato desde un cron de 5
+ * minutos y desde un poll de 10 segundos necesita tratamientos distintos.
+ *
+ * `maxPaginas` acota el drenaje para los llamadores que no pueden permitirse
+ * una cascada de requests contra la central (el feed que se pollea lo fija en
+ * 1). Bajarlo NO oculta nada: si la cola no entra, sale `completo: false`.
  */
 export async function fetchEventosPendientes(
   catalogo?: CatalogoCodigos,
   tamanioPagina = 200,
+  maxPaginas = MAX_PAGINAS_DEFAULT,
 ): Promise<RespuestaSoftguard<WebEvento[]>> {
   const c = readConfig();
   const lista = await restGetTodo<RawEventoPendiente>(
-    c, "/Rest/search/EventosPendientes", {}, { tamanioPagina },
+    c, "/Rest/search/EventosPendientes", {}, { tamanioPagina, maxPaginas },
   );
   const datos = lista.rows.map((r) => {
     const codigo = s(r.rec_calarma);
@@ -210,11 +218,5 @@ export async function fetchEventosPendientes(
       estado_raw:    r.rec_nestado != null ? s(r.rec_nestado) : null,
     };
   });
-  if (!lista.completo) {
-    console.error(
-      `[fetchEventosPendientes] COLA DE ALARMAS INCOMPLETA: la central informa ${lista.total} ` +
-      `eventos sin atender y se pudieron traer ${datos.length} en ${lista.paginas} página(s).`,
-    );
-  }
-  return { datos, total: lista.total, completo: lista.completo };
+  return { datos, total: lista.total, completo: lista.completo, motivo: lista.motivo };
 }

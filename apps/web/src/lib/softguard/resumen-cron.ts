@@ -36,3 +36,43 @@ export function motivoAbortoAusenciasDeResumen(resumen: string | null | undefine
   const motivo = (cuentas as { motivoAbortoAusencias?: unknown }).motivoAbortoAusencias;
   return typeof motivo === "string" && motivo.trim() !== "" ? motivo : null;
 }
+
+/** Etiqueta legible de cada lista que el sync trae de la central. */
+export const LISTAS_DEL_SYNC = {
+  cuentas: "Padrón de cuentas",
+  eventos: "Cola de alarmas sin atender",
+  ots:     "Órdenes de servicio",
+} as const;
+
+export type ListaDelSync = keyof typeof LISTAS_DEL_SYNC;
+
+/**
+ * Qué listas de la última corrida vinieron CORTADAS (la central declara más
+ * filas de las que entregó).
+ *
+ * Sin esto, `eventos.listaIncompleta` y `ots.listaIncompleta` no llegan a
+ * ninguna pantalla: viven dentro del JSON de `CronRun.resumen`, que el panel de
+ * crons muestra truncado a 60 caracteres. Para alarmas sin atender que el
+ * portal NO importó —lo más grave que puede hacer esta integración— el único
+ * rastro era un `console.error` en el stdout del servidor, invisible en
+ * Hostinger. `cuentas` viaja de rebote por `motivoAbortoAusencias`, pero se
+ * incluye igual para que la pantalla las muestre a las tres con el mismo peso.
+ */
+export function listasIncompletasDeResumen(resumen: string | null | undefined): ListaDelSync[] {
+  if (!resumen) return [];
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(resumen);
+  } catch {
+    return []; // corrida en ERROR: el resumen es el mensaje de la excepción
+  }
+
+  if (typeof parsed !== "object" || parsed === null) return [];
+
+  return (Object.keys(LISTAS_DEL_SYNC) as ListaDelSync[]).filter((clave) => {
+    const job = (parsed as Record<string, unknown>)[clave];
+    if (typeof job !== "object" || job === null) return false;
+    return (job as { listaIncompleta?: unknown }).listaIncompleta === true;
+  });
+}

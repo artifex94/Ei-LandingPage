@@ -71,6 +71,23 @@ que repite filas ya vistas = el endpoint ignora la paginación) y manejo explíc
 `total` ausente, negativo o menor que las filas ya traídas (se descarta como objetivo y el
 `total` devuelto se corrige a las filas reales).
 
+**El offset se aplica sobre un blanco móvil.** Paginar por `start` solo es correcto si la
+lista es la misma entre request y request, y la cola de alarmas NO lo es: los operadores la
+vacían desde la suite mientras el portal la recorre (y las grillas se sirven sin un `sort`
+que garantice orden total, así que tampoco hay que darlo por estable). Si el conjunto se
+achica, `start` cae más adelante de lo que corresponde y hay filas que nunca se piden —
+con un contador que igual cierra, porque `total` también bajó. Dos señales delatan el
+movimiento y **las dos fuerzan `completo: false`** aunque las cuentas den: `total` que
+DECRECE entre páginas, y una página que trae filas ya vistas en páginas anteriores.
+`ListaPaginada.motivo` dice cuál fue (`conjunto-movido`, `sin-progreso`, `entrego-menos`,
+`tope-paginas`) y viaja al log del cron y a la sonda.
+
+Ojo con el dedup: la comparación es **por multiconjunto y contra las páginas anteriores**,
+nunca dentro de la misma página. `/Rest/Search/Telefonos` no proyecta clave primaria, así
+que un contacto cargado dos veces en la central son dos filas idénticas campo por campo y
+las dos son reales; descartar una dejaría la lista de llamados en `completo: false` para
+siempre (y con ella la pantalla de contactos del portal, que no muestra listas parciales).
+
 Todos los fetchers de lista devuelven `RespuestaSoftguard<T> = { datos, total, completo }`.
 **`completo: false` significa que la lista vino incompleta** y cada llamador tiene que
 decidir qué hacer con eso — nunca tratarla como entera:
@@ -78,8 +95,8 @@ decidir qué hacer con eso — nunca tratarla como entera:
 | Llamador | Qué hace con `completo: false` |
 |---|---|
 | `syncCuentasWebApi` | no infiere bajas (guarda (a) de `ausencias.ts`) y lo reporta en `listaIncompleta` |
-| `syncEventosWebApi` | `console.error` (alarmas sin importar) + `listaIncompleta` en el resumen del cron |
-| `syncEstadoOTWebApi` | no cierra OTs que no vio; lo reporta en `listaIncompleta` |
+| `syncEventosWebApi` | `console.error` (alarmas sin importar) + `listaIncompleta` en el resumen del cron, que **/admin/sync-softguard muestra en ámbar** (`listasIncompletasDeResumen`) |
+| `syncEstadoOTWebApi` | no cierra OTs que no vio; lo reporta en `listaIncompleta` (mismo cartel) |
 | `/api/admin/eventos-live` | `pendientesIncompletos: true` → el multimonitor avisa que puede haber eventos sin atender pintados como atendidos |
 | `/api/admin/softguard-status` | la sonda queda en ámbar con "LISTA INCOMPLETA" |
 | `/api/admin/contactos-cuenta` | responde `degradado: true` (faltan contactos a quien avisar) |
@@ -89,7 +106,24 @@ decidir qué hacer con eso — nunca tratarla como entera:
 
 Los `*Count` (`fetchCuentasCount`, `fetchOrdenesServicioCount`, `fetchEventosPendientesCount`)
 siguen con `restGet` y `limit: 1` a propósito: solo leen el `total` del encabezado, y traer
-la grilla entera para contarla sería martillar la central de gusto.
+la grilla entera para contarla sería martillar la central de gusto. Los usan el KPI de
+urgencias del dashboard y la sonda "Cola de eventos pendientes" de
+`/api/admin/softguard-status`.
+
+**Quién drena la cola entera y quién no.** `fetchEventosPendientes(catalogo, tamanioPagina,
+maxPaginas)` la drena por default, pero el gasto contra la central depende de cada llamador:
+
+| Llamador | Cadencia | Cuánto pide |
+|---|---|---|
+| `syncEventosWebApi` (cron) | cada 5 min | la cola ENTERA (páginas de 500) — es el único que la importa |
+| `/api/admin/eventos-live` | poll de 10 s, por pestaña abierta | **1 request** (`PENDIENTES_POR_POLL = 200`); lo que no entra sale como `pendientesIncompletos` |
+| `/api/admin/softguard-status` | a demanda | ninguno: cuenta con `fetchEventosPendientesCount()` |
+
+El cron además corre con **guarda de solapamiento** (`src/lib/cron-lock.ts`): el proveedor
+dispara cada 5 minutos aunque la corrida anterior siga viva, y dos corridas encabalgadas
+upsertean los mismos `EventoAlarma` peleándose el pool de Prisma. La segunda se saltea
+(`{ ok: false, saltada: true }`) y la marca vence a los 15 min, así que una corrida colgada
+no puede dejar el cron apagado.
 
 **Requisitos del usuario web** (si algo devuelve 0 filas, revisar acá): línea de receptora
 asignada, rango de cuentas y los módulos habilitados ("Monitoreo Web Remoto" destrabó la

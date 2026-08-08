@@ -5,8 +5,9 @@
  *
  * Fuente primaria: ReporteHistoricoMM de la API web de SoftGuard (:8080) — la
  * misma query que la grilla del MultiMonitor Web (últimos eventos recibidos) —
- * cruzada con EventosPendientes (cola de no atendidos) para derivar el estado
- * procesado/pendiente de cada evento.
+ * cruzada con EventosPendientes (cola de no atendidos, UNA página por poll —
+ * ver PENDIENTES_POR_POLL) para derivar el estado procesado/pendiente de cada
+ * evento.
  * SOLO LECTURA: no atiende ni procesa eventos en SoftGuard (eso se hace
  * manualmente en su módulo) y no persiste nada acá: la persistencia sigue
  * siendo responsabilidad del cron (/api/cron/softguard).
@@ -35,6 +36,24 @@ import {
 } from "@/lib/softguard/api";
 
 export const dynamic = "force-dynamic";
+
+/**
+ * Cuántas alarmas sin atender se traen por poll, en UN SOLO request.
+ *
+ * Este endpoint se pollea cada 10 s (POLL_MS) desde cada pestaña que tenga
+ * abierto el multimonitor. Drenar la cola entera acá sería una cascada de
+ * requests secuenciales contra la central por cada poll (y con la cola grande,
+ * un request que tarda más que el intervalo: los polls se apilan). La cola
+ * solo se drena entera en el cron, que corre cada 5 minutos.
+ *
+ * No se pierde información: si la cola no entra en la página, la respuesta
+ * sale con `pendientesIncompletos: true` y el board lo muestra.
+ */
+const PENDIENTES_POR_POLL = 200;
+
+/** Un aviso cada 5 minutos como mucho: 6 polls por minuto y por pestaña. */
+const MS_ENTRE_AVISOS_COLA = 5 * 60_000;
+let ultimoAvisoColaCortada = 0;
 
 export interface EventoLive {
   id: string;
@@ -175,15 +194,18 @@ export async function GET(req: NextRequest) {
     try {
       const [historico, colaPendientes] = await Promise.all([
         fetchEventosHistoricoMM(limit),
-        fetchEventosPendientes(),
+        // Una sola página: ver PENDIENTES_POR_POLL.
+        fetchEventosPendientes(undefined, PENDIENTES_POR_POLL, 1),
       ]);
       const recientes  = historico.datos;
       const pendientes = colaPendientes.datos;
       const pendientesIncompletos = !colaPendientes.completo;
-      if (pendientesIncompletos) {
+      if (pendientesIncompletos && Date.now() - ultimoAvisoColaCortada > MS_ENTRE_AVISOS_COLA) {
+        ultimoAvisoColaCortada = Date.now();
         console.error(
-          `[eventos-live] cola de pendientes incompleta (${pendientes.length} de ${colaPendientes.total}): ` +
-          `hay eventos sin atender que se van a mostrar como atendidos.`,
+          `[eventos-live] cola de pendientes incompleta (${pendientes.length} de ${colaPendientes.total}, ` +
+          `motivo: ${colaPendientes.motivo ?? "desconocido"}): hay eventos sin atender que se van a ` +
+          `mostrar como atendidos. El cartel del board lo avisa; este log sale como mucho cada 5 min.`,
         );
       }
       const sinAtender = new Set(pendientes.map((e) => e.id_evento));
