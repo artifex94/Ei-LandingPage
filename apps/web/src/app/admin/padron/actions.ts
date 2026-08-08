@@ -22,7 +22,6 @@ import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma/client";
 import { accionAdmin } from "@/lib/auth/guard";
 import { obtenerSourceIp, registrarAuditLoteTx, registrarAuditTx, type AuditParams } from "@/lib/audit";
-import { MAX_UPLOAD_BYTES } from "@/lib/constants/billing";
 import { UUID_RE } from "@/lib/constants/validation";
 import { conciliar } from "@/lib/padron/conciliacion";
 import { normalizarContacto } from "@/lib/padron/decisiones";
@@ -44,6 +43,7 @@ import {
   PLATAFORMA,
   ultimaImportacion,
 } from "@/lib/padron/repositorio";
+import { validarPlanilla } from "@/lib/padron/subida";
 import type { AccionDecision, EstadoAccionPadron, EstadoDecision } from "@/lib/padron/tipos";
 
 const RUTA = "/admin/padron";
@@ -88,45 +88,18 @@ const TX_DECISIONES = { maxWait: 20_000, timeout: 120_000 } as const;
 // ── Importar el export de Treinta ────────────────────────────────────────────
 
 /**
- * Extensiones y tipos MIME aceptados.
- *
- * El `accept` del input es SÓLO comodidad: se puede saltear con curl. La
- * validación real de contenido la hace el parser, que exige una hoja con
- * Contacto, Producto, Cant. y Total; esto es el primer filtro barato para no
- * cargar en memoria y abrir con la librería de planillas cualquier cosa que
- * llegue por el formulario.
+ * El filtro barato del archivo vive en `src/lib/padron/subida.ts` y lo comparten
+ * las dos subidas de la pantalla: la planilla de deudas de Treinta y el reporte
+ * de cuentas de SoftGuard. La validación real de contenido la hace el parser,
+ * que exige una hoja con Contacto, Producto, Cant. y Total.
  */
-const EXTENSIONES_PERMITIDAS = new Set(["xlsx", "xls"]);
-
-const MIME_PERMITIDOS = new Set([
-  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", // .xlsx
-  "application/vnd.ms-excel", // .xls, y lo que mandan varios navegadores por .xlsx
-  "application/octet-stream", // Windows sin la asociación de tipo registrada
-  // El navegador manda la cadena VACÍA cuando el sistema operativo no tiene
-  // registrado el tipo de la extensión: una máquina sin Office, o un archivo que
-  // llegó por WhatsApp o Drive. El archivo es un .xlsx perfectamente legible y
-  // rechazarlo mandaba a bajarlo de nuevo, que es lo único que NO lo arregla.
-  "",
-]);
-
 function validarArchivo(valor: FormDataEntryValue | null): { archivo: File } | { error: string } {
-  if (!(valor instanceof File) || valor.size === 0) {
-    return { error: "No se recibió ningún archivo." };
-  }
-
-  const extension = valor.name.split(".").pop()?.toLowerCase() ?? "";
-  if (!EXTENSIONES_PERMITIDAS.has(extension)) {
-    return { error: "El archivo tiene que ser la planilla que descargás de Treinta (.xlsx)." };
-  }
-  if (!MIME_PERMITIDOS.has(valor.type)) {
-    return {
-      error: "El archivo no parece una planilla de Excel. Descargalo de nuevo desde Treinta y subilo sin abrirlo.",
-    };
-  }
-  if (valor.size > MAX_UPLOAD_BYTES) {
-    return { error: "El archivo supera los 5 MB." };
-  }
-  return { archivo: valor };
+  const archivo = valor instanceof File ? valor : null;
+  const error = validarPlanilla(
+    archivo && { nombre: archivo.name, tipo: archivo.type, tamano: archivo.size },
+    { que: "la planilla que descargás de Treinta", desde: "Treinta" },
+  );
+  return error ? { error } : { archivo: archivo as File };
 }
 
 /**
