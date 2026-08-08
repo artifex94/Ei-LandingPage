@@ -106,6 +106,26 @@ export interface ReservasPrevias {
   contactos: ReadonlySet<string>;
 }
 
+/**
+ * Un vínculo tal como está guardado, con lo que la pantalla necesita mostrar y
+ * lo que necesita para poder deshacerlo.
+ *
+ * `decidido_en` viaja como texto YA FORMATEADO y no como `Date`: lo arma el
+ * servidor con el huso de Argentina fijo, así el cliente no vuelve a formatear
+ * con el huso del navegador y no hay dos versiones de la misma hora.
+ */
+export interface VinculoGuardado {
+  id: string;
+  contacto_externo: string;
+  estado: EstadoDecision;
+  perfil_id: string | null;
+  /** Nombre del titular vinculado, o null si el vínculo no apunta a ninguno. */
+  perfil_nombre: string | null;
+  notas: string | null;
+  decidido_por: string | null;
+  decidido_en: string | null;
+}
+
 /** La propuesta completa para un contacto de Treinta. */
 export interface PropuestaVinculo {
   contacto: string;
@@ -122,3 +142,23 @@ export interface PropuestaVinculo {
   /** Los códigos del contacto resuelven a titulares DISTINTOS: hallazgo de auditoría. */
   conflicto_titular: boolean;
 }
+
+// ── Contrato de las acciones de la pantalla ──────────────────────────────────
+//
+// Viven acá y no en `src/app/admin/padron/actions.ts` por lo mismo que explica
+// el encabezado de este archivo: un módulo `"use server"` sólo puede exportar
+// funciones asíncronas.
+
+/**
+ * Lo que devuelve cualquier acción del padrón, para `useActionState`.
+ *
+ * Se llena UNO de los dos campos: `error` con lo que salió mal en criollo, u
+ * `ok` con lo que efectivamente se guardó. Nunca los dos.
+ */
+export interface EstadoAccionPadron {
+  error?: string;
+  ok?: string;
+}
+
+/** Qué se resolvió sobre un contacto. `vincular` es la única que pide titular. */
+export type AccionDecision = "vincular" | "descartar" | "sin_cliente" | "ignorar";

@@ -240,3 +240,55 @@ describe("AdminSidebar — sección Tesorería", () => {
     ).toHaveAttribute("aria-expanded", "true");
   });
 });
+
+describe("AdminSidebar — sección Sistema", () => {
+  beforeEach(() => {
+    pathname = "/admin/dashboard";
+    localStorage.clear();
+  });
+
+  function hrefsDeSistema(): string[] {
+    const lista = document.getElementById("nav-section-sistema");
+    if (!lista) throw new Error("No existe la sección sistema");
+    return within(lista)
+      .getAllByRole("link")
+      .map((l) => l.getAttribute("href") ?? "");
+  }
+
+  it("el padrón queda al lado de Higienizar BD, entre las herramientas de datos", () => {
+    render(<AdminSidebar nombreAdmin="Ramiro" />);
+    expect(hrefsDeSistema()).toEqual([
+      "/admin/configuracion",
+      "/admin/sync-softguard",
+      "/admin/importar",
+      "/admin/higienizar",
+      "/admin/padron",
+      "/admin/auditoria",
+    ]);
+  });
+
+  it("el padrón NO lleva badge: un contador roto tira abajo todo /admin", () => {
+    render(<AdminSidebar nombreAdmin="Ramiro" />);
+    const lista = document.getElementById("nav-section-sistema")!;
+    const link = within(lista)
+      .getAllByRole("link")
+      .find((l) => l.getAttribute("href") === "/admin/padron");
+    expect(link).toHaveTextContent("Padrón");
+    // Sin badge no hay ningún dígito colgando del item.
+    expect(link?.textContent).toBe("Padrón");
+  });
+
+  it("entrar directo al padrón abre la sección Sistema", () => {
+    pathname = "/admin/padron";
+    render(<AdminSidebar nombreAdmin="Ramiro" />);
+    expect(
+      within(navDesktop()).getByRole("button", { name: /Sistema/ })
+    ).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("colapsado, el padrón viaja con su label accesible y sin contador", () => {
+    localStorage.setItem("admin-sidebar-colapsado", "1");
+    render(<AdminSidebar nombreAdmin="Ramiro" />);
+    expect(within(navDesktop()).getByRole("link", { name: "Padrón" })).toHaveAttribute("title", "Padrón");
+  });
+});

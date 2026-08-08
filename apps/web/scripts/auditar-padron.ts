@@ -54,10 +54,8 @@
  * listan aparte para que Rami las confirme, pero NO suman cuentas.
  */
 
-import { createHash } from "node:crypto";
 import { basename } from "node:path";
 import { readFileSync } from "node:fs";
-import * as XLSX from "xlsx";
 import { prisma } from "@/lib/prisma/client";
 import { tarifaEstandarVigente, cargarCatalogo, contratacionesVigentes } from "@/lib/servicios/catalogo";
 // Aliaseado: `cargarPadron` tiene un acumulador local llamado `importeMensual`
@@ -65,24 +63,30 @@ import { tarifaEstandarVigente, cargarCatalogo, contratacionesVigentes } from "@
 import { conceptosDeCuenta, importeMensual as importeDeConceptos } from "@/lib/tarifario";
 import {
   agruparPorContacto,
-  clasificarProducto,
+  clavePeriodo,
+  etiquetaPeriodo,
   filasDeAbono,
   filasNoAbono,
-  parsearConsolidado,
+  parsearClavePeriodo,
+  periodoMasReciente,
   productosDelPeriodo,
   type FilaDescartada,
   type FilaTreinta,
   type PeriodoAuditoria,
 } from "@/lib/padron/parseo-treinta";
-import { proponerVinculos } from "@/lib/padron/matcheo";
+import { leerConsolidado, type ConsolidadoLeido } from "@/lib/padron/lectura-xlsx";
+import { conciliar } from "@/lib/padron/conciliacion";
+import { guardarImportacion, type ResultadoImportacion } from "@/lib/padron/persistencia";
 import {
-  aplicarDecisiones,
+  aTitularBase,
+  cargarDecisiones,
+  cargarPerfilesDelPadron,
+  type DecisionesGuardadas,
+} from "@/lib/padron/repositorio";
+import {
   decididosSinTitular,
-  normalizarContacto,
-  reservasDeDecisiones,
   resumirDecisiones,
   type ContactoDecidido,
-  type DecisionPrevia,
   type ResumenDecisiones,
 } from "@/lib/padron/decisiones";
 import {
@@ -103,9 +107,6 @@ import type { PropuestaVinculo, TitularBase } from "@/lib/padron/tipos";
 const XLSX_POR_DEFECTO =
   "/mnt/c/Users/rami_/Downloads/61656331-3066-5433-b565-636139623139-070826155736.xlsx";
 
-/** Plataforma externa de esta auditoría. Hoy hay una sola. */
-const PLATAFORMA = "TREINTA" as const;
-
 /** Autor del AuditLog cuando corre `--aplicar` desde la consola. */
 const AUTOR_ID = "system";
 const AUTOR_NOMBRE = "Script auditar-padron";
@@ -123,11 +124,7 @@ function argBandera(nombre: string): boolean {
 
 function argPeriodo(): PeriodoAuditoria | null {
   const raw = argTexto("periodo");
-  if (!raw) return null;
-  const m = /^(\d{4})-(\d{1,2})$/.exec(raw.trim());
-  if (!m) return null;
-  const mes = Number(m[2]);
-  return mes >= 1 && mes <= 12 ? { mes, anio: Number(m[1]) } : null;
+  return raw ? parsearClavePeriodo(raw) : null;
 }
 
 // ── Formato ──────────────────────────────────────────────────────────────────
@@ -173,52 +170,9 @@ const NOMBRES_MES = [
   "diciembre",
 ];
 
-const etiquetaPeriodo = (p: PeriodoAuditoria) => `${NOMBRES_MES[p.mes - 1]} ${p.anio}`;
-const clavePeriodo = (fecha: Date) => `${fecha.getUTCFullYear()}-${String(fecha.getUTCMonth() + 1).padStart(2, "0")}`;
-
-// ── Lectura del archivo ──────────────────────────────────────────────────────
-
-interface Consolidado {
-  hoja: string;
-  filas: FilaTreinta[];
-  descartadas: FilaDescartada[];
-  /**
-   * SHA-256 del contenido del archivo. Junto con el período auditado forma la
-   * identidad de la importación: dos corridas del mismo export sobre el mismo
-   * período actualizan la misma fila, así `--aplicar` es idempotente sin
-   * depender del nombre del archivo (que Treinta genera con un timestamp
-   * distinto en cada descarga).
-   */
-  hash: string;
-}
-
-/**
- * Elige la hoja del consolidado por CONTENIDO, no por nombre ni por posición:
- * la primera cuyo encabezado tenga Contacto, Producto, Cant. y Total. La hoja
- * "Deudas" no tiene Producto ni Cant., así que queda descartada sola.
- */
-function leerConsolidado(ruta: string): Consolidado {
-  const bytes = readFileSync(ruta);
-  const hash = createHash("sha256").update(bytes).digest("hex");
-  const libro = XLSX.read(bytes, { type: "buffer" });
-  const errores: string[] = [];
-
-  for (const hoja of libro.SheetNames) {
-    const matriz = XLSX.utils.sheet_to_json<unknown[]>(libro.Sheets[hoja], {
-      header: 1,
-      raw: true,
-      blankrows: true,
-    });
-    try {
-      const { filas, descartadas } = parsearConsolidado(matriz);
-      return { hoja, filas, descartadas, hash };
-    } catch (err) {
-      errores.push(`  · ${hoja}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  throw new Error(`Ninguna hoja del archivo es un consolidado de Treinta.\n${errores.join("\n")}`);
-}
+/** "2026-08" a partir de la fecha de UNA fila, para el histograma de antigüedad. */
+const claveDeFecha = (fecha: Date) =>
+  clavePeriodo({ mes: fecha.getUTCMonth() + 1, anio: fecha.getUTCFullYear() });
 
 // ── Padrón del portal ────────────────────────────────────────────────────────
 
@@ -254,20 +208,11 @@ interface PadronPortal {
 }
 
 async function cargarPadron(tarifaEstandar: number, al: Date): Promise<PadronPortal> {
-  const perfiles = await prisma.perfil.findMany({
-    where: { rol: "CLIENTE", cuentas: { some: { estado: { not: "BAJA_DEFINITIVA" } } } },
-    select: {
-      id: true,
-      nombre: true,
-      telefono: true,
-      cuentas: {
-        where: { estado: { not: "BAJA_DEFINITIVA" } },
-        select: { id: true, softguard_ref: true, estado: true, costo_mensual: true },
-        orderBy: { softguard_ref: "asc" },
-      },
-    },
-    orderBy: { nombre: "asc" },
-  });
+  // La consulta vive en `src/lib/padron/repositorio.ts` porque define QUIÉN ES
+  // DEL PADRÓN VIVO, y la pantalla `/admin/padron` tiene que usar exactamente la
+  // misma definición: con dos `where` distintos, la consola y la pantalla darían
+  // dos brechas y ninguna sería falsa.
+  const perfiles = await cargarPerfilesDelPadron();
 
   // El importe del portal se calcula con LA MISMA función que usa el cierre
   // mensual, no con `costo_mensual`. Ese campo quedó como override legacy y hoy
@@ -309,13 +254,7 @@ async function cargarPadron(tarifaEstandar: number, al: Date): Promise<PadronPor
       importe += importeDeCuenta(cuenta);
     }
 
-    const titular: TitularBase = {
-      perfil_id: perfil.id,
-      nombre: perfil.nombre,
-      telefono: perfil.telefono,
-      refs: perfil.cuentas.map((c) => c.softguard_ref),
-      cuentas: perfil.cuentas.length,
-    };
+    const titular = aTitularBase(perfil);
 
     importePorTitular.set(perfil.id, importe);
     todos.push(titular);
@@ -379,82 +318,14 @@ async function cargarCuotasEmitidas(periodo: PeriodoAuditoria): Promise<CuotasEm
 }
 
 // ── Decisiones guardadas ─────────────────────────────────────────────────────
-
-/**
- * Un vínculo VINCULADO cuyo titular ya no está en el padrón vivo: el perfil se
- * quedó sin ninguna cuenta fuera de BAJA_DEFINITIVA, o dejó de ser CLIENTE, o
- * (raro, porque el CHECK de la base lo frena) se borró y la FK lo dejó en null.
- * La decisión NO se aplica —no hay a quién apuntar— y el informe la muestra,
- * porque un vínculo huérfano es trabajo humano que se está por perder.
- */
-interface VinculoHuerfano {
-  contacto: string;
-  perfil_id: string | null;
-  perfil_nombre: string | null;
-}
-
-interface DecisionesGuardadas {
-  decisiones: DecisionPrevia[];
-  huerfanos: VinculoHuerfano[];
-  /** Vínculos en PENDIENTE: propuestas guardadas, todavía sin revisar. */
-  pendientes: number;
-}
-
-/**
- * Trae de la base lo que un humano ya decidió sobre los contactos de Treinta.
- *
- * Se leen TODOS los vínculos de la plataforma (son ~100 filas) y no sólo los del
- * export de hoy: hace falta el padrón completo de decisiones para poder avisar
- * que un contacto volvió con otra grafía.
- */
-async function cargarDecisiones(padron: PadronPortal): Promise<DecisionesGuardadas> {
-  const filas = await prisma.vinculoExterno.findMany({
-    where: { plataforma: PLATAFORMA },
-    select: {
-      contacto_externo: true,
-      estado: true,
-      notas: true,
-      perfil_id: true,
-      perfil: { select: { nombre: true } },
-    },
-    orderBy: { contacto_externo: "asc" },
-  });
-
-  const porPerfil = new Map(padron.todos.map((t) => [t.perfil_id, t]));
-  const decisiones: DecisionPrevia[] = [];
-  const huerfanos: VinculoHuerfano[] = [];
-  let pendientes = 0;
-
-  for (const fila of filas) {
-    if (fila.estado === "PENDIENTE") pendientes++;
-
-    const titular = fila.perfil_id ? (porPerfil.get(fila.perfil_id) ?? null) : null;
-
-    // VINCULADO sin titular vivo: la decisión no se puede aplicar. Dejarla
-    // pasar con `titular: null` la haría comportarse como un DESCARTADO —
-    // vaciaría los candidatos y el contacto desaparecería de la revisión
-    // humana justo cuando MÁS falta hace mirarlo.
-    if (fila.estado === "VINCULADO" && !titular) {
-      huerfanos.push({
-        contacto: fila.contacto_externo,
-        perfil_id: fila.perfil_id,
-        perfil_nombre: fila.perfil?.nombre ?? null,
-      });
-      continue;
-    }
-
-    // El estado viene tipado con el enum de Prisma: si algún día se agrega un
-    // valor nuevo en la base y no en `EstadoDecision`, esta línea no compila.
-    decisiones.push({
-      contacto_externo: normalizarContacto(fila.contacto_externo),
-      estado: fila.estado,
-      titular,
-      notas: fila.notas,
-    });
-  }
-
-  return { decisiones, huerfanos, pendientes };
-}
+//
+// La lectura vive en `src/lib/padron/repositorio.ts` (`cargarDecisiones`): la
+// comparte con la pantalla `/admin/padron`. Lo que se comparte no es la consulta
+// sino la REGLA de qué hacer con un VINCULADO cuyo titular ya no está en el
+// padrón vivo — esa decisión no se puede aplicar, y dejarla pasar con el titular
+// en null la haría comportarse como un DESCARTADO: vaciaría los candidatos y el
+// contacto desaparecería de la revisión humana justo cuando más falta hace
+// mirarlo.
 
 // ── Secciones del informe ────────────────────────────────────────────────────
 
@@ -490,7 +361,7 @@ function seccionArchivo(
   // está. Si fuera un export de facturación, todos los meses tendrían el mismo
   // tamaño que el último.
   const porPeriodo = new Map<string, number>();
-  for (const fila of filas) porPeriodo.set(clavePeriodo(fila.fecha), (porPeriodo.get(clavePeriodo(fila.fecha)) ?? 0) + 1);
+  for (const fila of filas) porPeriodo.set(claveDeFecha(fila.fecha), (porPeriodo.get(claveDeFecha(fila.fecha)) ?? 0) + 1);
   const ultimos = [...porPeriodo.entries()].sort().slice(-6);
 
   console.log("\n  Antigüedad de la deuda que quedó en el archivo (filas por período):");
@@ -967,204 +838,21 @@ function seccionPreguntas(preguntas: string[]) {
 }
 
 // ── Persistencia (--aplicar) ─────────────────────────────────────────────────
+//
+// La escritura vive en `src/lib/padron/persistencia.ts`
+// (`guardarImportacion`): la comparte con la pantalla `/admin/padron`. Las
+// reglas que se comparten son las que no se pueden repetir de memoria sin
+// equivocarse —la identidad por (hash, período), el borrado y reescritura de las
+// filas, y sobre todo el "nunca pisar una decisión"—, y una segunda copia es una
+// segunda oportunidad de perder trabajo humano.
 
-interface ResultadoAplicar {
-  importacion_id: string;
-  /** `true` si el archivo ya se había importado antes (mismo SHA-256). */
-  reimportacion: boolean;
-  filas: number;
-  vinculosCreados: number;
-  /** Propuestas que ya existían en PENDIENTE y se refrescaron con este matcheo. */
-  vinculosActualizados: number;
-  /** Decisiones humanas que se encontraron y NO se tocaron. */
-  vinculosRespetados: number;
-}
-
-/**
- * Persiste el snapshot de la corrida y las propuestas del matcher.
- *
- * TODO EN UNA TRANSACCIÓN. A medio aplicar es peor que no aplicar: quedaría una
- * importación sin sus filas, o filas sin sus vínculos, y la próxima corrida
- * partiría de un estado que nadie sabe leer.
- *
- * LO QUE NUNCA HACE
- * Pisar una decisión. Un vínculo en cualquier estado que no sea PENDIENTE es
- * trabajo humano: se cuenta y se deja intacto. Sólo se refrescan las propuestas
- * que todavía nadie miró, para que un matcher mejorado se refleje en ellas.
- *
- * `propuestas` tiene que ser la salida CRUDA de `proponerVinculos`, sin las
- * decisiones aplicadas: lo que se guarda es lo que el matcher propuso, no la
- * conclusión del informe.
- */
-async function aplicar(datos: {
-  consolidado: Consolidado;
-  ruta: string;
-  periodo: PeriodoAuditoria;
-  filas: FilaTreinta[];
-  abono: FilaTreinta[];
-  contactos: { contacto: string; cuentas: number; importe: number }[];
-  propuestas: PropuestaVinculo[];
-  importadoPor: string;
-}): Promise<ResultadoAplicar> {
-  const { consolidado, ruta, periodo, filas, abono, contactos, propuestas, importadoPor } = datos;
-
-  const periodoTexto = `${periodo.anio}-${String(periodo.mes).padStart(2, "0")}`;
-  const cuentas = contactos.reduce((a, c) => a + c.cuentas, 0);
-  const importeTotal = contactos.reduce((a, c) => a + c.importe, 0);
-
-  return prisma.$transaction(
-    async (tx) => {
-      // La identidad es (archivo_hash, periodo), NO el hash solo. El mismo
-      // archivo trae 6 meses y `--periodo=` existe para auditarlos: con el hash
-      // como única llave, auditar julio pisaba el snapshot de agosto —período,
-      // contactos, cuentas e importe— y lo informaba como "re-corrida inocua".
-      const identidad = { archivo_hash_periodo: { archivo_hash: consolidado.hash, periodo: periodoTexto } };
-      const yaEstaba = await tx.importacionExterna.findUnique({
-        where: identidad,
-        select: { id: true },
-      });
-
-      const cabecera = {
-        plataforma: PLATAFORMA,
-        archivo_nombre: basename(ruta),
-        periodo: periodoTexto,
-        // El export no declara su fecha de generación en ninguna celda que el
-        // parser lea hoy. Queda en null antes que inventarla desde el nombre
-        // del archivo, que es un identificador opaco de Treinta.
-        generado_el: null,
-        filas_total: filas.length,
-        filas_abono: abono.length,
-        contactos: contactos.length,
-        cuentas,
-        importe_total: importeTotal,
-        importado_por: importadoPor,
-      };
-
-      const importacion = await tx.importacionExterna.upsert({
-        where: identidad,
-        create: { archivo_hash: consolidado.hash, ...cabecera },
-        update: cabecera,
-      });
-
-      // Re-importar el mismo archivo borra y reescribe SUS filas. Es lo que
-      // hace la corrida idempotente y además deja que una mejora del parser se
-      // refleje en el histórico en vez de convivir con la lectura vieja.
-      await tx.filaExterna.deleteMany({ where: { importacion_id: importacion.id } });
-      await tx.filaExterna.createMany({
-        data: filas.map((fila) => ({
-          importacion_id: importacion.id,
-          fila: fila.fila,
-          fecha: fila.fecha,
-          vendedor: fila.vendedor || null,
-          descripcion: fila.descripcion,
-          contacto_externo: normalizarContacto(fila.contacto),
-          producto: fila.producto,
-          // Contra el mes de SU propia fecha, no contra el período auditado:
-          // una fila de junio guardada en la corrida de agosto queda
-          // clasificada por lo que es.
-          es_abono: clasificarProducto(fila.producto, {
-            mes: fila.fecha.getUTCMonth() + 1,
-            anio: fila.fecha.getUTCFullYear(),
-          }),
-          cantidad: fila.cantidad,
-          precio_unit: fila.precio_unitario,
-          total: fila.total,
-        })),
-      });
-
-      const claves = propuestas.map((p) => normalizarContacto(p.contacto));
-      const existentes = await tx.vinculoExterno.findMany({
-        where: { plataforma: PLATAFORMA, contacto_externo: { in: claves } },
-        select: { id: true, contacto_externo: true, estado: true },
-      });
-      const porContacto = new Map(existentes.map((v) => [v.contacto_externo, v]));
-
-      const nuevos: {
-        plataforma: typeof PLATAFORMA;
-        contacto_externo: string;
-        contacto_norm: string;
-        perfil_id: string | null;
-        confianza: string;
-        senal: string | null;
-      }[] = [];
-      let vinculosActualizados = 0;
-      let vinculosRespetados = 0;
-
-      for (const propuesta of propuestas) {
-        const contacto_externo = normalizarContacto(propuesta.contacto);
-        const previo = porContacto.get(contacto_externo);
-        const datosDelMatcheo = {
-          contacto_norm: propuesta.contacto_norm,
-          perfil_id: propuesta.elegido?.perfil_id ?? null,
-          confianza: propuesta.confianza,
-          senal: propuesta.elegido?.senal ?? null,
-        };
-
-        if (!previo) {
-          nuevos.push({ plataforma: PLATAFORMA, contacto_externo, ...datosDelMatcheo });
-          continue;
-        }
-
-        // Cualquier estado que no sea PENDIENTE es una decisión humana: intacta.
-        if (previo.estado !== "PENDIENTE") {
-          vinculosRespetados++;
-          continue;
-        }
-
-        await tx.vinculoExterno.update({ where: { id: previo.id }, data: datosDelMatcheo });
-        vinculosActualizados++;
-      }
-
-      if (nuevos.length > 0) await tx.vinculoExterno.createMany({ data: nuevos });
-
-      const resumen = {
-        archivo: basename(ruta),
-        archivo_hash: consolidado.hash,
-        periodo: periodoTexto,
-        reimportacion: yaEstaba !== null,
-        filas_persistidas: filas.length,
-        contactos: contactos.length,
-        cuentas,
-        importe_total: importeTotal,
-        vinculos_creados: nuevos.length,
-        vinculos_actualizados: vinculosActualizados,
-        decisiones_respetadas: vinculosRespetados,
-      };
-
-      await tx.auditLog.create({
-        data: {
-          admin_id: AUTOR_ID,
-          admin_nombre: AUTOR_NOMBRE,
-          accion: "PADRON_IMPORTADO",
-          entidad: "importacion_externa",
-          entidad_id: importacion.id,
-          detalle: JSON.stringify(resumen),
-          justification: `Importación del export de ${PLATAFORMA} por ${importadoPor}`,
-        },
-      });
-
-      return {
-        importacion_id: importacion.id,
-        reimportacion: yaEstaba !== null,
-        filas: filas.length,
-        vinculosCreados: nuevos.length,
-        vinculosActualizados,
-        vinculosRespetados,
-      };
-    },
-    // El export real trae ~157 filas y ~104 contactos contra una base remota:
-    // los 5 s de la transacción interactiva por defecto quedan justos.
-    { timeout: 120_000, maxWait: 20_000 },
-  );
-}
-
-function seccionAplicado(resultado: ResultadoAplicar, importadoPor: string) {
+function seccionAplicado(resultado: ResultadoImportacion, importadoPor: string) {
   const fila = (etiqueta: string, valor: string) => console.log(`  ${etiqueta.padEnd(32)}: ${valor}`);
 
   console.log(`\n${linea("═")}`);
   console.log("  PERSISTENCIA — qué se escribió");
   console.log(linea("═"));
-  fila("Importación", resultado.importacion_id);
+  fila("Importación", resultado.importacionId);
   fila(
     "Archivo",
     resultado.reimportacion
@@ -1186,22 +874,17 @@ async function main() {
   const modoAplicar = argBandera("aplicar");
   const importadoPor = argTexto("por") ?? "script:auditar-padron";
 
-  const consolidado = leerConsolidado(ruta);
+  const consolidado: ConsolidadoLeido = leerConsolidado(readFileSync(ruta));
   const { hoja, filas, descartadas } = consolidado;
-  if (filas.length === 0) {
-    console.error("❌ El consolidado no tiene ninguna fila de venta.");
-    process.exit(1);
-  }
 
   // Sin `--periodo`, se audita el mes más reciente que aparece en el archivo.
   // Es file-driven a propósito: correr el mismo export dos meses después tiene
   // que dar el mismo informe, cosa que no pasaría si se usara la fecha de hoy.
-  const periodo =
-    argPeriodo() ??
-    (() => {
-      const ultima = filas.reduce((max, f) => (f.fecha > max ? f.fecha : max), filas[0].fecha);
-      return { mes: ultima.getUTCMonth() + 1, anio: ultima.getUTCFullYear() };
-    })();
+  const periodo = argPeriodo() ?? periodoMasReciente(filas);
+  if (!periodo) {
+    console.error("❌ El consolidado no tiene ninguna fila de venta.");
+    process.exit(1);
+  }
 
   const abono = filasDeAbono(filas, periodo);
 
@@ -1237,17 +920,14 @@ async function main() {
   // matcher es quien reparte los titulares y necesita saber cuáles ya se llevó
   // una decisión y cuáles quedaron libres porque el contacto que los tenía fue
   // descartado. Aplicarlas sólo al final dejaba ese reparto congelado.
-  const guardadas = await cargarDecisiones(padron);
+  const guardadas: DecisionesGuardadas = await cargarDecisiones(padron.todos);
 
   // `propuestasCrudas` es lo que el matcher propone MIRANDO SÓLO LOS NOMBRES.
   // Es lo que se persiste, porque es la propuesta cuya trazabilidad interesa.
   // El informe, en cambio, se arma con las decisiones ya aplicadas encima.
-  const propuestasCrudas = proponerVinculos(
-    contactos,
-    padron.todos,
-    reservasDeDecisiones(contactos, guardadas.decisiones),
-  );
-  const propuestas = aplicarDecisiones(propuestasCrudas, guardadas.decisiones);
+  // Las tres llamadas —reservar, proponer, aplicar— viven juntas en `conciliar`
+  // porque el orden importa y la pantalla tiene que correr exactamente el mismo.
+  const { propuestasCrudas, propuestas } = conciliar(contactos, padron.todos, guardadas.decisiones);
   const resumenDecisiones = resumirDecisiones(propuestas, guardadas.decisiones);
 
   const brecha = reconciliarBrecha(padron.titulares, propuestas);
@@ -1278,15 +958,15 @@ async function main() {
   seccionPreguntas(preguntasParaRami({ periodo, abono, sueltas, padron, diferencias, decididos, brecha }));
 
   if (modoAplicar) {
-    const resultado = await aplicar({
-      consolidado,
-      ruta,
+    const resultado = await guardarImportacion(prisma, {
+      hash: consolidado.hash,
+      archivoNombre: basename(ruta),
       periodo,
       filas,
-      abono,
+      filasAbono: abono.length,
       contactos,
       propuestas: propuestasCrudas,
-      importadoPor,
+      autor: { id: AUTOR_ID, nombre: AUTOR_NOMBRE, etiqueta: importadoPor },
     });
     seccionAplicado(resultado, importadoPor);
     console.log(`\n${linea("═")}\n`);

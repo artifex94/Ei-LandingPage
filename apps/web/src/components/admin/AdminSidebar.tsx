@@ -10,7 +10,7 @@ import {
   Users, ShieldCheck, CreditCard, AlertTriangle, Wrench, FilePen,
   ClipboardList, CalendarDays, Truck, CalendarCheck,
   Receipt, Bell, Briefcase, ArrowLeftRight, TrendingUp,
-  FileUp, Database, ScrollText, Radio, Settings, UmbrellaOff,
+  FileUp, Database, ScrollText, Radio, Settings, UmbrellaOff, Scale,
   UserPlus, Activity, MessageCircle, MessageSquareWarning, PackageOpen, Boxes, ShoppingBag,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -107,6 +107,12 @@ const NAV_SECTIONS: NavSection[] = [
       { href: "/admin/sync-softguard", label: "SoftGuard",      icon: Radio },
       { href: "/admin/importar",       label: "Importar datos", icon: FileUp },
       { href: "/admin/higienizar",     label: "Higienizar BD",  icon: Database },
+      // SIN badge a propósito. El precedente está documentado en
+      // prisma/sql-manual/2026-08-08_tienda.sql: `contarPendientesAdmin` arma
+      // los contadores del sidebar en una sola consulta y una subquery contra
+      // una tabla que todavía no existe en la base tira abajo TODO /admin, no
+      // sólo el número. Los contactos por decidir se cuentan al entrar acá.
+      { href: "/admin/padron",         label: "Padrón",         icon: Scale },
       { href: "/admin/auditoria",      label: "Auditoría",      icon: ScrollText },
     ],
   },
