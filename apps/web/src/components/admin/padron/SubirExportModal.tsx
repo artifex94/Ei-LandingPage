@@ -1,6 +1,6 @@
 "use client";
 
-import { useActionState, useEffect } from "react";
+import { useActionState, useEffect, useRef } from "react";
 import Button from "@/components/ui/Button";
 import { FormField } from "@/components/ui/FormField";
 import { Modal } from "@/components/ui/Modal";
@@ -27,11 +27,24 @@ export function SubirExportModal({ open, onClose }: { open: boolean; onClose: ()
   );
   const toast = useToast();
 
+  /**
+   * Qué resultado ya se avisó.
+   *
+   * El componente NUNCA se desmonta (el `if (!open)` va después de los hooks),
+   * así que `estado.ok` queda cargado para siempre después de la primera
+   * importación buena. Sin esta marca, CUALQUIER re-render del padre —abrir el
+   * modal, abrir el detalle de un contacto— vuelve a correr el efecto y cierra
+   * el modal que se acaba de abrir, con un toast viejo encima: el botón
+   * principal de la pantalla queda muerto hasta recargar. Comparar la identidad
+   * del objeto de estado alcanza: `useActionState` devuelve uno nuevo por envío.
+   */
+  const avisado = useRef<EstadoAccionPadron | null>(null);
+
   useEffect(() => {
-    if (estado?.ok) {
-      toast({ title: "Planilla importada", description: estado.ok });
-      onClose();
-    }
+    if (!estado?.ok || avisado.current === estado) return;
+    avisado.current = estado;
+    toast({ title: "Planilla importada", description: estado.ok });
+    onClose();
   }, [estado, toast, onClose]);
 
   if (!open) return null;
