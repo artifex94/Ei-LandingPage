@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   cuentasNoImportadas,
   proponerCuentasFaltantes,
+  propuestasVigentes,
   renombreSugerido,
   resumirDiferencias,
   type CuentaSoftguard,
@@ -158,6 +159,125 @@ describe("proponerCuentasFaltantes", () => {
 
     expect(propuesta.candidatas.map((c) => c.ref)).toEqual(["ESI-0190", "ESI-0191"]);
   });
+
+  it("no confirma sola una cuenta que sólo comparte UNA palabra con el titular", () => {
+    // "Andres" es un titular real del padrón, de un solo token significativo. El
+    // containment divide por min(|A|,|B|) = 1, así que CUALQUIER cuenta que traiga
+    // esa palabra puntúa 1.00 — y "Lozano Andres Casa" es del vecino.
+    const diferencias = [titular("p1", "Andres", 1)];
+    const sueltas = [cuenta("ESI-0500", "Lozano Andres Casa")];
+
+    const [propuesta] = proponerCuentasFaltantes(diferencias, sueltas);
+
+    expect(propuesta.confianza).toBe("BAJA");
+    expect(propuesta.motivoDudoso).toBe("una_sola_palabra");
+    // Se sigue ofreciendo: el dato sirve, lo que no sirve es darlo por cerrado.
+    expect(propuesta.candidatas.map((c) => c.ref)).toEqual(["ESI-0500"]);
+  });
+
+  it("tampoco cuando la palabra única está del lado de la CUENTA", () => {
+    // tokens("Lote 63") = ["lote"], y en el padrón conviven "Lote 51",
+    // "Las Tipas - Lote 14" y "Reynoso Ricardo Lote 142 Solar".
+    const diferencias = [titular("p1", "Gaston Giorgini Lote 42", 1)];
+    const sueltas = [cuenta("ESI-0502", "Lote 63")];
+
+    const [propuesta] = proponerCuentasFaltantes(diferencias, sueltas);
+
+    expect(propuesta.confianza).toBe("BAJA");
+  });
+
+  it("con dos palabras en común sí confirma: ahí el containment midió algo", () => {
+    const diferencias = [titular("p1", "Ballestena Conrado", 1)];
+    const sueltas = [cuenta("ESI-0190", "Ballestena Conrado Galpon")];
+
+    const [propuesta] = proponerCuentasFaltantes(diferencias, sueltas);
+
+    expect(propuesta.confianza).toBe("ALTA");
+    expect(propuesta.motivoDudoso).toBeNull();
+  });
+
+  it("la cuenta va al titular cuyo nombre es idéntico, no al que ordena primero", () => {
+    // "Martinez" e "Ignacio Martinez" existen los dos en el padrón. Los dos
+    // puntúan 1.00 contra "Martinez Ignacio", pero uno lo hace por nombre
+    // completo y el otro por una palabra suelta.
+    const diferencias = [titular("aaaa-0000", "Martinez", 1), titular("bbbb-1111", "Ignacio Martinez", 1)];
+    const sueltas = [cuenta("ESI-0600", "Martinez Ignacio")];
+
+    const propuestas = proponerCuentasFaltantes(diferencias, sueltas);
+
+    expect(propuestas.find((p) => p.perfil_id === "bbbb-1111")?.candidatas.map((c) => c.ref)).toEqual([
+      "ESI-0600",
+    ]);
+    expect(propuestas.find((p) => p.perfil_id === "aaaa-0000")?.candidatas).toEqual([]);
+  });
+
+  it("y el reparto no cambia si los perfil_id vienen al revés", () => {
+    const sueltas = [cuenta("ESI-0600", "Martinez Ignacio")];
+    const propuestas = proponerCuentasFaltantes(
+      [titular("zzzz-9999", "Ignacio Martinez", 1), titular("aaaa-0000", "Martinez", 1)],
+      sueltas,
+    );
+
+    expect(propuestas.find((p) => p.perfil_id === "zzzz-9999")?.candidatas.map((c) => c.ref)).toEqual([
+      "ESI-0600",
+    ]);
+  });
+
+  it("un empate perfecto entre dos titulares no se disfraza de confirmación", () => {
+    // Mismo nombre normalizado los dos: el ganador lo termina eligiendo el
+    // perfil_id, que es un UUID y no correlaciona con nada.
+    const diferencias = [titular("p1", "Codari Gustavo", 1), titular("p2", "Codari Gustavo", 1)];
+    const sueltas = [cuenta("ESI-0190", "Codari Gustavo")];
+
+    const propuestas = proponerCuentasFaltantes(diferencias, sueltas);
+    const conCandidata = propuestas.find((p) => p.candidatas.length > 0);
+
+    expect(conCandidata?.confianza).toBe("BAJA");
+    expect(conCandidata?.motivoDudoso).toBe("cuenta_disputada");
+  });
+});
+
+describe("propuestasVigentes", () => {
+  const propuestaDe = (perfil_id: string, faltan: number, refs: string[]) =>
+    proponerCuentasFaltantes(
+      [titular(perfil_id, "Codari Gustavo", faltan)],
+      refs.map((r) => cuenta(r, "Codari Gustavo")),
+    );
+
+  it("suelta la propuesta del titular que ya no tiene diferencia", () => {
+    const propuestas = propuestaDe("p1", 1, ["ESI-0190"]);
+
+    expect(propuestasVigentes(propuestas, [])).toEqual([]);
+    expect(propuestasVigentes(propuestas, [{ perfil_id: "p1", faltan: 0, refsEnPortal: [] }])).toEqual([]);
+  });
+
+  it("no vuelve a ofrecer una cuenta que el portal ya tiene", () => {
+    // El camino feliz de la sección: se confirma el alta de ESI-0190 y el
+    // servidor devuelve al titular con una faltante menos y la ref ya cargada.
+    const propuestas = propuestaDe("p1", 2, ["ESI-0190", "ESI-0191"]);
+
+    const vigentes = propuestasVigentes(propuestas, [
+      { perfil_id: "p1", faltan: 1, refsEnPortal: ["ESI-0190"] },
+    ]);
+
+    expect(vigentes[0].candidatas.map((c) => c.ref)).toEqual(["ESI-0191"]);
+    expect(vigentes[0].faltan).toBe(1);
+    expect(vigentes[0].confianza).toBe("ALTA");
+  });
+
+  it("compara las refs sin distinguir mayúsculas ni espacios", () => {
+    const propuestas = propuestaDe("p1", 1, ["ESI-0190"]);
+
+    expect(propuestasVigentes(propuestas, [{ perfil_id: "p1", faltan: 1, refsEnPortal: [" esi-0190 "] }])).toEqual(
+      [],
+    );
+  });
+
+  it("deja intacta la propuesta cuando nada cambió", () => {
+    const propuestas = propuestaDe("p1", 1, ["ESI-0190"]);
+
+    expect(propuestasVigentes(propuestas, [{ perfil_id: "p1", faltan: 1, refsEnPortal: [] }])).toEqual(propuestas);
+  });
 });
 
 describe("renombreSugerido", () => {
@@ -233,6 +353,20 @@ describe("resumirDiferencias", () => {
     const resumen = resumirDiferencias([{ diferencia: 1 }], propuestas);
 
     expect(resumen.cuentasConCandidata).toBe(1);
+    expect(resumen.cuentasSinCandidata).toBe(0);
+  });
+
+  it("nunca informa un conteo negativo de cuentas, ni con propuestas envejecidas", () => {
+    // Última red: si una propuesta de una corrida anterior llegara hasta acá, el
+    // tablero tiene que mostrar un número posible, no "sin código: −1".
+    const propuestas = proponerCuentasFaltantes(
+      [titular("p1", "Codari Gustavo", 1)],
+      [cuenta("ESI-0190", "Codari Gustavo")],
+    );
+
+    const resumen = resumirDiferencias([], propuestas);
+
+    expect(resumen.cuentasConCandidata).toBe(0);
     expect(resumen.cuentasSinCandidata).toBe(0);
   });
 });

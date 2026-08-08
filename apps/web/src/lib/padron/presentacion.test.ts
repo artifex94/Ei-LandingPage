@@ -7,19 +7,23 @@ import {
   distintivoEstadoCuenta,
   distintivoFaltante,
   etiquetaCandidato,
+  explicacionCandidatas,
   explicacionDiferencia,
   faltanCuentas,
   fechaDeExport,
   lecturasCuentasDeMas,
   motivoDeSenal,
+  motivoFaltanteDudoso,
   pesos,
 } from "./presentacion";
-import type { ConfianzaFaltante } from "./faltantes";
+import type { ConfianzaFaltante, MotivoDudoso } from "./faltantes";
 import type { CandidatoTitular, ConfianzaMatch, EstadoDecision, SenalMatch } from "./tipos";
 
 const ESTADOS_CUENTA = ["ACTIVA", "SUSPENDIDA_PAGO", "EN_MANTENIMIENTO", "BAJA_DEFINITIVA"];
 
-const CONFIANZAS_FALTANTE: ConfianzaFaltante[] = ["ALTA", "MEDIA", "SIN_CANDIDATA"];
+const CONFIANZAS_FALTANTE: ConfianzaFaltante[] = ["ALTA", "MEDIA", "BAJA", "SIN_CANDIDATA"];
+
+const MOTIVOS_DUDOSOS: MotivoDudoso[] = ["una_sola_palabra", "cuenta_disputada"];
 
 const CONFIANZAS: ConfianzaMatch[] = [
   "DECIDIDA",
@@ -121,11 +125,25 @@ describe("triple canal", () => {
     }
   });
 
-  it("los tres niveles de propuesta de alta se distinguen por texto y por ícono", () => {
+  it("los niveles de propuesta de alta se distinguen por texto y por ícono", () => {
     const etiquetas = CONFIANZAS_FALTANTE.map((n) => distintivoFaltante(n).etiqueta);
     const iconos = CONFIANZAS_FALTANTE.map((n) => distintivoFaltante(n).icono);
     expect(new Set(etiquetas).size).toBe(CONFIANZAS_FALTANTE.length);
     expect(new Set(iconos).size).toBe(CONFIANZAS_FALTANTE.length);
+  });
+
+  it("lo que se confirma de una y lo que hay que ir a mirar no comparten color", () => {
+    expect(distintivoFaltante("ALTA").variante).not.toBe(distintivoFaltante("BAJA").variante);
+    expect(distintivoFaltante("MEDIA").variante).not.toBe(distintivoFaltante("BAJA").variante);
+  });
+
+  it("cada motivo de duda dice QUÉ hay que confirmar, y no se repite", () => {
+    const textos = MOTIVOS_DUDOSOS.map(motivoFaltanteDudoso);
+    for (const texto of textos) {
+      expect(texto.length).toBeGreaterThan(0);
+      expect(texto).toContain("SoftGuard");
+    }
+    expect(new Set(textos).size).toBe(MOTIVOS_DUDOSOS.length);
   });
 
   it("lo que pide revisión y lo que no se distinguen también por ícono", () => {
@@ -133,6 +151,20 @@ describe("triple canal", () => {
     const dudoso = distintivoConfianza("MEDIA");
     expect(seguro.icono).not.toBe(dudoso.icono);
     expect(seguro.variante).not.toBe(dudoso.variante);
+  });
+});
+
+describe("explicacionCandidatas", () => {
+  it("con más candidatas que faltantes hay algo que elegir", () => {
+    expect(explicacionCandidatas(3, 1)).toContain("elegí cuál");
+  });
+
+  it("con MENOS candidatas que faltantes no manda a elegir: manda a cargar a mano", () => {
+    // Es el caso que dejaba la fila sin salida: una sola opción y el texto
+    // pidiendo elegir entre ellas.
+    const texto = explicacionCandidatas(1, 2);
+    expect(texto).not.toContain("elegí cuál");
+    expect(texto).toContain("a mano");
   });
 });
 

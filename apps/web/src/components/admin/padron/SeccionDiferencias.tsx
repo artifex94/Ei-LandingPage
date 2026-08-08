@@ -11,10 +11,13 @@ import {
   conSigno,
   cuentas,
   distintivoFaltante,
+  explicacionCandidatas,
   explicacionDiferencia,
   faltanCuentas,
+  motivoFaltanteDudoso,
 } from "@/lib/padron/presentacion";
 import {
+  propuestasVigentes,
   renombreSugerido,
   resumirDiferencias,
   type AnalisisSoftguard,
@@ -165,10 +168,12 @@ function Faltantes({
   return (
     <div className="space-y-1.5">
       <Distintivo datos={distintivoFaltante(propuesta.confianza)} />
+      {propuesta.motivoDudoso && (
+        <p className="text-xs text-amber-200">{motivoFaltanteDudoso(propuesta.motivoDudoso)}</p>
+      )}
       {propuesta.confianza === "MEDIA" && (
         <p className="text-xs text-slate-400">
-          SoftGuard tiene {cuentas(propuesta.candidatas.length)} de este cliente sin importar y al portal le{" "}
-          {faltanCuentas(propuesta.faltan)}: elegí cuál dar de alta.
+          {explicacionCandidatas(propuesta.candidatas.length, propuesta.faltan)}
         </p>
       )}
       <ul className="space-y-1">
@@ -186,6 +191,13 @@ function Faltantes({
           </li>
         ))}
       </ul>
+      {/*
+        El camino manual sigue abierto salvo cuando la propuesta cubre TODO lo
+        que falta y nada la pone en duda. Con menos candidatas que faltantes
+        —SoftGuard tiene una de las dos— o con el parecido flojo, esconderlo
+        dejaba la fila sin ninguna salida.
+      */}
+      {propuesta.confianza !== "ALTA" && cargarAMano}
     </div>
   );
 }
@@ -232,10 +244,22 @@ export function SeccionDiferencias({
   const [renombre, setRenombre] = useState<RenombrePendiente | null>(null);
   const [sobrantes, setSobrantes] = useState<DiferenciaVista | null>(null);
 
-  const propuestaPorTitular = new Map<string, PropuestaCuenta>(
-    (analisis?.propuestas ?? []).map((p) => [p.perfil_id, p]),
+  // El reporte de SoftGuard vive en el estado de esta pantalla y las diferencias
+  // las recalcula el servidor en cada alta (`router.refresh()` refresca los RSC
+  // pero NO desmonta este componente, así que `analisis` sobrevive). Las dos
+  // mitades se releen juntas en cada render: una propuesta que ya se ejecutó
+  // —la cuenta existe, o al titular no le falta nada— deja de contar y deja de
+  // ofrecerse.
+  const propuestas = propuestasVigentes(
+    analisis?.propuestas ?? [],
+    diferencias.map((d) => ({
+      perfil_id: d.perfil_id,
+      faltan: d.diferencia,
+      refsEnPortal: d.cuentasPortal.map((c) => c.ref),
+    })),
   );
-  const resumen = resumirDiferencias(diferencias, analisis?.propuestas ?? []);
+  const propuestaPorTitular = new Map<string, PropuestaCuenta>(propuestas.map((p) => [p.perfil_id, p]));
+  const resumen = resumirDiferencias(diferencias, propuestas);
 
   function abrirAlta(diferencia: DiferenciaVista, candidata: CuentaSoftguard | null) {
     setAlta({ perfil_id: diferencia.perfil_id, titular: diferencia.titular, candidata });

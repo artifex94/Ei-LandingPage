@@ -18,7 +18,7 @@
  */
 
 import type { BadgeVariant } from "@/components/ui/Badge";
-import type { ConfianzaFaltante } from "./faltantes";
+import type { ConfianzaFaltante, MotivoDudoso } from "./faltantes";
 import type { CandidatoTitular, ConfianzaMatch, EstadoDecision, SenalMatch } from "./tipos";
 
 /** Clave de ícono. La vista la mapea a un componente concreto. */
@@ -189,6 +189,12 @@ const FALTANTE: Record<ConfianzaFaltante, Distintivo> = {
     icono: "revisar",
     variante: "warning",
   },
+  BAJA: {
+    etiqueta: "Confirmá de quién es",
+    glosa: "La cantidad cuadra, pero el parecido no alcanza para dar de alta sin mirar SoftGuard.",
+    icono: "flojo",
+    variante: "danger",
+  },
   SIN_CANDIDATA: {
     etiqueta: "Falta el código de abonado",
     glosa: "En el reporte de SoftGuard no hay ninguna cuenta sin importar de este cliente.",
@@ -199,6 +205,43 @@ const FALTANTE: Record<ConfianzaFaltante, Distintivo> = {
 
 export function distintivoFaltante(confianza: ConfianzaFaltante): Distintivo {
   return FALTANTE[confianza];
+}
+
+/**
+ * Qué es exactamente lo que hace dudar de una candidata.
+ *
+ * La glosa del distintivo dice que hay que confirmar; esto dice QUÉ confirmar,
+ * que es lo único que convierte el aviso en una acción. Las dos situaciones se
+ * ven idénticas en pantalla —una cuenta, una faltante— y se resuelven distinto:
+ * en una hay que leer el nombre completo en SoftGuard, en la otra hay que decidir
+ * entre dos clientes del portal.
+ */
+const MOTIVO_DUDOSO: Record<MotivoDudoso, string> = {
+  una_sola_palabra:
+    "El parecido se apoya en UNA sola palabra del nombre, así que la cuenta puede ser de otro cliente que la comparte. Abrila en SoftGuard y fijate el nombre completo antes de confirmar.",
+  cuenta_disputada:
+    "Esa misma cuenta le calza igual de bien a otro cliente del portal, y el sistema no tiene con qué decidir cuál de los dos es. Confirmalo en SoftGuard antes de darla de alta.",
+};
+
+export function motivoFaltanteDudoso(motivo: MotivoDudoso): string {
+  return MOTIVO_DUDOSO[motivo];
+}
+
+/**
+ * Qué hacer cuando SoftGuard trae candidatas pero la cantidad no cuadra.
+ *
+ * Los dos lados del desajuste piden cosas distintas y hasta ahora la pantalla
+ * sólo decía la mitad: con MÁS candidatas que faltantes hay que elegir, pero con
+ * MENOS no hay nada que elegir —hay que dar de alta lo que hay y conseguir a
+ * mano el código de lo que falta—. Decirle "elegí cuál" a alguien que tiene una
+ * sola opción lo deja mirando una fila sin salida.
+ */
+export function explicacionCandidatas(candidatas: number, faltan: number): string {
+  const base =
+    `SoftGuard tiene ${cuentas(candidatas)} de este cliente sin importar ` +
+    `y al portal le ${faltanCuentas(faltan)}`;
+  if (candidatas > faltan) return `${base}: elegí cuál dar de alta.`;
+  return `${base}: con eso no alcanza. Lo que quede hay que cargarlo a mano con el código que saques de SoftGuard.`;
 }
 
 /**
