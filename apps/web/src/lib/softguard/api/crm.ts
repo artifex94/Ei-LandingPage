@@ -8,7 +8,7 @@
  *                            filtro tel_iidcuenta) — la lista de "llamados" de la central.
  */
 
-import { readConfig, restGet, s, num, refCuenta, fecha } from "./core";
+import { readConfig, restGet, restGetTodo, s, num, refCuenta, fecha, type RespuestaSoftguard } from "./core";
 import { normalizarTelefono } from "@/lib/whatsapp";
 
 interface RawCuentaDealer {
@@ -46,6 +46,10 @@ export interface WebCuenta {
  * Total de cuentas visibles para el usuario web (grilla principal del CRM,
  * GET /Rest/Search/CuentaByDealer sin filtros). Sirve como chequeo de permisos:
  * si da 0, el usuario perdió la visibilidad de cuentas (línea/rango/módulo).
+ *
+ * Usa `restGet` y NO `restGetTodo` a propósito: pide `limit: 1` porque lo único
+ * que le interesa es el `total` del encabezado, no las filas. Paginar acá sería
+ * traerse el padrón entero para contarlo.
  */
 export async function fetchCuentasCount(): Promise<number> {
   const c = readConfig();
@@ -53,44 +57,36 @@ export async function fetchCuentasCount(): Promise<number> {
   return res.total;
 }
 
-export interface RespuestaCuentasDealer {
-  cuentas: WebCuenta[];
-  /**
-   * La grilla informó más filas de las que devolvió: la lista vino CORTADA.
-   * Es el único dato duro sobre la integridad de la respuesta, por eso viaja
-   * en el resultado en vez de morir en un console.warn.
-   */
-  truncada: boolean;
-  /** Total que informa la grilla ExtJS (lo que la central dice tener). */
-  total: number;
-}
-
 /**
  * Cuentas visibles con su estado de comunicación (grilla principal del CRM).
  * Fuente: GET /Rest/Search/CuentaByDealer — reemplaza al syncCuentas por SQL
  * (bloqueado por firewall) y suma el estado de test/AC que el SQL no traía.
  *
- * ⚠ NO PAGINA: pide una sola página de `limit` filas. Si la central tiene más,
- * la respuesta llega TRUNCADA con HTTP 200 y JSON válido — o sea, parcial sin
- * error. `truncada` propaga ese hecho al llamador: el recorrido inverso del
- * sync (src/lib/softguard/ausencias.ts) NO puede inferir bajas del silencio de
- * una lista que ya se sabe incompleta, y su guarda de porcentaje es una
- * heurística indirecta que puede no llegar a saltar (una página que corta 15
- * cuentas de 184 pasa por encima del umbral). El flag es el hecho; la guarda,
- * la sospecha.
+ * Pagina hasta juntar el `total` que informa la grilla. `completo: false`
+ * significa que la lista vino CORTADA (la central declara más cuentas de las
+ * que pudo entregar), y ese hecho tiene que viajar al llamador: el recorrido
+ * inverso del sync (src/lib/softguard/ausencias.ts) NO puede inferir bajas del
+ * silencio de una lista que ya se sabe incompleta, y su guarda de porcentaje es
+ * una heurística indirecta que puede no llegar a saltar (una página que corta
+ * 15 cuentas de 184 pasa por encima del umbral). El flag es el hecho; la
+ * guarda, la sospecha.
+ *
+ * `tamanioPagina` conserva las 1000 filas históricas: el padrón real entra en
+ * un solo request, así que la paginación solo aparece si la central crece.
  */
-export async function fetchCuentasDealer(limit = 1000): Promise<RespuestaCuentasDealer> {
+export async function fetchCuentasDealer(tamanioPagina = 1000): Promise<RespuestaSoftguard<WebCuenta[]>> {
   const c = readConfig();
-  const res = await restGet<RawCuentaDealer>(c, "/Rest/Search/CuentaByDealer", { page: 1, start: 0, limit });
-  const total = Number(res.total ?? 0);
-  const truncada = total > res.rows.length;
-  if (truncada) {
+  const lista = await restGetTodo<RawCuentaDealer>(
+    c, "/Rest/Search/CuentaByDealer", {}, { tamanioPagina },
+  );
+  if (!lista.completo) {
     console.warn(
-      `[fetchCuentasDealer] respuesta truncada: la central informa ${total} cuentas ` +
-      `y devolvió ${res.rows.length} (limit=${limit}) — subir el límite o paginar.`,
+      `[fetchCuentasDealer] lista incompleta: la central informa ${lista.total} cuentas ` +
+      `y se pudieron traer ${lista.rows.length} en ${lista.paginas} página(s) — ` +
+      `el recorrido inverso NO va a inferir bajas con esta respuesta.`,
     );
   }
-  const cuentas = res.rows.map((r) => ({
+  const datos = lista.rows.map((r) => ({
     softguard_ref:   refCuenta(r.cue_clinea, r.cue_ncuenta),
     titular:         s(r.cue_cnombre),
     situacion:       s(r.Situacion) || null,
@@ -106,7 +102,7 @@ export async function fetchCuentasDealer(limit = 1000): Promise<RespuestaCuentas
     ultimo_evento:   [s(r.sta_cultimaalarma), s(r.cod_cdescripcion)].filter(Boolean).join(" — ") || null,
     ultimo_evento_at: fecha(r.sta_dfechautimaalarma),
   }));
-  return { cuentas, truncada, total };
+  return { datos, total: lista.total, completo: lista.completo };
 }
 
 // ── Contactos de una cuenta = lista de teléfonos/llamados de la central ───────────
@@ -134,16 +130,20 @@ export interface WebContactoCuenta {
  * Contactos de una cuenta (los teléfonos cargados en la central para notificar).
  * SOLO LECTURA. GET /Rest/Search/Telefonos filtrando por `tel_iidcuenta` (filtro ExtJS).
  * Devuelve la lista ordenada por `orden` (los sin orden quedan al final).
+ *
+ * `completo: false` acá NO es cosmético: es la lista de a quién se avisa ante
+ * una alarma y el orden en que se llama. Media lista de llamados se ve igual de
+ * bien que la lista entera, así que el llamador tiene que poder distinguirlas.
  */
-export async function fetchContactosCuenta(iidCuenta: number, limit = 50): Promise<WebContactoCuenta[]> {
+export async function fetchContactosCuenta(
+  iidCuenta: number,
+  tamanioPagina = 50,
+): Promise<RespuestaSoftguard<WebContactoCuenta[]>> {
   const c = readConfig();
-  const res = await restGet<RawTelefono>(c, "/Rest/Search/Telefonos", {
-    page: 1,
-    start: 0,
-    limit,
+  const lista = await restGetTodo<RawTelefono>(c, "/Rest/Search/Telefonos", {
     filter: JSON.stringify([{ property: "tel_iidcuenta", value: iidCuenta }]),
-  });
-  return res.rows
+  }, { tamanioPagina });
+  const datos = lista.rows
     .map((r) => ({
       // El nombre del destinatario sale del CONTACTO (tel_cnombre), nunca de la cuenta.
       nombre:   s(r.tel_cnombre),
@@ -153,4 +153,5 @@ export async function fetchContactosCuenta(iidCuenta: number, limit = 50): Promi
       orden:    num(r.tel_norden),
     }))
     .sort((a, b) => (a.orden ?? Infinity) - (b.orden ?? Infinity));
+  return { datos, total: lista.total, completo: lista.completo };
 }

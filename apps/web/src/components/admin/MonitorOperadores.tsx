@@ -117,6 +117,17 @@ export function MonitorOperadores({ ventanaAgrupacionMin = 10 }: { ventanaAgrupa
         </p>
       )}
 
+      {/* La central entregó menos pendientes de los que declara: el estado
+          atendido/pendiente se deriva restando esa cola, así que con la cola
+          cortada puede haber alarmas SIN ATENDER pintadas como atendidas.
+          Se dice, no se disimula. */}
+      {data?.pendientesIncompletos && (
+        <p role="alert" className="text-[11px] text-amber-400 px-1">
+          La central entregó la cola de pendientes incompleta: puede haber eventos sin atender
+          mostrados como atendidos. Verificá en el multimonitor de la suite antes de cerrar nada.
+        </p>
+      )}
+
       {estado === "cargando" ? (
         <div className="grid grid-cols-1 gap-3 xl:grid-cols-4" aria-hidden="true">
           {COLUMNAS_MONITOREO.map((col) => (

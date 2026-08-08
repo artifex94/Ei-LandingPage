@@ -15,7 +15,7 @@
  * se pudo validar por el firewall — el criterio bueno es el de la UI.
  */
 
-import { readConfig, restGet, s, num, fecha } from "./core";
+import { readConfig, restGet, restGetTodo, s, num, fecha, type RespuestaSoftguard } from "./core";
 
 /** Estados que la UI oficial de SerTec considera activos (orden abierta). */
 const ESTADOS_ACTIVOS_ST = new Set([1, 2, 5, 6]);
@@ -71,24 +71,36 @@ function mapOrden(r: RawServTec): WebOrdenServicio {
 /**
  * Órdenes de servicio técnico de la central, más recientes primero.
  * `soloActivas` replica el filtro de la grilla oficial (estados 1,2,5,6).
+ *
+ * Los llamadores matchean por número contra esta lista, así que una lista
+ * cortada no da un dato malo sino uno FALTANTE: "la orden #N no está en la
+ * central" cuando en realidad quedó afuera del corte. Por eso `completo` viaja
+ * hasta ellos.
  */
 export async function fetchOrdenesServicio(opts?: {
   soloActivas?: boolean;
-  limit?: number;
-}): Promise<WebOrdenServicio[]> {
+  /** Filas por request (no un tope de órdenes: la lista se trae entera). */
+  tamanioPagina?: number;
+}): Promise<RespuestaSoftguard<WebOrdenServicio[]>> {
   const c = readConfig();
   const params: Record<string, string | number> = {
-    page: 1, start: 0, limit: opts?.limit ?? 500,
     sort: '[{"property":"stc_dfecha_modificacion","direction":"DESC"}]',
   };
   if (opts?.soloActivas) {
     params.filter = '[{"property":"stc_nestado:inint","value":"1,2,5,6"}]';
   }
-  const res = await restGet<RawServTec>(c, "/Rest/search/ServTec", params);
-  return res.rows.map(mapOrden);
+  const lista = await restGetTodo<RawServTec>(c, "/Rest/search/ServTec", params, {
+    tamanioPagina: opts?.tamanioPagina ?? 500,
+  });
+  return { datos: lista.rows.map(mapOrden), total: lista.total, completo: lista.completo };
 }
 
-/** Total de órdenes de servicio visibles (sin filtro). */
+/**
+ * Total de órdenes de servicio visibles (sin filtro).
+ *
+ * Como `fetchCuentasCount`: `restGet` con `limit: 1` porque solo se lee el
+ * `total` del encabezado. Paginar para contar sería traer la grilla entera.
+ */
 export async function fetchOrdenesServicioCount(): Promise<number> {
   const c = readConfig();
   const res = await restGet<unknown>(c, "/Rest/search/ServTec", { page: 1, start: 0, limit: 1 });

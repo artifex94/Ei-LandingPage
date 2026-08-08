@@ -17,7 +17,7 @@ import {
   fetchModulosDesktop,
   fetchCodigosAlarma,
   fetchEventosHistoricoMM,
-  fetchEventosPendientes,
+  fetchEventosPendientesCount,
   fetchCuentasCount,
   fetchOrdenesServicioCount,
   type ModuloSuite,
@@ -31,6 +31,12 @@ export interface SondaResultado {
   ms: number;
   detalle?: string;
   error?: string;
+  /**
+   * La central respondió, pero entregó menos filas de las que declara tener.
+   * No es un fallo de conexión (por eso `ok` sigue en true) y tampoco es una
+   * respuesta sana: el panel la marca aparte.
+   */
+  incompleta?: boolean;
 }
 
 export interface SoftguardStatusResponse {
@@ -45,11 +51,23 @@ async function sondar<T>(
   nombre: string,
   fn: () => Promise<T>,
   detalle: (r: T) => string,
+  /** Opcional: cómo saber si esa respuesta vino cortada (listas del ACL). */
+  incompleta?: (r: T) => boolean,
 ): Promise<{ resultado: SondaResultado; valor: T | null }> {
   const t0 = Date.now();
   try {
     const valor = await fn();
-    return { resultado: { nombre, ok: true, ms: Date.now() - t0, detalle: detalle(valor) }, valor };
+    const cortada = incompleta?.(valor) ?? false;
+    return {
+      resultado: {
+        nombre,
+        ok: true,
+        ms: Date.now() - t0,
+        detalle: cortada ? `${detalle(valor)} — LISTA INCOMPLETA` : detalle(valor),
+        incompleta: cortada,
+      },
+      valor,
+    };
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
     return { resultado: { nombre, ok: false, ms: Date.now() - t0, error }, valor: null };
@@ -76,19 +94,28 @@ export async function GET() {
   );
 
   const [mods, cuentas, codigos, historico, pendientes, ordenes] = await Promise.all([
-    sondar("Módulos del Desktop", () => fetchModulosDesktop(), (r) => {
-      const activos = r.filter((m) => m.disponible).length;
-      return `${activos} disponibles de ${r.length}`;
-    }),
+    sondar("Módulos del Desktop", () => fetchModulosDesktop(),
+      (r) => `${r.datos.filter((m) => m.disponible).length} disponibles de ${r.datos.length}`,
+      (r) => !r.completo,
+    ),
     sondar("Cuentas visibles (permisos)", () => fetchCuentasCount(), (n) =>
       n > 0 ? `${n} cuentas` : "0 cuentas — revisar permisos del usuario web",
     ),
-    sondar("Catálogo de códigos de alarma", () => fetchCodigosAlarma(), (r) => `${r.size} códigos`),
-    sondar("Eventos (grilla multimonitor)", () => fetchEventosHistoricoMM(1), (r) =>
-      r.length > 0 ? `último: ${r[0].codigo} ${r[0].descripcion}` : "sin eventos",
+    sondar("Catálogo de códigos de alarma", () => fetchCodigosAlarma(),
+      (r) => `${r.datos.size} de ${r.total} códigos`,
+      (r) => !r.completo,
     ),
-    sondar("Cola de eventos pendientes", () => fetchEventosPendientes(undefined, 200), (r) =>
-      `${r.length} sin atender`,
+    sondar("Eventos (grilla multimonitor)", () => fetchEventosHistoricoMM(1),
+      (r) => (r.datos.length > 0 ? `último: ${r.datos[0].codigo} ${r.datos[0].descripcion}` : "sin eventos"),
+    ),
+    // Cuántas alarmas sin atender tiene la central. Como `fetchCuentasCount`:
+    // el número sale del encabezado `total` en UN request. Drenar la cola acá
+    // (hasta 20 requests secuenciales) para imprimir un número sería pegarle a
+    // la central de producción por un diagnóstico. Si la cola llega cortada al
+    // portal, quien lo reporta es el cron en /admin/sync-softguard, que es el
+    // único que la drena entera.
+    sondar("Cola de eventos pendientes", () => fetchEventosPendientesCount(), (n) =>
+      `${n} sin atender`,
     ),
     sondar("Órdenes de servicio (SerTec)", () => fetchOrdenesServicioCount(), (n) =>
       `${n} órdenes`,
@@ -99,7 +126,7 @@ export async function GET() {
     configurado: true,
     at,
     sesion: ping.resultado,
-    modulos: mods.valor ?? [],
+    modulos: mods.valor?.datos ?? [],
     sondas: [
       mods.resultado, cuentas.resultado, codigos.resultado,
       historico.resultado, pendientes.resultado, ordenes.resultado,

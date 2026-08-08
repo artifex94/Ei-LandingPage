@@ -11,7 +11,17 @@
  * rec_iprioridad, rec_isoFechaHora vs rec_isofechahora).
  */
 
-import { readConfig, restGet, s, num, refCuenta } from "./core";
+import {
+  readConfig,
+  restGet,
+  restGetTodo,
+  s,
+  num,
+  refCuenta,
+  TAMANIO_PAGINA_DEFAULT,
+  MAX_PAGINAS_DEFAULT,
+  type RespuestaSoftguard,
+} from "./core";
 import { parseFechaSoftguard } from "@/lib/fecha-ar";
 
 // ── Tipos crudos (campos reales del modelo ExtJS) ────────────────────────────────
@@ -60,19 +70,32 @@ export interface WebEvento {
   estado_raw: string | null;
 }
 
-/** Catálogo de códigos de alarma → mapa código → {descripcion, prioridad, tipo}. */
-export async function fetchCodigosAlarma(): Promise<Map<string, { descripcion: string; prioridad: number; tipo: number }>> {
+/** Catálogo código → metadatos, tal como lo consumen los fetchers de eventos. */
+export type CatalogoCodigos = Map<string, { descripcion: string; prioridad: number; tipo: number }>;
+
+/**
+ * Catálogo de códigos de alarma → mapa código → {descripcion, prioridad, tipo}.
+ *
+ * `tamanioPagina` conserva las 5000 filas históricas: el catálogo entero entra
+ * en un request y la paginación solo aparece si la central lo hace crecer.
+ * Un catálogo incompleto no pierde eventos, pero deja códigos sin descripción
+ * legible (caen al `rec_ccontenido` crudo o al código pelado), así que el
+ * metadato viaja igual.
+ */
+export async function fetchCodigosAlarma(tamanioPagina = 5000): Promise<RespuestaSoftguard<CatalogoCodigos>> {
   const c = readConfig();
-  const res = await restGet<RawCodigoAlarma>(c, "/rest/search/codigosalarmas", { page: 1, start: 0, limit: 5000 });
-  const map = new Map<string, { descripcion: string; prioridad: number; tipo: number }>();
-  for (const r of res.rows) {
-    map.set(s(r.cod_ccodigo), {
+  const lista = await restGetTodo<RawCodigoAlarma>(
+    c, "/rest/search/codigosalarmas", {}, { tamanioPagina },
+  );
+  const datos: CatalogoCodigos = new Map();
+  for (const r of lista.rows) {
+    datos.set(s(r.cod_ccodigo), {
       descripcion: s(r.cod_cdescripcion),
       prioridad: num(r.cod_nprioridad) ?? 0,
       tipo: num(r.cod_ntipo) ?? 0,
     });
   }
-  return map;
+  return { datos, total: lista.total, completo: lista.completo };
 }
 
 /**
@@ -81,21 +104,33 @@ export async function fetchCodigosAlarma(): Promise<Map<string, { descripcion: s
  * cod_nMultiMonitor=1 (códigos marcados para mostrarse en el multimonitor)
  * y orden por fecha de recepción descendente. La respuesta ya incluye la
  * descripción legible (cod_cdescripcion), sin necesidad del catálogo.
+ *
+ * ── Qué significa `completo` acá ─────────────────────────────────────────────
+ * Esta es una consulta "los últimos N", NO un padrón: `total` es el tamaño del
+ * histórico ENTERO de la central (decenas de miles de eventos), y que sea mayor
+ * que `limit` es lo esperado, no un problema. Por eso `completo` responde a la
+ * pregunta que sí importa: ¿la central entregó las `limit` filas que se le
+ * pidieron (o todo el histórico, si es más chico)? Se pagina solo si la grilla
+ * capea el `limit` server-side y hacen falta varias páginas para llegar a N.
  */
-export async function fetchEventosHistoricoMM(limit = 50): Promise<WebEvento[]> {
+export async function fetchEventosHistoricoMM(limit = 50): Promise<RespuestaSoftguard<WebEvento[]>> {
   const c = readConfig();
-  const res = await restGet<RawEventoHistorico>(c, "/Rest/Search/ReporteHistoricoMM", {
+  const pedidas = Math.max(1, Math.trunc(limit));
+  const tamanioPagina = Math.min(pedidas, TAMANIO_PAGINA_DEFAULT);
+  const lista = await restGetTodo<RawEventoHistorico>(c, "/Rest/Search/ReporteHistoricoMM", {
     cod_nMultiMonitor: 1,
     Origenes: "", Estados: "", Tipos: "", short: 1,
     cue_clinea: "", Prioridad: "", cue_ncuenta: "",
     Operador: "", OperadorNot: "",
-    Mostrar: limit,
+    Mostrar: pedidas,
     FechaDesde: "", FechaHasta: "", cod_cgrupoExcluir: "",
     extramonth: "false",
-    page: 1, start: 0, limit,
     sort: '[{"property":"r.rec_tfechahora","direction":"DESC"}]',
-  });
-  return res.rows.map((r) => {
+  }, { tamanioPagina, maxPaginas: Math.ceil(pedidas / tamanioPagina) });
+
+  // Nunca más de las pedidas: la última página puede pasarse de N.
+  const filas = lista.rows.slice(0, pedidas);
+  const datos = filas.map((r) => {
     const codigo = s(r.rec_calarma);
     const fecha = r.rec_isoFechaHora || r.rec_tfechahora || "";
     return {
@@ -115,6 +150,25 @@ export async function fetchEventosHistoricoMM(limit = 50): Promise<WebEvento[]> 
       estado_raw:    r.rec_nestado != null ? s(r.rec_nestado) : null,
     };
   });
+  return {
+    datos,
+    total: lista.total,
+    completo: datos.length >= Math.min(pedidas, lista.total),
+  };
+}
+
+/**
+ * Cuántas alarmas hay SIN ATENDER en la central, sin traerse la cola.
+ *
+ * Mismo criterio que `fetchCuentasCount`: `restGet` con `limit: 1` porque el
+ * dato sale del encabezado `total`. Para un KPI ("¿hay algo urgente?") drenar
+ * la cola entera serían hasta 20 requests contra la central para devolver un
+ * número que ya viene en la primera respuesta.
+ */
+export async function fetchEventosPendientesCount(): Promise<number> {
+  const c = readConfig();
+  const res = await restGet<unknown>(c, "/Rest/search/EventosPendientes", { page: 1, start: 0, limit: 1 });
+  return res.total;
 }
 
 /**
@@ -122,14 +176,29 @@ export async function fetchEventosHistoricoMM(limit = 50): Promise<WebEvento[]> 
  * cuando los operadores procesan). Para el feed de "eventos que van llegando"
  * usar fetchEventosHistoricoMM. Si se pasa el catálogo de códigos, completa
  * la descripción legible.
+ *
+ * ⚠ ES LA LISTA MÁS SENSIBLE DEL ACL: son alarmas que NADIE atendió todavía.
+ * Por default la cola se DRENA ENTERA (a diferencia del histórico, que es "los
+ * últimos N"): `tamanioPagina` es cuántas filas por request, no un tope de
+ * eventos. Un `completo: false` significa que hay alarmas sin atender que el
+ * portal no vio — el llamador TIENE QUE REPORTARLO (log, sonda o cartel),
+ * nunca tragárselo. Esta función no loguea: el mismo dato desde un cron de 5
+ * minutos y desde un poll de 10 segundos necesita tratamientos distintos.
+ *
+ * `maxPaginas` acota el drenaje para los llamadores que no pueden permitirse
+ * una cascada de requests contra la central (el feed que se pollea lo fija en
+ * 1). Bajarlo NO oculta nada: si la cola no entra, sale `completo: false`.
  */
 export async function fetchEventosPendientes(
-  catalogo?: Map<string, { descripcion: string; prioridad: number; tipo: number }>,
-  limit = 200,
-): Promise<WebEvento[]> {
+  catalogo?: CatalogoCodigos,
+  tamanioPagina = 200,
+  maxPaginas = MAX_PAGINAS_DEFAULT,
+): Promise<RespuestaSoftguard<WebEvento[]>> {
   const c = readConfig();
-  const res = await restGet<RawEventoPendiente>(c, "/Rest/search/EventosPendientes", { page: 1, start: 0, limit });
-  return res.rows.map((r) => {
+  const lista = await restGetTodo<RawEventoPendiente>(
+    c, "/Rest/search/EventosPendientes", {}, { tamanioPagina, maxPaginas },
+  );
+  const datos = lista.rows.map((r) => {
     const codigo = s(r.rec_calarma);
     const meta = catalogo?.get(codigo);
     const fecha = r.rec_isofechahora || r.rec_tfechahora || "";
@@ -149,4 +218,5 @@ export async function fetchEventosPendientes(
       estado_raw:    r.rec_nestado != null ? s(r.rec_nestado) : null,
     };
   });
+  return { datos, total: lista.total, completo: lista.completo, motivo: lista.motivo };
 }

@@ -86,11 +86,20 @@ export interface ResultadoSyncCuentas {
   reaparecidas: number;
   /** Por qué NO se evaluaron ausencias nuevas (guardas de ausencias.ts). */
   motivoAbortoAusencias?: string;
+  /**
+   * La central entregó menos cuentas de las que declara tener: la proyección
+   * sg_* de esta corrida es PARCIAL (las que faltaron quedan con el dato
+   * viejo) y el recorrido inverso no infiere nada.
+   */
+  listaIncompleta: boolean;
   configured: boolean;
 }
 
 export async function syncCuentasWebApi(): Promise<ResultadoSyncCuentas> {
-  const vacio = { actualizadas: 0, sinMatch: 0, solicitudesCreadas: 0, ausentesNuevas: 0, reaparecidas: 0 };
+  const vacio = {
+    actualizadas: 0, sinMatch: 0, solicitudesCreadas: 0,
+    ausentesNuevas: 0, reaparecidas: 0, listaIncompleta: false,
+  };
 
   if (!softguardWebApiConfigured()) {
     return { ...vacio, errors: 0, configured: false };
@@ -103,7 +112,8 @@ export async function syncCuentasWebApi(): Promise<ResultadoSyncCuentas> {
     console.error("[syncCuentasWebApi] Error API web:", err);
     return { ...vacio, errors: 1, configured: true };
   }
-  const cuentas = respuesta.cuentas;
+  const cuentas = respuesta.datos;
+  const listaIncompleta = !respuesta.completo;
 
   // Estado previo del portal: para derivar el inicio del fallo de AC (la
   // central solo da el booleano actual), para tener el id de cada cuenta y
@@ -203,9 +213,11 @@ export async function syncCuentasWebApi(): Promise<ResultadoSyncCuentas> {
   try {
     const decision = decidirAusencias({
       refsEnRespuesta: new Set(cuentas.map((c) => c.softguard_ref)),
-      // Hecho duro: la grilla informó más filas de las que devolvió. Con la
-      // lista cortada, el silencio de una cuenta no significa nada.
-      respuestaTruncada: respuesta.truncada,
+      // Hecho duro: la central entregó menos cuentas de las que declara tener
+      // (sea porque corta la grilla, porque ignora la paginación o porque la
+      // lista se agotó en el tope de páginas). Con la lista cortada, el
+      // silencio de una cuenta no significa nada.
+      respuestaTruncada: listaIncompleta,
       // Una cuenta ya dada de baja no necesita que le avisen que no está.
       cuentasDelPortal: previas
         .filter((c) => c.estado !== "BAJA_DEFINITIVA")
@@ -276,7 +288,7 @@ export async function syncCuentasWebApi(): Promise<ResultadoSyncCuentas> {
 
   return {
     actualizadas, sinMatch, errors, solicitudesCreadas,
-    ausentesNuevas, reaparecidas, motivoAbortoAusencias,
+    ausentesNuevas, reaparecidas, motivoAbortoAusencias, listaIncompleta,
     configured: true,
   };
 }
@@ -285,45 +297,88 @@ export async function syncCuentasWebApi(): Promise<ResultadoSyncCuentas> {
 //
 // Trae la cola de eventos pendientes del multimonitor (alarmas sin atender) y
 // los persiste en EventoAlarma, incluyendo la zona (zon_cdescripcion / rec_czona).
+//
+// La cola se drena ENTERA (fetchEventosPendientes pagina). Si aun así vino
+// cortada, `listaIncompleta` sale en el resultado del cron: son alarmas sin
+// atender que el portal NO importó, y perderlas en silencio es lo más grave
+// que puede hacer esta integración.
 
 export async function syncEventosWebApi(): Promise<{
   synced: number;
   nuevos: number;
   errors: number;
+  /** La central declara más alarmas sin atender de las que pudo entregar. */
+  listaIncompleta: boolean;
   configured: boolean;
 }> {
   if (!softguardWebApiConfigured()) {
-    return { synced: 0, nuevos: 0, errors: 0, configured: false };
+    return { synced: 0, nuevos: 0, errors: 0, listaIncompleta: false, configured: false };
   }
 
-  let catalogo;
   let eventos;
+  let listaIncompleta = false;
   try {
-    catalogo = await fetchCodigosAlarma();
-    eventos  = await fetchEventosPendientes(catalogo, 500);
+    const catalogo = await fetchCodigosAlarma();
+    if (!catalogo.completo) {
+      // No pierde eventos: solo deja códigos sin descripción legible (caen al
+      // contenido crudo o al código pelado).
+      console.warn(
+        `[syncEventosWebApi] catálogo de códigos incompleto (${catalogo.datos.size} de ${catalogo.total}) ` +
+        `— algunos eventos van a quedar con la descripción cruda.`,
+      );
+    }
+    const pendientes = await fetchEventosPendientes(catalogo.datos, 500);
+    eventos = pendientes.datos;
+    listaIncompleta = !pendientes.completo;
+    if (listaIncompleta) {
+      console.error(
+        `[syncEventosWebApi] ALARMAS SIN IMPORTAR: la central informa ${pendientes.total} eventos ` +
+        `sin atender y solo se pudieron traer ${eventos.length} (motivo: ${pendientes.motivo ?? "desconocido"}) ` +
+        `— el portal NO tiene la cola completa.`,
+      );
+    }
   } catch (err) {
     console.error("[syncEventosWebApi] Error API web:", err);
-    return { synced: 0, nuevos: 0, errors: 1, configured: true };
+    return { synced: 0, nuevos: 0, errors: 1, listaIncompleta: false, configured: true };
   }
 
   let synced = 0;
   let nuevos = 0;
   let errors = 0;
 
+  // Las cuentas del lote, en UNA query. La cola puede traer miles de eventos y
+  // repite muchísimo la misma cuenta (una alarma por zona, reintentos del
+  // panel): resolverla por evento era un findFirst secuencial contra Supabase
+  // por cada fila, el triple de round-trips que upsertear el evento en sí.
+  const refs = [...new Set(eventos.map((e) => e.softguard_ref))];
+  const cuentasPorRef = new Map<string, { id: string; iid_softguard: number | null }>();
+  try {
+    const filas = await prisma.cuenta.findMany({
+      where:  { softguard_ref: { in: refs } },
+      select: { id: true, softguard_ref: true, iid_softguard: true },
+    });
+    for (const c of filas) cuentasPorRef.set(c.softguard_ref, { id: c.id, iid_softguard: c.iid_softguard });
+  } catch (err) {
+    // Sin el mapa los eventos se guardan igual, sin cuenta asociada (mismo
+    // resultado que una ref que no matchea) — no se pierde ninguna alarma.
+    console.error("[syncEventosWebApi] no se pudieron precargar las cuentas del lote:", err);
+    errors++;
+  }
+
   for (const ev of eventos) {
     try {
-      const cuenta = await prisma.cuenta.findFirst({
-        where:  { softguard_ref: ev.softguard_ref },
-        select: { id: true },
-      });
+      const cuenta = cuentasPorRef.get(ev.softguard_ref);
 
       // Backfill del iid interno de la central: solo viaja en los eventos (rec_iidcuenta),
       // no en el grid de cuentas. Lo necesita el portal para traer los contactos de aviso.
-      if (cuenta?.id && ev.iid_cuenta > 0) {
+      // Una sola vez por cuenta: el mapa se actualiza y los eventos siguientes
+      // de la misma cuenta ya no vuelven a escribir.
+      if (cuenta && cuenta.iid_softguard === null && ev.iid_cuenta > 0) {
         await prisma.cuenta.updateMany({
           where: { id: cuenta.id, iid_softguard: null },
           data:  { iid_softguard: ev.iid_cuenta },
         });
+        cuenta.iid_softguard = ev.iid_cuenta;
       }
 
       // Eventos pendientes = alarmas sin atender → estado NUEVO en el portal.
@@ -367,7 +422,7 @@ export async function syncEventosWebApi(): Promise<{
     }
   }
 
-  return { synced, nuevos, errors, configured: true };
+  return { synced, nuevos, errors, listaIncompleta, configured: true };
 }
 
 // ── syncEstadoOTWebApi ────────────────────────────────────────────────────────
@@ -380,10 +435,16 @@ export async function syncEventosWebApi(): Promise<{
 export async function syncEstadoOTWebApi(): Promise<{
   revisadas: number;
   completadas: number;
+  /**
+   * La central entregó menos órdenes de las que declara. El sync falla hacia
+   * el lado seguro (una OT que no aparece en la lista NO se cierra), pero el
+   * cierre automático queda demorado hasta que la lista vuelva a estar entera.
+   */
+  listaIncompleta: boolean;
   configured: boolean;
 }> {
   if (!softguardWebApiConfigured()) {
-    return { revisadas: 0, completadas: 0, configured: false };
+    return { revisadas: 0, completadas: 0, listaIncompleta: false, configured: false };
   }
 
   const otsConRef = await prisma.ordenTrabajo.findMany({
@@ -394,14 +455,25 @@ export async function syncEstadoOTWebApi(): Promise<{
     select: { id: true, st_softguard_numero: true },
   });
 
-  if (otsConRef.length === 0) return { revisadas: 0, completadas: 0, configured: true };
+  if (otsConRef.length === 0) {
+    return { revisadas: 0, completadas: 0, listaIncompleta: false, configured: true };
+  }
 
   let ordenes;
+  let listaIncompleta = false;
   try {
-    ordenes = await fetchOrdenesServicio({ limit: 1000 });
+    const lista = await fetchOrdenesServicio({ tamanioPagina: 1000 });
+    ordenes = lista.datos;
+    listaIncompleta = !lista.completo;
+    if (listaIncompleta) {
+      console.warn(
+        `[syncEstadoOTWebApi] lista de órdenes incompleta (${ordenes.length} de ${lista.total}) — ` +
+        `las OTs cuya orden quedó afuera NO se cierran en esta corrida.`,
+      );
+    }
   } catch (err) {
     console.error("[syncEstadoOTWebApi] Error API web:", err);
-    return { revisadas: otsConRef.length, completadas: 0, configured: true };
+    return { revisadas: otsConRef.length, completadas: 0, listaIncompleta: false, configured: true };
   }
 
   const porNumero = new Map(ordenes.map((o) => [String(o.numero), o]));
@@ -418,5 +490,5 @@ export async function syncEstadoOTWebApi(): Promise<{
     completadas++;
   }
 
-  return { revisadas: otsConRef.length, completadas, configured: true };
+  return { revisadas: otsConRef.length, completadas, listaIncompleta, configured: true };
 }

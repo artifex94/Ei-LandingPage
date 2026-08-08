@@ -4,7 +4,7 @@ import Link from "next/link";
 import { prisma } from "@/lib/prisma/client";
 import { TutorialContextual } from "@/components/admin/TutorialContextual";
 import { MultiMonitorLive } from "@/components/admin/MultiMonitorLive";
-import { softguardWebApiConfigured, fetchEventosPendientes } from "@/lib/softguard/api";
+import { softguardWebApiConfigured, fetchEventosPendientesCount } from "@/lib/softguard/api";
 import { hayCronConProblema } from "@/lib/cron-salud";
 
 export const metadata: Metadata = { title: "Dashboard" };
@@ -103,11 +103,15 @@ function queryEventosHoy(inicioDia: Date, finDia: Date) {
 async function contarEventosUrgentes(): Promise<number> {
   if (softguardWebApiConfigured()) {
     try {
+      // Esto es un CONTADOR, no una lista: pide el `total` del encabezado en
+      // un solo request en vez de drenar la cola entera para medir su largo
+      // (y así el número nunca queda subcontado por una respuesta cortada —
+      // mostrar de menos en la tarjeta de urgencias es lo peor que puede pasar).
       const pendientes = await Promise.race([
-        fetchEventosPendientes(undefined, 200).catch(() => null),
+        fetchEventosPendientesCount().catch(() => null),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 4_000)),
       ]);
-      if (pendientes !== null) return pendientes.length;
+      if (pendientes !== null) return pendientes;
     } catch {
       // fallback silencioso al conteo local
     }

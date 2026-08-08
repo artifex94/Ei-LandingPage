@@ -24,7 +24,7 @@ describe("adaptador sertec — criterio de cierre empírico", () => {
   it("estado 2 es ACTIVA (el 'estado=2 = CERRADA' del pipeline SQL era falso)", async () => {
     mockSoftguardFetch({ "/Rest/search/ServTec": () => restList([FILA_SERVTEC_ABIERTA]) });
 
-    const [orden] = await fetchOrdenesServicio();
+    const { datos: [orden] } = await fetchOrdenesServicio();
 
     expect(orden.numero).toBe(12);
     expect(orden.estado_raw).toBe(2);
@@ -41,7 +41,7 @@ describe("adaptador sertec — criterio de cierre empírico", () => {
   it("cerrada = estado fuera de {1,2,5,6} + fecha de cierre válida (orden real #1)", async () => {
     mockSoftguardFetch({ "/Rest/search/ServTec": () => restList([FILA_SERVTEC_CERRADA]) });
 
-    const [orden] = await fetchOrdenesServicio();
+    const { datos: [orden] } = await fetchOrdenesServicio();
 
     expect(orden.estado_raw).toBe(4);
     expect(orden.activa).toBe(false);
@@ -55,7 +55,7 @@ describe("adaptador sertec — criterio de cierre empírico", () => {
         restList([{ ...FILA_SERVTEC_CERRADA, stc_dfecha_cierre: "1/1/1900 12:00:00 AM" }]),
     });
 
-    const [orden] = await fetchOrdenesServicio();
+    const { datos: [orden] } = await fetchOrdenesServicio();
 
     expect(orden.activa).toBe(false);
     expect(orden.cerrada).toBe(false);
@@ -69,7 +69,7 @@ describe("adaptador sertec — criterio de cierre empírico", () => {
     }));
     mockSoftguardFetch({ "/Rest/search/ServTec": () => restList(filas) });
 
-    const ordenes = await fetchOrdenesServicio();
+    const { datos: ordenes } = await fetchOrdenesServicio();
 
     expect(ordenes.map((o) => o.activa)).toEqual([true, true, true, true]);
     expect(ordenes.map((o) => o.cerrada)).toEqual([false, false, false, false]);
@@ -88,10 +88,29 @@ describe("adaptador sertec — criterio de cierre empírico", () => {
   });
 
   it("fetchOrdenesServicioCount devuelve el total reportado", async () => {
-    mockSoftguardFetch({
+    const { fetchMock } = mockSoftguardFetch({
       "/Rest/search/ServTec": () => restList([FILA_SERVTEC_ABIERTA], 57),
     });
 
     expect(await fetchOrdenesServicioCount()).toBe(57);
+
+    // El count NO pagina: una fila, y el dato sale del encabezado `total`.
+    const llamadas = fetchMock.mock.calls.filter(([u]) => String(u).includes("ServTec"));
+    expect(llamadas).toHaveLength(1);
+    expect(new URL(String(llamadas[0][0])).searchParams.get("limit")).toBe("1");
+  });
+
+  it("pagina las órdenes y declara incompleta la lista que la central corta", async () => {
+    mockSoftguardFetch({
+      "/Rest/search/ServTec": () => restList([FILA_SERVTEC_ABIERTA], 900),
+    });
+
+    const res = await fetchOrdenesServicio();
+
+    // Sin `completo`, el llamador leería "la orden #N no existe en la central"
+    // sobre una orden que simplemente quedó afuera del corte.
+    expect(res.completo).toBe(false);
+    expect(res.total).toBe(900);
+    expect(res.datos).toHaveLength(1);
   });
 });

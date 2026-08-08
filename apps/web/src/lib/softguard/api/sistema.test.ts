@@ -42,7 +42,7 @@ describe("adaptador sistema", () => {
       "/Rest/Search/DesktopModules": () => restList(FILAS_DESKTOP_MODULES),
     });
 
-    const modulos = await fetchModulosDesktop();
+    const { datos: modulos } = await fetchModulosDesktop();
 
     expect(modulos).toEqual([
       { id: 3, nombre: "Monitoreo Web Remoto", disponible: true, key: "WebRemoto" },

@@ -32,7 +32,11 @@ const CRM_CONTACTOS_HABILITADO = true;
 export interface ContactosCuentaResponse {
   contactos: WebContactoCuenta[];
   fuente: "crm" | "perfil";
-  degradado: boolean; // true si la central estaba configurada pero falló
+  /**
+   * true si la central estaba configurada y no dio una respuesta confiable:
+   * falló, o entregó la lista de llamados CORTADA (faltan contactos a avisar).
+   */
+  degradado: boolean;
 }
 
 export async function GET(req: NextRequest) {
@@ -59,12 +63,21 @@ export async function GET(req: NextRequest) {
   // 1. Camino preferido: contactos del CRM de la central (solo si está habilitado).
   if (CRM_CONTACTOS_HABILITADO && Number.isInteger(iid) && softguardWebApiConfigured()) {
     try {
-      const contactos = (await fetchContactosCuenta(iid)).filter((c) => c.telefono);
+      const lista = await fetchContactosCuenta(iid);
+      const contactos = lista.datos.filter((c) => c.telefono);
       if (contactos.length > 0) {
+        if (!lista.completo) {
+          console.warn(
+            `[contactos-cuenta] lista de llamados incompleta para iid=${iid} ` +
+            `(${lista.datos.length} de ${lista.total}).`,
+          );
+        }
         return NextResponse.json({
           contactos,
           fuente: "crm",
-          degradado: false,
+          // Una lista de a-quién-llamar cortada ES una respuesta degradada: el
+          // operador tiene que saber que puede faltarle gente a quien avisar.
+          degradado: !lista.completo,
         } satisfies ContactosCuentaResponse);
       }
       // CRM respondió pero sin teléfonos legibles → cae al fallback (no es error).
