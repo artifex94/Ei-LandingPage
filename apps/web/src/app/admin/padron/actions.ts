@@ -21,7 +21,7 @@
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma/client";
 import { accionAdmin } from "@/lib/auth/guard";
-import { obtenerSourceIp, registrarAuditTx } from "@/lib/audit";
+import { obtenerSourceIp, registrarAuditLoteTx, registrarAuditTx, type AuditParams } from "@/lib/audit";
 import { MAX_UPLOAD_BYTES } from "@/lib/constants/billing";
 import { UUID_RE } from "@/lib/constants/validation";
 import { conciliar } from "@/lib/padron/conciliacion";
@@ -65,6 +65,23 @@ const MAX_FILAS_PLANILLA = 20_000;
 
 /** El nombre del archivo se guarda y se muestra: se recorta antes de creerle. */
 const MAX_LARGO_ARCHIVO = 200;
+
+/**
+ * Opciones de la transacción que guarda el lote de decisiones.
+ *
+ * Prisma corta toda transacción interactiva a los 5 s por default
+ * (`transactionOptions.timeout ?? 5e3`) y el lote por defecto de esta pantalla
+ * NO es chico: sobre el export real vienen 66 contactos pre-tildados, y cada uno
+ * es un viaje a la base. Contra una base remota (50 ms de ida y vuelta) el
+ * default se agota antes de la mitad, Prisma aborta con P2028 y se pierde el
+ * lote entero — el mismo bug que ya se pagó en el cierre de OT
+ * (`TX_CONCILIACION_STOCK` en `src/lib/ot-consumo-stock.ts`) y el que
+ * `guardarImportacion` evita con sus propios límites.
+ *
+ * El margen es generoso a propósito: no hay nada que ganar cortando antes —el
+ * único efecto del corte es perder el trabajo— y la ventana real es de segundos.
+ */
+const TX_DECISIONES = { maxWait: 20_000, timeout: 120_000 } as const;
 
 // ── Importar el export de Treinta ────────────────────────────────────────────
 
@@ -200,6 +217,16 @@ interface DecisionEnviada {
   notas: string | null;
 }
 
+/** Cuántos nombres entran en un mensaje antes de que deje de leerse. */
+const MAX_NOMBRES_EN_MENSAJE = 5;
+
+/** "A, B, C y 12 más": un lote puede traer 200 contactos y el toast, no. */
+function listaCorta(nombres: string[]): string {
+  if (nombres.length <= MAX_NOMBRES_EN_MENSAJE) return nombres.join(", ");
+  const visibles = nombres.slice(0, MAX_NOMBRES_EN_MENSAJE).join(", ");
+  return `${visibles} y ${nombres.length - MAX_NOMBRES_EN_MENSAJE} más`;
+}
+
 const ESTADO_POR_ACCION: Record<AccionDecision, EstadoDecision> = {
   vincular: "VINCULADO",
   descartar: "DESCARTADO",
@@ -271,6 +298,14 @@ function leerDecisiones(formData: FormData): { decisiones: DecisionEnviada[]; er
  * TODO EN UNA TRANSACCIÓN, incluido el rastro de auditoría: un lote a medias
  * deja la pantalla diciendo que faltan contactos que en realidad ya se
  * decidieron, y al revés.
+ *
+ * UNA DECISIÓN TOMADA NUNCA SE PISA. Es la misma regla que respeta
+ * `guardarImportacion`, y acá hace falta por lo mismo: la cola que se ve en
+ * pantalla es una foto del momento en que se cargó. Con dos pestañas abiertas
+ * —o una dejada abierta media hora— el lote pre-tildado de la vieja vuelve con
+ * el titular que había propuesto el matcher y, sin guarda, pisaría en silencio
+ * la corrección que se acababa de hacer en la otra, notas incluidas. Lo que ya
+ * está decidido se saltea y se informa: para cambiarlo está Deshacer.
  */
 export const decidirVinculos = accionAdmin(
   async (ctx, _prev: EstadoAccionPadron | null, formData: FormData): Promise<EstadoAccionPadron> => {
@@ -298,71 +333,137 @@ export const decidirVinculos = accionAdmin(
     const ahora = new Date();
     const contactos = decisiones.map((d) => d.contacto);
 
-    await prisma.$transaction(async (tx) => {
-      const previos = await tx.vinculoExterno.findMany({
-        where: { plataforma: PLATAFORMA, contacto_externo: { in: contactos } },
-        select: { id: true, contacto_externo: true, estado: true, perfil_id: true },
-      });
-      const porContacto = new Map(previos.map((v) => [v.contacto_externo, v]));
+    let resultado: { guardadas: DecisionEnviada[]; yaDecididos: string[] };
+    try {
+      resultado = await prisma.$transaction(async (tx) => {
+        const previos = await tx.vinculoExterno.findMany({
+          where: { plataforma: PLATAFORMA, contacto_externo: { in: contactos } },
+          select: { id: true, contacto_externo: true, estado: true, perfil_id: true },
+        });
+        const porContacto = new Map(previos.map((v) => [v.contacto_externo, v]));
 
-      for (const decision of decisiones) {
-        const estado = ESTADO_POR_ACCION[decision.accion];
-        const previo = porContacto.get(decision.contacto);
-        const datos = {
-          perfil_id: decision.perfilId,
-          estado,
-          notas: decision.notas,
-          decidido_por: ctx.nombre,
-          decidido_en: ahora,
-        };
+        const guardadas: DecisionEnviada[] = [];
+        const yaDecididos: string[] = [];
+        const rastros: AuditParams[] = [];
 
-        // Upsert y no update: si alguien decide un contacto que todavía no tiene
-        // vínculo (importación a medio camino, contacto agregado a mano), la
-        // decisión se guarda igual en vez de perderse en silencio.
-        const guardado = await tx.vinculoExterno.upsert({
-          where: {
-            plataforma_contacto_externo: {
+        for (const decision of decisiones) {
+          const estado = ESTADO_POR_ACCION[decision.accion];
+          const previo = porContacto.get(decision.contacto);
+          const datos = {
+            perfil_id: decision.perfilId,
+            estado,
+            notas: decision.notas,
+            decidido_por: ctx.nombre,
+            decidido_en: ahora,
+          };
+
+          if (previo && previo.estado !== "PENDIENTE") {
+            yaDecididos.push(decision.contacto);
+            continue;
+          }
+
+          let vinculoId: string;
+          if (previo) {
+            // `updateMany` con el estado en el WHERE y no `update` por id: la
+            // guarda tiene que viajar CON la escritura. Entre la lectura de
+            // arriba y esta línea otra pestaña puede haber cerrado el mismo
+            // contacto, y un `update` por id la pisaría igual.
+            const { count } = await tx.vinculoExterno.updateMany({
+              where: { id: previo.id, estado: "PENDIENTE" },
+              data: datos,
+            });
+            if (count === 0) {
+              yaDecididos.push(decision.contacto);
+              continue;
+            }
+            vinculoId = previo.id;
+          } else {
+            // Upsert y no create: si alguien decide un contacto que todavía no
+            // tiene vínculo (importación a medio camino, contacto agregado a
+            // mano), la decisión se guarda igual en vez de perderse en silencio.
+            // El camino de update sólo se alcanza si otra sesión creó la fila en
+            // el medio, y eso sólo lo hace una importación: nace en PENDIENTE.
+            const creado = await tx.vinculoExterno.upsert({
+              where: {
+                plataforma_contacto_externo: {
+                  plataforma: PLATAFORMA,
+                  contacto_externo: decision.contacto,
+                },
+              },
+              create: {
+                plataforma: PLATAFORMA,
+                contacto_externo: decision.contacto,
+                contacto_norm: normalizarNombre(decision.contacto),
+                ...datos,
+              },
+              update: datos,
+              select: { id: true },
+            });
+            vinculoId = creado.id;
+          }
+
+          guardadas.push(decision);
+          rastros.push({
+            admin_id: ctx.id,
+            admin_nombre: ctx.nombre,
+            accion: "VINCULO_DECIDIDO",
+            entidad: "vinculo_externo",
+            entidad_id: vinculoId,
+            detalle: {
               plataforma: PLATAFORMA,
               contacto_externo: decision.contacto,
+              perfil_id: decision.perfilId,
+              perfil_id_previo: previo?.perfil_id ?? null,
+              notas: decision.notas,
             },
-          },
-          create: {
-            plataforma: PLATAFORMA,
-            contacto_externo: decision.contacto,
-            contacto_norm: normalizarNombre(decision.contacto),
-            ...datos,
-          },
-          update: datos,
-          select: { id: true },
-        });
+            state_transition: { prior_state: previo?.estado ?? null, new_state: estado },
+            justification: `Conciliación del padrón de ${PLATAFORMA}: «${decision.contacto}»`,
+          });
+        }
 
-        await registrarAuditTx(tx, {
-          admin_id: ctx.id,
-          admin_nombre: ctx.nombre,
-          accion: "VINCULO_DECIDIDO",
-          entidad: "vinculo_externo",
-          entidad_id: guardado.id,
-          detalle: {
-            plataforma: PLATAFORMA,
-            contacto_externo: decision.contacto,
-            perfil_id: decision.perfilId,
-            perfil_id_previo: previo?.perfil_id ?? null,
-            notas: decision.notas,
-          },
-          state_transition: { prior_state: previo?.estado ?? null, new_state: estado },
-          justification: `Conciliación del padrón de ${PLATAFORMA}: «${decision.contacto}»`,
-        });
-      }
-    });
+        await registrarAuditLoteTx(tx, rastros);
+
+        return { guardadas, yaDecididos };
+      }, TX_DECISIONES);
+    } catch (err) {
+      // Sin este catch el error se propaga fuera de la server action y el
+      // navegador se lleva el error boundary de Next: con el remonte se pierden
+      // las notas y las elecciones manuales que se acababan de hacer. Con él, la
+      // pantalla queda como estaba y muestra el mensaje en rojo que ya sabe
+      // renderizar.
+      console.error("[padron] no se pudo guardar el lote de decisiones:", err);
+      return {
+        error:
+          "No se pudo guardar el lote y no quedó nada a medias: la base no respondió a tiempo. " +
+          "Probá de nuevo, o guardá de a menos contactos por vez.",
+      };
+    }
 
     revalidatePath(RUTA);
 
-    const vinculados = decisiones.filter((d) => d.accion === "vincular").length;
-    const cerrados = decisiones.length - vinculados;
+    const { guardadas, yaDecididos } = resultado;
+    const vinculados = guardadas.filter((d) => d.accion === "vincular").length;
+    const cerrados = guardadas.length - vinculados;
+
+    const salteados =
+      yaDecididos.length > 0
+        ? ` ${yaDecididos.length} contacto(s) ya los había resuelto alguien y quedaron como estaban ` +
+          `(${listaCorta(yaDecididos)}): si querés cambiarlos, deshacé la decisión primero.`
+        : "";
+
+    if (guardadas.length === 0) {
+      return {
+        error:
+          "No se guardó ninguna decisión: todos los contactos del lote ya estaban resueltos. " +
+          "Recargá la página para ver cómo quedaron.",
+      };
+    }
+
     return {
       ok:
         `Guardado: ${vinculados} contacto(s) vinculados a un titular` +
-        (cerrados > 0 ? ` y ${cerrados} cerrados sin titular.` : "."),
+        (cerrados > 0 ? ` y ${cerrados} cerrados sin titular.` : ".") +
+        salteados,
     };
   },
 );

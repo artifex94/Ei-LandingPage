@@ -76,3 +76,24 @@ export async function registrarAuditTx(
   const source_ip = await obtenerSourceIp();
   await tx.auditLog.create({ data: construirAuditData(params, source_ip) });
 }
+
+/**
+ * Igual que `registrarAuditTx` pero para una operación que produce MUCHOS
+ * rastros de una vez: un solo INSERT en vez de uno por fila.
+ *
+ * No es una optimización cosmética. Dentro de una transacción interactiva cada
+ * `create` es un viaje a la base, y contra una base remota (50 ms de ida y
+ * vuelta) doscientos rastros son diez segundos de transacción abierta que se
+ * comen el timeout y hacen rollback de TODA la operación. Mismo contrato que la
+ * versión de a una: propaga errores, así el rastro y la operación son atómicos.
+ */
+export async function registrarAuditLoteTx(
+  tx: TxClient,
+  params: AuditParams[],
+): Promise<void> {
+  if (params.length === 0) return;
+  const source_ip = await obtenerSourceIp();
+  await tx.auditLog.createMany({
+    data: params.map((p) => construirAuditData(p, source_ip)),
+  });
+}
