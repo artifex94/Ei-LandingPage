@@ -35,13 +35,18 @@ const PREFIJO_PADRON = "ESI-";
  * un recorrido inverso ingenuo leería eso como "se dieron de baja 80 cuentas de
  * golpe" y ensuciaría el padrón entero.
  *
- * 0.9 sobre ~100 cuentas activas tolera hasta ~10 desapariciones simultáneas
- * entre dos corridas del cron (cada 5 minutos). Diez bajas reales en cinco
- * minutos no existen en este negocio (el ritmo real es de unas pocas por mes),
- * así que por encima de ese salto la explicación probable es la API, no el
- * cliente. El umbral es deliberadamente conservador: el costo de NO marcar es
- * enterarse en la próxima corrida; el de marcar de más es un informe que
- * propone bajas falsas.
+ * 0.9 sobre las 184 cuentas ESI- sincronizadas que hoy tiene el portal tolera
+ * hasta 18 desapariciones simultáneas entre dos corridas del cron (cada 5
+ * minutos). Dieciocho bajas reales en cinco minutos no existen en este negocio
+ * (el ritmo real es de unas pocas por mes), así que por encima de ese salto la
+ * explicación probable es la API, no el cliente. El umbral es deliberadamente
+ * conservador: el costo de NO marcar es enterarse en la próxima corrida; el de
+ * marcar de más es un informe que propone bajas falsas.
+ *
+ * Ojo si el padrón crece: la guarda es un PORCENTAJE, así que la tolerancia
+ * absoluta escala con el padrón (a 400 cuentas serían 40 marcas de una). Si eso
+ * empieza a incomodar, el arreglo es un tope absoluto además del ratio, no
+ * subir el porcentaje.
  *
  * Ojo con el denominador: se mide sobre las cuentas que el portal cree VIVAS en
  * la central (`sg_ausente_desde === null`). Las ya marcadas se esperan

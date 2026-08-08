@@ -20,7 +20,7 @@
 -- Es seguro: solo ADD COLUMN IF NOT EXISTS (nullable, sin default) y
 -- CREATE INDEX IF NOT EXISTS. Nada existente se toca ni se borra, ninguna fila
 -- se reescribe (una columna nullable sin default no reescribe la tabla en
--- PostgreSQL) y el índice sobre ~100 filas se crea instantáneamente.
+-- PostgreSQL) y el índice sobre ~194 filas se crea instantáneamente.
 -- Idempotente: se puede correr más de una vez sin error.
 --
 -- Impacto funcional al aplicarlo: CERO. La columna nace en NULL para todas las
@@ -28,9 +28,17 @@
 -- que corra el cron con el build nuevo.
 --
 -- ⚠ ORDEN DE DESPLIEGUE — este archivo va ANTES del deploy del build que lo
--- acompaña. La pantalla /admin/sync-softguard consulta `sg_ausente_desde` para
--- listar las cuentas que la central dejó de listar; si el build sale a
--- producción sin la columna, esa query falla y se cae la pantalla entera.
+-- acompaña, y el margen NO es opcional: sin la columna se rompe MUCHO más que
+-- la pantalla nueva. Prisma pide todos los campos escalares de `Cuenta` en
+-- cualquier query que devuelva cuentas enteras o que incluya la relación
+-- `cuenta`, así que apenas el schema declara `sg_ausente_desde` TODAS esas
+-- queries fallan con "column does not exist" — no solo las que la usan.
+--
+-- Verificado corriendo `npm run build` contra la base sin la columna: fallaron
+-- `prisma.cuenta.findMany`, `prisma.cuenta.count` y también
+-- `prisma.pago.findMany` (que ni menciona el campo, pero trae la cuenta).
+-- Se cae el panel de cuentas y la vista de pagos, no una pantalla suelta.
+--
 -- El cron POST /api/cron/softguard también la lee y escribe.
 --
 -- Cómo correrlo: Supabase → SQL Editor → pegar y ejecutar.
