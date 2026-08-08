@@ -295,6 +295,12 @@ model Cuenta {
   sg_ultimo_evento    String?   // código + descripción del último evento
   sg_ultimo_evento_at DateTime?
   sg_synced_at        DateTime? // última sincronización de esta proyección
+  // Desde cuándo la central dejó de listar la cuenta (null = la central la sigue
+  // listando). Es TIMESTAMP y no booleano a propósito: el informe de brecha
+  // necesita decir "hace 47 días que no aparece", y un hueco de un día no es lo
+  // mismo que una baja real. Es una SEÑAL para que un humano decida: el sync
+  // NUNCA toca `estado` por esto.
+  sg_ausente_desde    DateTime?
 
   created_at      DateTime        @default(now())
   updated_at      DateTime        @updatedAt
@@ -311,6 +317,9 @@ model Cuenta {
   candidatos_suspension CandidatoSuspension[]
 
   @@index([perfil_id])
+  // El informe de brecha lista "cuentas que la central dejó de listar" filtrando
+  // por NOT NULL y ordenando por antigüedad de la ausencia.
+  @@index([sg_ausente_desde])
   @@map("cuentas")
 }
 
