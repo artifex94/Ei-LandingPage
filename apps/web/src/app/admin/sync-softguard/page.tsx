@@ -24,17 +24,37 @@ const TUTORIAL_SOFTGUARD = [
     titulo: "Salud de crons",
     descripcion: "Los 3 crons del portal (cierre mensual, sync SoftGuard, auto-turnos) quedan registrados acá. Naranja \"Atrasado\" significa que el cron dejó de correr — revisá el proveedor del cron (Vercel/cron-job.org).",
   },
+  {
+    titulo: "Cuentas que la central dejó de listar",
+    descripcion: "Si SoftGuard deja de listar una cuenta, el portal lo anota con la fecha. Es una señal para revisar, NO una baja: el estado de la cuenta solo lo cambia una persona.",
+  },
 ];
+
+/** Días enteros transcurridos desde una fecha. */
+function diasDesde(fecha: Date, ahora: Date = new Date()): number {
+  return Math.floor((ahora.getTime() - fecha.getTime()) / 86_400_000);
+}
 
 export const metadata: Metadata = {
   title: "SoftGuard",
 };
 
 export default async function SyncSoftGuardPage() {
-  const [eventosNuevos, saludCrons, corridasCron] = await Promise.all([
+  const [eventosNuevos, saludCrons, corridasCron, ausentes, ausentesTotal] = await Promise.all([
     prisma.eventoAlarma.count({ where: { estado: "NUEVO" } }),
     obtenerSaludCrons(),
     obtenerUltimasCorridasCron(10),
+    // Recorrido inverso del sync: las cuentas que la central dejó de listar.
+    // Las más viejas primero — la antigüedad es justamente el dato que decide.
+    prisma.cuenta.findMany({
+      where:   { sg_ausente_desde: { not: null }, estado: { not: "BAJA_DEFINITIVA" } },
+      select:  { id: true, softguard_ref: true, descripcion: true, sg_ausente_desde: true },
+      orderBy: { sg_ausente_desde: "asc" },
+      take:    5,
+    }),
+    prisma.cuenta.count({
+      where: { sg_ausente_desde: { not: null }, estado: { not: "BAJA_DEFINITIVA" } },
+    }),
   ]);
 
   return (
@@ -100,6 +120,46 @@ export default async function SyncSoftGuardPage() {
           <span className="text-emerald-400 text-sm font-medium">Al día</span>
         )}
       </Link>
+
+      {/* Cuentas que la central dejó de listar — señal de baja, no baja */}
+      {ausentesTotal > 0 && (
+        <section
+          aria-labelledby="sg-ausentes-heading"
+          className="rounded-lg border border-amber-500/40 bg-amber-500/5 p-5 space-y-3"
+        >
+          <div>
+            <h2 id="sg-ausentes-heading" className="text-sm font-semibold text-amber-300">
+              {ausentesTotal} cuenta{ausentesTotal !== 1 ? "s" : ""} que la central dejó de listar
+            </h2>
+            <p className="text-xs text-slate-400 mt-1">
+              SoftGuard ya no las devuelve en la grilla del CRM. Es la señal más fuerte de que
+              están de baja, pero el portal <strong className="text-slate-300">no cambia el
+              estado solo</strong>: revisá con la central y decidí vos.
+            </p>
+          </div>
+          <ul className="space-y-1.5">
+            {ausentes.map((c) => (
+              <li key={c.id} className="flex items-baseline justify-between gap-3 text-sm">
+                <Link
+                  href={`/admin/cuentas/${c.id}`}
+                  className="text-slate-300 hover:text-white truncate"
+                >
+                  <span className="font-mono text-xs text-slate-500">{c.softguard_ref}</span>{" "}
+                  {c.descripcion}
+                </Link>
+                <span className="shrink-0 text-xs text-amber-400 tabular-nums">
+                  hace {diasDesde(c.sg_ausente_desde!)} d
+                </span>
+              </li>
+            ))}
+          </ul>
+          {ausentesTotal > ausentes.length && (
+            <p className="text-xs text-slate-500">
+              y {ausentesTotal - ausentes.length} más.
+            </p>
+          )}
+        </section>
+      )}
 
       <SaludCronsPanel crons={saludCrons} corridas={corridasCron} />
 

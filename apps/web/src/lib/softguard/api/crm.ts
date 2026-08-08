@@ -57,10 +57,22 @@ export async function fetchCuentasCount(): Promise<number> {
  * Cuentas visibles con su estado de comunicación (grilla principal del CRM).
  * Fuente: GET /Rest/Search/CuentaByDealer — reemplaza al syncCuentas por SQL
  * (bloqueado por firewall) y suma el estado de test/AC que el SQL no traía.
+ *
+ * ⚠ NO PAGINA: pide una sola página de `limit` filas. Si la central tiene más,
+ * la respuesta llega TRUNCADA con HTTP 200 y JSON válido — o sea, parcial sin
+ * error. Por eso el recorrido inverso del sync (src/lib/softguard/ausencias.ts)
+ * no le cree a una respuesta corta: una lista recortada se leería como una
+ * tanda de bajas. Acá solo dejamos el rastro en el log.
  */
 export async function fetchCuentasDealer(limit = 1000): Promise<WebCuenta[]> {
   const c = readConfig();
   const res = await restGet<RawCuentaDealer>(c, "/Rest/Search/CuentaByDealer", { page: 1, start: 0, limit });
+  if (res.total > res.rows.length) {
+    console.warn(
+      `[fetchCuentasDealer] respuesta truncada: la central informa ${res.total} cuentas ` +
+      `y devolvió ${res.rows.length} (limit=${limit}) — subir el límite o paginar.`,
+    );
+  }
   return res.rows.map((r) => ({
     softguard_ref:   refCuenta(r.cue_clinea, r.cue_ncuenta),
     titular:         s(r.cue_cnombre),

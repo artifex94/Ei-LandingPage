@@ -86,7 +86,8 @@ del mismo usuario pueden pisar el handshake OAuth** (visto al correr sg-capture 
 con la app): si el login falla "sin OAuth_Token", esperar a que termine la otra sesión.
 
 **Sincronización:** `syncCuentasWebApi()` proyecta las cuentas del CRM en los campos `sg_*`
-de `Cuenta` (estado de comunicación del panel), `syncEventosWebApi()` hace upsert de
+de `Cuenta` (estado de comunicación del panel) y marca las que la central dejó de listar
+(`sg_ausente_desde`, ver "Recorrido inverso" más abajo), `syncEventosWebApi()` hace upsert de
 pendientes en `EventoAlarma` y `syncEstadoOTWebApi()` cierra en el portal las OTs cuya orden
 de SerTec está cerrada (estado fuera de 1,2,5,6 + fecha de cierre). El cron
 `/api/cron/softguard` usa estas fuentes automáticamente cuando el SQL directo está en mock
@@ -211,13 +212,36 @@ El usuario de la suite web que usa el portal debe rotar su clave periódicamente
 
 | Función | Frecuencia | Tabla destino |
 |---|---|---|
-| `syncCuentasWebApi()` | cada corrida del cron | `cuentas` (dirección + proyección `sg_*` del panel) |
+| `syncCuentasWebApi()` | cada corrida del cron | `cuentas` (dirección + proyección `sg_*` del panel + ausencias) |
 | `syncEventosWebApi()` | cada corrida del cron | `eventos_alarma` (upsert por unique key) |
 | `syncEstadoOTWebApi()` | cada corrida del cron | `ordenes_trabajo` (cierre por criterio SerTec) |
 
 Los tres corren en secuencia en `POST /api/cron/softguard` (Bearer `CRON_SECRET`,
 recomendado cada 5 min). Todos son idempotentes: si falla a mitad, la próxima ejecución
 completa el trabajo sin duplicar registros.
+
+### Recorrido inverso: cuentas que la central dejó de listar
+
+`syncCuentasWebApi()` no solo recorre lo que la central devuelve; también mira qué cuentas
+del portal **faltaron** en la respuesta y les estampa `Cuenta.sg_ausente_desde`. Que
+SoftGuard ya no liste una cuenta es la señal más fuerte de que está de baja. Es timestamp y
+no booleano porque lo que importa es la antigüedad ("hace 47 días"), y se limpia apenas la
+cuenta reaparece.
+
+La decisión vive pura en `src/lib/softguard/ausencias.ts`, con tres guardas:
+
+1. **Respuesta sospechosamente chica** → no marca nada y devuelve el motivo. `fetchCuentasDealer`
+   pide una sola página y **no pagina**: una lista recortada llega con HTTP 200 y se leería
+   como una tanda de bajas. Se exige que la central liste al menos el 90 % de las cuentas
+   que el portal cree vivas (las ya marcadas ausentes no cuentan en el denominador).
+2. **Solo refs del padrón** (`ESI-*`) **y ya sincronizadas alguna vez**. Una cuenta `MAN-*`,
+   `TST-*`, `DEMO-*` o `SG-*` nunca estuvo en SoftGuard: no puede "desaparecer".
+3. **Nunca cambia `Cuenta.estado`.** Es una señal para que un humano decida, no una baja.
+
+Marcar una cuenta como ausente deja `AuditLog` (`SG_CUENTA_AUSENTE_EN_CENTRAL`,
+`admin_id: "system"`). Los contadores `ausentesNuevas` / `reaparecidas` y el motivo de
+aborto salen en el log del cron y en el resumen de `CronRun`; el listado se ve en
+`/admin/sync-softguard`.
 
 ---
 

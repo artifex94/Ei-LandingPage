@@ -14,6 +14,7 @@
 
 import { prisma } from "@/lib/prisma/client";
 import { softguardWebApiConfigured, fetchCodigosAlarma, fetchEventosPendientes, fetchCuentasDealer, fetchOrdenesServicio } from "./api";
+import { decidirAusencias } from "./ausencias";
 import {
   AUTO_PREFIX,
   derivarFalloAcDesde,
@@ -34,6 +35,10 @@ import {
 // SolicitudMantenimiento automática con prefijo [AUTO], que entra al flujo
 // existente: bandeja → asignación → OT → técnico. Dedupe: no se crea si la
 // cuenta ya tiene una solicitud abierta o una [AUTO] reciente.
+//
+// Recorrido inverso: además de recorrer lo que la central devuelve, el sync
+// mira las cuentas del portal que la central DEJÓ de listar y les estampa
+// `sg_ausente_desde`. La decisión (con sus guardas) vive pura en ausencias.ts.
 
 /** Ventana de silencio tras una [AUTO] (aunque la hayan resuelto) — evita spam si el fallo persiste. */
 const COOLDOWN_AUTO_MS = 48 * 3_600_000;
@@ -70,15 +75,25 @@ async function crearSolicitudSiCorresponde(
   return true;
 }
 
-export async function syncCuentasWebApi(): Promise<{
+export interface ResultadoSyncCuentas {
   actualizadas: number;
   sinMatch: number;
   errors: number;
   solicitudesCreadas: number;
+  /** Cuentas que la central dejó de listar en esta corrida. */
+  ausentesNuevas: number;
+  /** Cuentas marcadas como ausentes que la central volvió a listar. */
+  reaparecidas: number;
+  /** Por qué NO se evaluaron ausencias nuevas (guardas de ausencias.ts). */
+  motivoAbortoAusencias?: string;
   configured: boolean;
-}> {
+}
+
+export async function syncCuentasWebApi(): Promise<ResultadoSyncCuentas> {
+  const vacio = { actualizadas: 0, sinMatch: 0, solicitudesCreadas: 0, ausentesNuevas: 0, reaparecidas: 0 };
+
   if (!softguardWebApiConfigured()) {
-    return { actualizadas: 0, sinMatch: 0, errors: 0, solicitudesCreadas: 0, configured: false };
+    return { ...vacio, errors: 0, configured: false };
   }
 
   let cuentas;
@@ -86,13 +101,18 @@ export async function syncCuentasWebApi(): Promise<{
     cuentas = await fetchCuentasDealer();
   } catch (err) {
     console.error("[syncCuentasWebApi] Error API web:", err);
-    return { actualizadas: 0, sinMatch: 0, errors: 1, solicitudesCreadas: 0, configured: true };
+    return { ...vacio, errors: 1, configured: true };
   }
 
   // Estado previo del portal: para derivar el inicio del fallo de AC (la
-  // central solo da el booleano actual) y para tener el id de cada cuenta.
+  // central solo da el booleano actual), para tener el id de cada cuenta y
+  // para el recorrido inverso (qué esperaba el portal que la central listara).
   const previas = await prisma.cuenta.findMany({
-    select: { id: true, softguard_ref: true, sg_en_fallo_ac: true, sg_fallo_ac_desde: true },
+    select: {
+      id: true, softguard_ref: true, descripcion: true, estado: true,
+      sg_en_fallo_ac: true, sg_fallo_ac_desde: true,
+      sg_synced_at: true, sg_ausente_desde: true,
+    },
   });
   const prevPorRef = new Map(previas.map((c) => [c.softguard_ref, c]));
 
@@ -132,6 +152,8 @@ export async function syncCuentasWebApi(): Promise<{
           sg_ultimo_evento:    sg.ultimo_evento,
           sg_ultimo_evento_at: sg.ultimo_evento_at,
           sg_synced_at:        ahora,
+          // `sg_ausente_desde` NO se toca acá: lo escribe (y lo limpia) el
+          // recorrido inverso de más abajo, dueño único de ese campo.
         },
       });
       actualizadas++;
@@ -154,7 +176,89 @@ export async function syncCuentasWebApi(): Promise<{
     }
   }
 
-  return { actualizadas, sinMatch, errors, solicitudesCreadas, configured: true };
+  // ── Recorrido inverso: qué dejó de listar la central ────────────────────────
+  //
+  // El loop de arriba solo ve lo que la central devuelve; las cuentas del
+  // portal que SoftGuard dejó de listar envejecían en silencio. Que la central
+  // ya no tenga una cuenta es la señal más fuerte de que está de baja, así que
+  // la fechamos en `sg_ausente_desde` para que el informe de brecha pueda decir
+  // "hace N días que no aparece".
+  //
+  // NO cambia `Cuenta.estado`: esto es una SEÑAL, no una decisión. Dar de baja
+  // es siempre decisión humana; un timeout de la API no puede suspender a nadie.
+  //
+  // Nunca aborta el sync: si algo falla acá, la proyección sg_* ya quedó
+  // guardada y esto se reintenta en la próxima corrida.
+  let ausentesNuevas = 0;
+  let reaparecidas   = 0;
+  let motivoAbortoAusencias: string | undefined;
+
+  try {
+    const decision = decidirAusencias({
+      refsEnRespuesta: new Set(cuentas.map((c) => c.softguard_ref)),
+      // Una cuenta ya dada de baja no necesita que le avisen que no está.
+      cuentasDelPortal: previas
+        .filter((c) => c.estado !== "BAJA_DEFINITIVA")
+        .map((c) => ({
+          softguard_ref:    c.softguard_ref,
+          sg_synced_at:     c.sg_synced_at,
+          sg_ausente_desde: c.sg_ausente_desde,
+        })),
+      ahora,
+    });
+    motivoAbortoAusencias = decision.motivoAborto;
+
+    if (decision.limpiar.length > 0) {
+      const { count } = await prisma.cuenta.updateMany({
+        where: { softguard_ref: { in: decision.limpiar } },
+        data:  { sg_ausente_desde: null },
+      });
+      reaparecidas = count;
+    }
+
+    for (const ref of decision.marcar) {
+      const prev = prevPorRef.get(ref);
+      if (!prev) continue;
+      await prisma.cuenta.update({
+        where: { id: prev.id },
+        data:  { sg_ausente_desde: ahora },
+      });
+      ausentesNuevas++;
+
+      // Rastreable a propósito: esta marca es el insumo de una eventual baja,
+      // y quien la revise tiene que poder ver de qué corrida salió. Sin
+      // `state_transition`: el estado de la cuenta no cambió.
+      await prisma.auditLog.create({
+        data: {
+          admin_id:     "system",
+          admin_nombre: "Cron sync SoftGuard",
+          accion:       "SG_CUENTA_AUSENTE_EN_CENTRAL",
+          entidad:      "cuenta",
+          entidad_id:   prev.id,
+          detalle: JSON.stringify({
+            softguard_ref:      ref,
+            descripcion:        prev.descripcion,
+            ultimo_sync:        prev.sg_synced_at,
+            cuentas_en_respuesta: cuentas.length,
+          }),
+        },
+      });
+    }
+
+    if (motivoAbortoAusencias) {
+      console.warn("[syncCuentasWebApi] recorrido inverso omitido —", motivoAbortoAusencias);
+    }
+  } catch (err) {
+    console.error("[syncCuentasWebApi] Error en el recorrido inverso:", err);
+    errors++;
+    motivoAbortoAusencias ??= "error al persistir las ausencias (ver logs)";
+  }
+
+  return {
+    actualizadas, sinMatch, errors, solicitudesCreadas,
+    ausentesNuevas, reaparecidas, motivoAbortoAusencias,
+    configured: true,
+  };
 }
 
 // ── syncEventosWebApi ──────────────────────────────────────────────────────────
