@@ -108,7 +108,7 @@ export function AltaCuentaFaltanteModal({
       title={`Dar de alta una cuenta de ${alta.titular}`}
       description={
         alta.candidata
-          ? "Los datos vienen del reporte de SoftGuard. Revisalos y confirmá."
+          ? "El código y la dirección vienen del reporte de SoftGuard. Lo demás lo propone el portal: revisalo antes de confirmar."
           : "SoftGuard no tiene ninguna cuenta sin importar de este cliente, así que el código de abonado lo tenés que poner vos."
       }
     >
@@ -166,7 +166,11 @@ export function AltaCuentaFaltanteModal({
         </FormField>
 
         <div className="grid gap-4 sm:grid-cols-2">
-          <FormField label="Qué se le instaló" required>
+          <FormField
+            label="Qué se le instaló"
+            required
+            hint="El reporte de SoftGuard NO dice qué se instaló: viene puesto en «Alarma y monitoreo» porque es lo más común. Cambialo si este cliente tiene otra cosa."
+          >
             {(campo) => (
               <Select
                 {...campo}
@@ -229,7 +233,14 @@ export function AltaCuentaFaltanteModal({
               />
             )}
           </FormField>
-          <FormField label="Provincia">
+          <FormField
+            label="Provincia"
+            hint={
+              alta.candidata?.provincia
+                ? "Viene del reporte de SoftGuard."
+                : `El reporte no la trae: la pone el portal en «${siteConfig.contact.region}».`
+            }
+          >
             {(campo) => (
               <Input
                 {...campo}
