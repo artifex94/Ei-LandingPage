@@ -23,6 +23,13 @@
  *
  * Todo lo que no sea VENCIDO ni PENDIENTE (PAGADO, PROCESANDO) queda afuera a
  * propósito: un pago en verificación manual no es mora del cliente.
+ *
+ * El criterio tiene una SEGUNDA mitad, la del MONTO: deber $0 no es adeudar
+ * (una cuenta bonificada emite cuotas de $0 que vencen igual). Esa mitad estaba
+ * copiada en /admin/morosidad, en el ranking de deudores del hub y en el aviso
+ * del cron, y faltaba en la cobranza progresiva — que llegaba a auto-suspender
+ * por una deuda de $0. Vive acá, junto a la del período, en las mismas tres
+ * formas: `filtroPagoCobrable`, `esDeudaCobrable` y `soloDeudaCobrable`.
  */
 
 import type { Prisma } from "@/generated/prisma/client";
@@ -38,6 +45,11 @@ export interface PagoConPeriodo {
   mes: number;
   anio: number;
   estado: string;
+}
+
+/** Lo mínimo para decidir además si esa deuda es COBRABLE (tiene monto). */
+export interface PagoConMonto extends PagoConPeriodo {
+  importe: number;
 }
 
 /**
@@ -88,4 +100,26 @@ export function filtroPagoVencido(ref: Periodo): Prisma.PagoWhereInput {
       },
     ],
   };
+}
+
+// ── Criterio completo: período vencido + monto ───────────────────────────────
+//
+// Un pago de $0 que venció NO es deuda. Pasa de verdad: una cuenta bonificada
+// (`costo_mensual = 0`) emite una cuota de $0 todos los meses y el paso 2 del
+// cierre se la marca VENCIDO igual. Reclamarla —o peor, suspender el monitoreo
+// por ella— es acusar a alguien que no debe nada.
+
+/** El criterio completo: deuda vencida Y con monto a cobrar. */
+export function esDeudaCobrable(pago: PagoConMonto, ref: Periodo): boolean {
+  return pago.importe > 0 && esDeudaVencida(pago, ref);
+}
+
+/** Se queda solo con la deuda cobrable, del período más antiguo al más reciente. */
+export function soloDeudaCobrable<T extends PagoConMonto>(pagos: readonly T[], ref: Periodo): T[] {
+  return soloDeudaVencida(pagos, ref).filter((pago) => pago.importe > 0);
+}
+
+/** El criterio completo escrito como `where` de Prisma (las dos mitades en AND). */
+export function filtroPagoCobrable(ref: Periodo): Prisma.PagoWhereInput {
+  return { ...filtroPagoVencido(ref), importe: { gt: 0 } };
 }
