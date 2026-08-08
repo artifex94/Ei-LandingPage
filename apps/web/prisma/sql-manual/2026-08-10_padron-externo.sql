@@ -51,18 +51,25 @@ EXCEPTION WHEN duplicate_object THEN NULL;
 END$$;
 
 -- ── 2) importaciones_externas — snapshot de cada corrida ─────────────────────
--- `archivo_hash` (SHA-256 del contenido) es la identidad y es lo que hace
--- idempotente al `--aplicar`: correr dos veces el mismo export actualiza esta
--- fila en vez de crear una segunda importación con las mismas ~157 filas. Va
--- sobre el CONTENIDO y no sobre el nombre porque Treinta genera un nombre de
--- archivo distinto en cada descarga del mismo período.
+-- La identidad es (archivo_hash, periodo). El SHA-256 del CONTENIDO —y no el
+-- nombre, que Treinta genera distinto en cada descarga— es lo que hace
+-- idempotente al `--aplicar`: correr dos veces el mismo export sobre el mismo
+-- período actualiza esta fila en vez de crear una segunda importación con las
+-- mismas ~157 filas.
+--
+-- EL PERÍODO ENTRA EN LA IDENTIDAD porque `filas_abono`, `contactos`, `cuentas`
+-- e `importe_total` son agregados DEL PERÍODO auditado y un mismo archivo trae
+-- varios meses (el export real trae 6, y el script expone `--periodo=` justo
+-- para auditarlos). Con el hash solo como llave, auditar julio pisaba el
+-- snapshot de agosto en silencio y el script lo informaba como una re-corrida
+-- inocua del mismo archivo.
 
 CREATE TABLE IF NOT EXISTS "importaciones_externas" (
   "id"             TEXT NOT NULL,
   "plataforma"     "PlataformaExterna" NOT NULL DEFAULT 'TREINTA',
   "archivo_nombre" TEXT NOT NULL,
   "archivo_hash"   TEXT NOT NULL,
-  "periodo"        TEXT,
+  "periodo"        TEXT NOT NULL,
   "generado_el"    TIMESTAMP(3),
   "filas_total"    INTEGER NOT NULL,
   "filas_abono"    INTEGER NOT NULL,
@@ -75,8 +82,25 @@ CREATE TABLE IF NOT EXISTS "importaciones_externas" (
   CONSTRAINT "importaciones_externas_pkey" PRIMARY KEY ("id")
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS "importaciones_externas_archivo_hash_key"
-  ON "importaciones_externas"("archivo_hash");
+-- Guarda por si este archivo se hubiera aplicado en su versión anterior, donde
+-- `periodo` era nullable y la identidad era sólo el hash. En una base limpia no
+-- hace nada; con la tabla vieja la lleva a la forma actual. Si alguien cargó a
+-- mano una fila sin período, el ALTER falla y hay que completarlo: no se puede
+-- inventar a qué mes pertenecen esos agregados.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_name = 'importaciones_externas' AND column_name = 'periodo' AND is_nullable = 'YES'
+  ) THEN
+    ALTER TABLE "importaciones_externas" ALTER COLUMN "periodo" SET NOT NULL;
+  END IF;
+END$$;
+
+DROP INDEX IF EXISTS "importaciones_externas_archivo_hash_key";
+
+CREATE UNIQUE INDEX IF NOT EXISTS "importaciones_externas_archivo_hash_periodo_key"
+  ON "importaciones_externas"("archivo_hash", "periodo");
 
 -- ── 3) filas_externas — las líneas CRUDAS del export ─────────────────────────
 -- Guardarlas cuesta poco (~157 filas por corrida) y compra tres cosas que sin

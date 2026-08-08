@@ -1530,19 +1530,24 @@ model VinculoExterno {
 
 /// Snapshot de UNA corrida de importación del export externo.
 ///
-/// `archivo_hash` (SHA-256 del contenido) es la identidad y es lo que hace
-/// idempotente al `--aplicar`: correr dos veces el mismo archivo actualiza esta
-/// fila en vez de crear una segunda importación con las mismas 157 filas.
+/// LA IDENTIDAD ES (archivo_hash, periodo), no el hash solo. El SHA-256 del
+/// contenido es lo que hace idempotente al `--aplicar` —correr dos veces el
+/// mismo archivo sobre el mismo período actualiza esta fila en vez de crear una
+/// segunda importación con las mismas 157 filas—, pero `filas_abono`,
+/// `contactos`, `cuentas` e `importe_total` son agregados DEL PERÍODO auditado y
+/// un mismo archivo trae varios meses. Con el hash como única llave, auditar
+/// julio del mismo export pisaba el snapshot de agosto en silencio.
 model ImportacionExterna {
   id         String            @id @default(uuid())
   plataforma PlataformaExterna @default(TREINTA)
 
   archivo_nombre String
-  archivo_hash   String @unique
+  archivo_hash   String
 
-  /// Período auditado en formato "AAAA-MM". Opcional porque el archivo puede
-  /// traer varios meses y el período lo elige quien corre el script.
-  periodo     String?
+  /// Período auditado en formato "AAAA-MM". Obligatorio: es la mitad de la
+  /// identidad de la fila y el script siempre lo resuelve (por `--periodo=` o
+  /// por el mes más reciente del archivo).
+  periodo     String
   /// Cuándo lo generó la plataforma externa, si el archivo lo declara.
   generado_el DateTime?
 
@@ -1557,6 +1562,7 @@ model ImportacionExterna {
 
   filas FilaExterna[]
 
+  @@unique([archivo_hash, periodo])
   @@map("importaciones_externas")
 }
 

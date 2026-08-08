@@ -20,8 +20,11 @@
  * vínculo que un humano dejó en VINCULADO, DESCARTADO, SIN_CLIENTE o IGNORADO
  * se respeta tal cual y sólo se informa cuántos se respetaron.
  *
- * Es idempotente por el SHA-256 del archivo: correr dos veces el mismo export
- * actualiza la misma importación en vez de duplicar 157 filas.
+ * Es idempotente por (SHA-256 del archivo, período): correr dos veces el mismo
+ * export sobre el mismo período actualiza la misma importación en vez de
+ * duplicar 157 filas. Auditar OTRO período del mismo archivo crea su propia
+ * importación, porque los agregados que guarda —contactos, cuentas, importe— son
+ * del período, no del archivo.
  *
  * Las decisiones guardadas se cargan SIEMPRE (con o sin `--aplicar`) y se
  * aplican antes de imprimir: el informe muestra lo que un humano ya resolvió en
@@ -180,10 +183,11 @@ interface Consolidado {
   filas: FilaTreinta[];
   descartadas: FilaDescartada[];
   /**
-   * SHA-256 del contenido del archivo. Es la identidad de la importación: dos
-   * corridas del mismo export dan el mismo hash y actualizan la misma fila, así
-   * `--aplicar` es idempotente sin depender del nombre del archivo (que Treinta
-   * genera con un timestamp distinto en cada descarga).
+   * SHA-256 del contenido del archivo. Junto con el período auditado forma la
+   * identidad de la importación: dos corridas del mismo export sobre el mismo
+   * período actualizan la misma fila, así `--aplicar` es idempotente sin
+   * depender del nombre del archivo (que Treinta genera con un timestamp
+   * distinto en cada descarga).
    */
   hash: string;
 }
@@ -1010,8 +1014,13 @@ async function aplicar(datos: {
 
   return prisma.$transaction(
     async (tx) => {
+      // La identidad es (archivo_hash, periodo), NO el hash solo. El mismo
+      // archivo trae 6 meses y `--periodo=` existe para auditarlos: con el hash
+      // como única llave, auditar julio pisaba el snapshot de agosto —período,
+      // contactos, cuentas e importe— y lo informaba como "re-corrida inocua".
+      const identidad = { archivo_hash_periodo: { archivo_hash: consolidado.hash, periodo: periodoTexto } };
       const yaEstaba = await tx.importacionExterna.findUnique({
-        where: { archivo_hash: consolidado.hash },
+        where: identidad,
         select: { id: true },
       });
 
@@ -1032,7 +1041,7 @@ async function aplicar(datos: {
       };
 
       const importacion = await tx.importacionExterna.upsert({
-        where: { archivo_hash: consolidado.hash },
+        where: identidad,
         create: { archivo_hash: consolidado.hash, ...cabecera },
         update: cabecera,
       });
@@ -1156,7 +1165,12 @@ function seccionAplicado(resultado: ResultadoAplicar, importadoPor: string) {
   console.log("  PERSISTENCIA — qué se escribió");
   console.log(linea("═"));
   fila("Importación", resultado.importacion_id);
-  fila("Archivo", resultado.reimportacion ? "YA estaba importado (mismo SHA-256): se actualizó" : "nuevo");
+  fila(
+    "Archivo",
+    resultado.reimportacion
+      ? "YA estaba importado (mismo SHA-256 y mismo período): se actualizó"
+      : "nuevo (archivo o período que no se había importado)",
+  );
   fila("Filas crudas persistidas", String(resultado.filas));
   fila("Vínculos creados (PENDIENTE)", String(resultado.vinculosCreados));
   fila("Propuestas PENDIENTE refrescadas", String(resultado.vinculosActualizados));
