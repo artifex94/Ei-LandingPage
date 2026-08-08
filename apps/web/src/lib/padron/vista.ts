@@ -1,0 +1,328 @@
+/**
+ * Lo que la pantalla `/admin/padron` muestra, armado de una vez y sin decidir
+ * nada nuevo.
+ *
+ * Este módulo NO matchea ni concilia: llama a las mismas funciones puras que
+ * usa `scripts/auditar-padron.ts` y las acomoda en las tres listas que la
+ * pantalla necesita —lo que pide decisión, lo ya resuelto y lo que no tiene
+ * candidato— más las cifras del tablero. Si acá se recalculara algo, la consola
+ * y la pantalla podrían decir cosas distintas sobre el mismo archivo.
+ *
+ * PURO: recibe las filas ya leídas de la base y devuelve datos serializables.
+ * Sin Prisma, sin I/O y sin `new Date()`, así se puede testear entero.
+ *
+ * SIN `import "server-only"`: vive en `src/lib/padron/`, que el script carga
+ * bajo tsx.
+ */
+
+import { conciliar } from "./conciliacion";
+import { esTitularDelPadron, reconciliarBrecha, titularesSinVinculo } from "./informe";
+import { normalizarContacto, type DecisionPrevia } from "./decisiones";
+import {
+  agruparPorContacto,
+  clasificarProducto,
+  esDelPeriodo,
+  type FilaTreinta,
+  type PeriodoAuditoria,
+} from "./parseo-treinta";
+import { etiquetaCandidato, fechaDeExport } from "./presentacion";
+import type {
+  CandidatoTitular,
+  ConfianzaMatch,
+  EstadoDecision,
+  PropuestaVinculo,
+  TitularBase,
+  VinculoGuardado,
+} from "./tipos";
+
+// ── Formas que viajan a la pantalla ──────────────────────────────────────────
+
+/** Una línea cruda del export, la evidencia de por qué un contacto tiene N cuentas. */
+export interface FilaExportVista {
+  fila: number;
+  fecha: string;
+  descripcion: string;
+  producto: string;
+  cantidad: number;
+  importe: number;
+  /**
+   * ¿Esta línea es una de las que suman cuentas EN EL PERÍODO auditado? Las
+   * demás se muestran igual —deuda vieja, ventas sueltas— porque la pregunta
+   * que el detalle contesta es "¿por qué decís que tiene 3 cuentas?", y para
+   * contestarla hay que poder ver también lo que no se contó.
+   */
+  cuentaEnPeriodo: boolean;
+}
+
+export interface CandidatoVista {
+  perfil_id: string;
+  nombre: string;
+  cuentasEnPortal: number;
+  /** Cómo se lee en el desplegable. */
+  etiqueta: string;
+  /** El porqué detallado, para quien quiera abrir el caso. */
+  detalle: string;
+}
+
+/** Qué decidió una persona, y quién y cuándo. */
+export interface DecisionVista {
+  vinculoId: string;
+  estado: EstadoDecision;
+  titular: string | null;
+  notas: string | null;
+  por: string | null;
+  cuando: string | null;
+}
+
+/** Un contacto de Treinta con todo lo que hace falta para resolverlo. */
+export interface CasoPadron {
+  /** Nombre en Treinta. Es la identidad del caso y lo que viaja en el formulario. */
+  contacto: string;
+  cuentasEnTreinta: number;
+  importeEnTreinta: number;
+  confianza: ConfianzaMatch;
+  elegido: CandidatoVista | null;
+  candidatos: CandidatoVista[];
+  /** Cuentas en Treinta menos cuentas del titular elegido. Null si no hay elegido. */
+  diferencia: number | null;
+  /** Los códigos del contacto caen en titulares distintos: hallazgo, no error. */
+  conflictoTitular: boolean;
+  /** El sistema lo da por firme: se preselecciona. */
+  firme: boolean;
+  filas: FilaExportVista[];
+  decision: DecisionVista | null;
+}
+
+/** Un titular del portal al que ningún contacto de Treinta reclama en firme. */
+export interface TitularSinContactoVista {
+  perfil_id: string;
+  nombre: string;
+  cuentas: number;
+  refs: string[];
+  /** Contactos sin resolver que lo tienen entre sus candidatos. */
+  reclamantes: string[];
+}
+
+export interface ResumenPadron {
+  cuentasPortal: number;
+  cuentasTreinta: number;
+  diferencia: number;
+  titularesPortal: number;
+  contactosTreinta: number;
+  aResolver: number;
+  resueltos: number;
+  sinCandidato: number;
+  titularesSinContacto: number;
+}
+
+/** De qué archivo y de qué mes viene lo que se está mirando. */
+export interface ImportacionVista {
+  archivo: string;
+  /** "2026-08": la clave con la que se guardó. */
+  periodo: string;
+  /** "agosto 2026": cómo se lee. */
+  periodoLargo: string;
+  importadoPor: string;
+  importadoEl: string;
+  filas: number;
+}
+
+/**
+ * Una decisión que quedó apuntando a un titular que ya no está en el padrón
+ * vivo. No se puede aplicar, así que el contacto vuelve a la cola — pero el
+ * trabajo hecho sigue guardado y hay que cerrarlo a mano.
+ */
+export interface HuerfanoVista {
+  vinculoId: string;
+  contacto: string;
+  titular: string | null;
+}
+
+export interface VistaPadron {
+  /** Lo que pide una decisión y tiene al menos un candidato. */
+  cola: CasoPadron[];
+  /** Lo que ya resolvió una persona. */
+  resueltos: CasoPadron[];
+  /** Contactos que no se parecen a nadie del portal. Sólo lectura en esta fase. */
+  sinCandidato: CasoPadron[];
+  titularesSinContacto: TitularSinContactoVista[];
+  resumen: ResumenPadron;
+}
+
+export interface EntradaVista {
+  periodo: PeriodoAuditoria;
+  /** TODAS las filas guardadas de la importación, de todos los períodos. */
+  filas: FilaTreinta[];
+  /** Padrón vivo COMPLETO, incluidos los perfiles que no son del padrón real. */
+  titulares: TitularBase[];
+  decisiones: DecisionPrevia[];
+  vinculos: VinculoGuardado[];
+}
+
+// ── Armado ───────────────────────────────────────────────────────────────────
+
+function aCandidatoVista(candidato: CandidatoTitular): CandidatoVista {
+  return {
+    perfil_id: candidato.perfil_id,
+    nombre: candidato.nombre,
+    cuentasEnPortal: candidato.cuentas_en_base,
+    etiqueta: etiquetaCandidato(candidato),
+    detalle: candidato.detalle,
+  };
+}
+
+/** Un vínculo es firme cuando lo cerró una persona; PENDIENTE es una propuesta. */
+function esFirme(vinculo: VinculoGuardado): boolean {
+  return vinculo.estado !== "PENDIENTE";
+}
+
+/**
+ * Orden de la cola: PRIMERO lo que pide trabajo humano.
+ *
+ * Las propuestas firmes ya vienen tildadas y se aceptan de un saque; los
+ * ambiguos son la razón por la que existe la pantalla. Ponerlos abajo obliga a
+ * scrollear 70 filas resueltas para llegar a las 32 que hay que pensar.
+ */
+const ORDEN_CONFIANZA: Record<ConfianzaMatch, number> = {
+  MEDIA: 0,
+  BAJA: 1,
+  MEDIA_CONFIRMADA: 2,
+  ALTA: 3,
+  DECIDIDA: 4,
+  SIN_CANDIDATO: 5,
+};
+
+function porConfianzaYNombre(a: CasoPadron, b: CasoPadron): number {
+  const orden = ORDEN_CONFIANZA[a.confianza] - ORDEN_CONFIANZA[b.confianza];
+  return orden !== 0 ? orden : a.contacto.localeCompare(b.contacto, "es");
+}
+
+export function armarVista(entrada: EntradaVista): VistaPadron {
+  const { periodo, titulares, decisiones, vinculos } = entrada;
+
+  // El nombre del contacto se normaliza UNA vez y acá, no en cada uso. Es la
+  // identidad con la que se agrupan las cuentas, con la que se guardan los
+  // vínculos y con la que se buscan las líneas del detalle: si dos de esos tres
+  // usaran una clave apenas distinta —"Cudini Marcelo" contra "Cudini Marcelo "
+  // con espacio final, que conviven en el export real— el contacto aparecería
+  // partido en dos, o el detalle no encontraría sus propias líneas.
+  const filas = entrada.filas.map((f) => ({ ...f, contacto: normalizarContacto(f.contacto) }));
+
+  const contactos = agruparPorContacto(filas, periodo);
+  const { propuestas } = conciliar(contactos, titulares, decisiones);
+
+  const filasPorContacto = new Map<string, FilaExportVista[]>();
+  const ordenadas = filas
+    .slice()
+    // De la más nueva a la más vieja: las que sostienen el período auditado
+    // quedan arriba y la deuda arrastrada, abajo.
+    .sort((a, b) => b.fecha.getTime() - a.fecha.getTime() || a.fila - b.fila);
+
+  for (const fila of ordenadas) {
+    const clave = fila.contacto;
+    const vista: FilaExportVista = {
+      fila: fila.fila,
+      fecha: fechaDeExport(fila.fecha),
+      descripcion: fila.descripcion,
+      producto: fila.producto,
+      cantidad: fila.cantidad,
+      importe: fila.total,
+      cuentaEnPeriodo: esDelPeriodo(fila, periodo) && clasificarProducto(fila.producto, periodo),
+    };
+    const previas = filasPorContacto.get(clave);
+    if (previas) previas.push(vista);
+    else filasPorContacto.set(clave, [vista]);
+  }
+
+  const decisionPorContacto = new Map<string, VinculoGuardado>();
+  for (const vinculo of vinculos) {
+    if (!esFirme(vinculo)) continue;
+    const clave = normalizarContacto(vinculo.contacto_externo);
+    if (!decisionPorContacto.has(clave)) decisionPorContacto.set(clave, vinculo);
+  }
+
+  const casos: CasoPadron[] = propuestas.map((propuesta) => {
+    const clave = propuesta.contacto;
+    // La decisión se adjunta SÓLO cuando la lógica pura la dio por aplicada. Un
+    // VINCULADO cuyo titular ya no está en el padrón vivo no llega en DECIDIDA
+    // —no hay a quién apuntar— y mostrarlo como resuelto lo sacaría de la cola
+    // justo cuando hay que rehacerlo. Ese caso se avisa aparte.
+    const vinculo = propuesta.confianza === "DECIDIDA" ? decisionPorContacto.get(clave) : undefined;
+
+    return {
+      contacto: propuesta.contacto,
+      cuentasEnTreinta: propuesta.cuentas_en_excel,
+      importeEnTreinta: propuesta.importe_en_excel,
+      confianza: propuesta.confianza,
+      elegido: propuesta.elegido ? aCandidatoVista(propuesta.elegido) : null,
+      candidatos: propuesta.candidatos.map(aCandidatoVista),
+      diferencia: propuesta.discrepancia,
+      conflictoTitular: propuesta.conflicto_titular,
+      firme: propuesta.elegido !== null && esConfianzaFirme(propuesta),
+      filas: filasPorContacto.get(clave) ?? [],
+      decision: vinculo
+        ? {
+            vinculoId: vinculo.id,
+            estado: vinculo.estado,
+            titular: vinculo.perfil_nombre,
+            notas: vinculo.notas,
+            por: vinculo.decidido_por,
+            cuando: vinculo.decidido_en,
+          }
+        : null,
+    };
+  });
+
+  const resueltos = casos.filter((c) => c.confianza === "DECIDIDA");
+  const sinCandidato = casos.filter((c) => c.confianza === "SIN_CANDIDATO");
+  const cola = casos.filter((c) => c.confianza !== "DECIDIDA" && c.confianza !== "SIN_CANDIDATO");
+
+  const delPadron = titulares.filter(esTitularDelPadron);
+  const brecha = reconciliarBrecha(delPadron, propuestas);
+  const sueltos = titularesSinVinculo(delPadron, propuestas);
+
+  return {
+    cola: cola.sort(porConfianzaYNombre),
+    resueltos: resueltos.sort((a, b) => a.contacto.localeCompare(b.contacto, "es")),
+    sinCandidato: sinCandidato.sort(
+      (a, b) => b.cuentasEnTreinta - a.cuentasEnTreinta || a.contacto.localeCompare(b.contacto, "es"),
+    ),
+    titularesSinContacto: sueltos
+      .map(({ titular, reclamantes }) => ({
+        perfil_id: titular.perfil_id,
+        nombre: titular.nombre,
+        cuentas: titular.cuentas,
+        refs: titular.refs,
+        reclamantes,
+      }))
+      // Primero los que NADIE reclama: los otros lo más probable es que Treinta
+      // ya los facture bajo otro nombre y sólo falte confirmar el vínculo.
+      .sort(
+        (a, b) =>
+          a.reclamantes.length - b.reclamantes.length ||
+          b.cuentas - a.cuentas ||
+          a.nombre.localeCompare(b.nombre, "es"),
+      ),
+    resumen: {
+      cuentasPortal: brecha.cuentasPortal,
+      cuentasTreinta: brecha.cuentasTreinta,
+      diferencia: brecha.diferencia,
+      titularesPortal: delPadron.length,
+      contactosTreinta: propuestas.length,
+      aResolver: cola.length,
+      resueltos: resueltos.length,
+      sinCandidato: sinCandidato.length,
+      titularesSinContacto: sueltos.length,
+    },
+  };
+}
+
+/**
+ * Sólo estas dos se preseleccionan: son las que el matcheo aplica sin
+ * preguntar. Lo ambiguo entra a la pantalla SIN tildar — tildarlo por defecto
+ * convierte "revisar" en "apretar aceptar", que es justo lo que esta pantalla
+ * viene a evitar.
+ */
+function esConfianzaFirme(propuesta: PropuestaVinculo): boolean {
+  return propuesta.confianza === "ALTA" || propuesta.confianza === "MEDIA_CONFIRMADA";
+}
