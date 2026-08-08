@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  antiguedadPago,
   conSigno,
   cuentas,
+  detalleGrupoBrecha,
   distintivoConfianza,
   distintivoDecision,
   distintivoEstadoCuenta,
   distintivoFaltante,
+  distintivoFuerza,
   etiquetaCandidato,
   explicacionCandidatas,
   explicacionDiferencia,
@@ -15,9 +18,15 @@ import {
   motivoDeSenal,
   motivoFaltanteDudoso,
   pesos,
+  tituloGrupoBrecha,
 } from "./presentacion";
+import type { ClaseBrecha, FuerzaEvidencia } from "./brecha";
 import type { ConfianzaFaltante, MotivoDudoso } from "./faltantes";
 import type { CandidatoTitular, ConfianzaMatch, EstadoDecision, SenalMatch } from "./tipos";
+
+const FUERZAS: FuerzaEvidencia[] = ["FUERTE", "MEDIA", "DEBIL"];
+
+const CLASES_BRECHA: ClaseBrecha[] = ["FACTURADAS", "RECLAMADAS", "SIN_RASTRO"];
 
 const ESTADOS_CUENTA = ["ACTIVA", "SUSPENDIDA_PAGO", "EN_MANTENIMIENTO", "BAJA_DEFINITIVA"];
 
@@ -213,6 +222,62 @@ describe("nada de jerga interna en pantalla", () => {
         expect(d.glosa).not.toContain(palabra);
       }
     }
+  });
+});
+
+describe("la brecha, dicha en pantalla", () => {
+  it("cada nivel de evidencia trae los tres canales y se distingue por los tres", () => {
+    const etiquetas = FUERZAS.map((f) => distintivoFuerza(f).etiqueta);
+    const iconos = FUERZAS.map((f) => distintivoFuerza(f).icono);
+    const variantes = FUERZAS.map((f) => distintivoFuerza(f).variante);
+
+    for (const fuerza of FUERZAS) {
+      const d = distintivoFuerza(fuerza);
+      expect(d.etiqueta.length).toBeGreaterThan(0);
+      expect(d.glosa.length).toBeGreaterThan(0);
+    }
+    expect(new Set(etiquetas).size).toBe(FUERZAS.length);
+    expect(new Set(iconos).size).toBe(FUERZAS.length);
+    expect(new Set(variantes).size).toBe(FUERZAS.length);
+  });
+
+  it("ningún nivel de evidencia afirma que la cuenta esté de baja", () => {
+    // La planilla es de DEUDAS: ni con las tres señales se puede afirmar una
+    // baja. Lo máximo que puede decir la etiqueta más alta es cuántas señales
+    // hay, y la glosa tiene que terminar en una llamada, no en una acción.
+    for (const fuerza of FUERZAS) {
+      const d = distintivoFuerza(fuerza);
+      for (const palabra of ["dar de baja", "está de baja", "no es cliente"]) {
+        expect(d.etiqueta.toLowerCase()).not.toContain(palabra);
+        expect(d.glosa.toLowerCase()).not.toContain(palabra);
+      }
+    }
+  });
+
+  it("los tres grupos tienen título y explicación propios, sin jerga", () => {
+    const titulos = CLASES_BRECHA.map(tituloGrupoBrecha);
+
+    for (const clase of CLASES_BRECHA) {
+      expect(tituloGrupoBrecha(clase).length).toBeGreaterThan(0);
+      expect(detalleGrupoBrecha(clase).length).toBeGreaterThan(0);
+      for (const palabra of [...JERGA, clase]) {
+        expect(tituloGrupoBrecha(clase)).not.toContain(palabra);
+        expect(detalleGrupoBrecha(clase)).not.toContain(palabra);
+      }
+    }
+    expect(new Set(titulos).size).toBe(CLASES_BRECHA.length);
+  });
+
+  it("el grupo sin rastro dice que es un techo, no una certeza", () => {
+    expect(detalleGrupoBrecha("SIN_RASTRO")).toContain("techo");
+    expect(detalleGrupoBrecha("SIN_RASTRO")).toContain("pagado");
+  });
+
+  it("la antigüedad del pago distingue «nunca pagó» de «pagó recién»", () => {
+    expect(antiguedadPago(null)).toContain("Nunca");
+    expect(antiguedadPago(0)).toBe("Pagó este mes");
+    expect(antiguedadPago(1)).toBe("Último pago: el mes pasado");
+    expect(antiguedadPago(4)).toBe("Último pago: hace 4 meses");
   });
 });
 

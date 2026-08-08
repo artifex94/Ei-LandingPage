@@ -282,19 +282,37 @@ function porConfianzaYNombre(a: CasoPadron, b: CasoPadron): number {
   return orden !== 0 ? orden : a.contacto.localeCompare(b.contacto, "es");
 }
 
-export function armarVista(entrada: EntradaVista): VistaPadron {
-  const { periodo, titulares, decisiones, vinculos } = entrada;
+/**
+ * El nombre del contacto se normaliza UNA vez y acá, no en cada uso. Es la
+ * identidad con la que se agrupan las cuentas, con la que se guardan los
+ * vínculos y con la que se buscan las líneas del detalle: si dos de esos tres
+ * usaran una clave apenas distinta —"Cudini Marcelo" contra "Cudini Marcelo "
+ * con espacio final, que conviven en el export real— el contacto aparecería
+ * partido en dos, o el detalle no encontraría sus propias líneas.
+ */
+function filasNormalizadas(entrada: EntradaVista): FilaTreinta[] {
+  return entrada.filas.map((f) => ({ ...f, contacto: normalizarContacto(f.contacto) }));
+}
 
-  // El nombre del contacto se normaliza UNA vez y acá, no en cada uso. Es la
-  // identidad con la que se agrupan las cuentas, con la que se guardan los
-  // vínculos y con la que se buscan las líneas del detalle: si dos de esos tres
-  // usaran una clave apenas distinta —"Cudini Marcelo" contra "Cudini Marcelo "
-  // con espacio final, que conviven en el export real— el contacto aparecería
-  // partido en dos, o el detalle no encontraría sus propias líneas.
-  const filas = entrada.filas.map((f) => ({ ...f, contacto: normalizarContacto(f.contacto) }));
+/**
+ * El cruce Treinta ↔ portal, con las decisiones humanas ya aplicadas.
+ *
+ * Se expone aparte porque la pantalla necesita las MISMAS propuestas dos veces:
+ * para armar la vista y para explicar de dónde sale la brecha (`brecha.ts`).
+ * Conciliar dos veces daría el mismo resultado —es una función pura— pero
+ * duplicaría el matcheo de 104 contactos contra 138 titulares en cada carga, así
+ * que se calcula una sola vez y se pasa.
+ */
+export function propuestasDeEntrada(entrada: EntradaVista): PropuestaVinculo[] {
+  const contactos = agruparPorContacto(filasNormalizadas(entrada), entrada.periodo);
+  return conciliar(contactos, entrada.titulares, entrada.decisiones).propuestas;
+}
 
-  const contactos = agruparPorContacto(filas, periodo);
-  const { propuestas } = conciliar(contactos, titulares, decisiones);
+export function armarVista(entrada: EntradaVista, propuestasPrecalculadas?: PropuestaVinculo[]): VistaPadron {
+  const { periodo, titulares, vinculos } = entrada;
+
+  const filas = filasNormalizadas(entrada);
+  const propuestas = propuestasPrecalculadas ?? propuestasDeEntrada(entrada);
 
   const filasPorContacto = new Map<string, FilaExportVista[]>();
   const ordenadas = filas

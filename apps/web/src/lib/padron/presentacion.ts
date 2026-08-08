@@ -18,11 +18,23 @@
  */
 
 import type { BadgeVariant } from "@/components/ui/Badge";
+import type { ClaseBrecha, FuerzaEvidencia } from "./brecha";
 import type { ConfianzaFaltante, MotivoDudoso } from "./faltantes";
 import type { CandidatoTitular, ConfianzaMatch, EstadoDecision, SenalMatch } from "./tipos";
 
 /** Clave de ícono. La vista la mapea a un componente concreto. */
-export type IconoEstado = "resuelto" | "seguro" | "casi" | "revisar" | "flojo" | "sin-candidato" | "alta" | "fuera";
+export type IconoEstado =
+  | "resuelto"
+  | "seguro"
+  | "casi"
+  | "revisar"
+  | "flojo"
+  | "sin-candidato"
+  | "alta"
+  | "fuera"
+  | "evidencia-fuerte"
+  | "evidencia-media"
+  | "evidencia-debil";
 
 export interface Distintivo {
   /** Qué dice el rótulo. Es el canal que funciona sin ver colores ni íconos. */
@@ -269,6 +281,91 @@ export function lecturasCuentasDeMas(periodoLargo: string): { titulo: string; de
         "El mismo cliente tiene dos fichas en Treinta y esta cuenta cuelga de la otra. Se resuelve vinculando ese contacto en la cola de decisiones.",
     },
   ];
+}
+
+// ── La brecha ────────────────────────────────────────────────────────────────
+
+/**
+ * Cuánto se apoya la sospecha sobre una cuenta.
+ *
+ * NINGUNA de las tres dice "esta cuenta está de baja": la más alta dice que
+ * tres sistemas distintos apuntan para el mismo lado, que es lo máximo que se
+ * puede afirmar con un export de deudas. Por eso las tres glosas terminan en
+ * una llamada telefónica y ninguna en una acción del portal.
+ */
+const FUERZA: Record<FuerzaEvidencia, Distintivo> = {
+  FUERTE: {
+    etiqueta: "Tres señales",
+    glosa: "Treinta no la factura, la central la tiene caída y hace meses que no paga. Llamalo primero a este.",
+    icono: "evidencia-fuerte",
+    variante: "danger",
+  },
+  MEDIA: {
+    etiqueta: "Dos señales",
+    glosa: "Dos sistemas distintos apuntan para el mismo lado. Vale la llamada.",
+    icono: "evidencia-media",
+    variante: "warning",
+  },
+  DEBIL: {
+    etiqueta: "Una señal",
+    glosa: "Lo único que hay es que no figura en la planilla de deudas, y eso lo explica un pago.",
+    icono: "evidencia-debil",
+    variante: "neutral",
+  },
+};
+
+export function distintivoFuerza(fuerza: FuerzaEvidencia): Distintivo {
+  return FUERZA[fuerza];
+}
+
+/** Cómo se llama cada señal en pantalla, en la columna que la muestra. */
+export const NOMBRE_SENAL = {
+  ausenteEnTreinta: "No la factura Treinta",
+  softguardInactiva: "Caída en la central",
+  sinPagosRecientes: "Sin pagos recientes",
+} as const;
+
+/**
+ * Qué es cada uno de los tres grupos en los que se parte lo que el portal cobra.
+ *
+ * El orden importa y va de lo tranquilo a lo que preocupa: primero lo que
+ * Treinta factura (nada que hacer), después lo que probablemente factura bajo
+ * otro nombre (se resuelve en la cola), y recién al final lo que no tiene
+ * ningún rastro. Al revés, la pantalla abre con la cifra más alarmante y el
+ * contexto que la desinfla llega tarde.
+ */
+const GRUPO_BRECHA: Record<ClaseBrecha, { titulo: string; detalle: string }> = {
+  FACTURADAS: {
+    titulo: "Treinta las factura",
+    detalle:
+      "El cliente está identificado en los dos sistemas. Acá no hay nada que preguntar: lo que se cobra tiene su respaldo.",
+  },
+  RECLAMADAS: {
+    titulo: "Treinta las factura bajo otro nombre",
+    detalle:
+      "Hay un contacto de Treinta que se parece a este cliente pero todavía nadie confirmó que sea el mismo. Se resuelve en la cola de decisiones, no por teléfono.",
+  },
+  SIN_RASTRO: {
+    titulo: "Ningún rastro en Treinta",
+    detalle:
+      "Ningún contacto de la planilla se parece a este cliente. Acá está el techo de la brecha: puede ser que ya haya pagado, o que la cuenta esté de baja hace meses.",
+  },
+};
+
+export function tituloGrupoBrecha(clase: ClaseBrecha): string {
+  return GRUPO_BRECHA[clase].titulo;
+}
+
+export function detalleGrupoBrecha(clase: ClaseBrecha): string {
+  return GRUPO_BRECHA[clase].detalle;
+}
+
+/** "hace 4 meses" / "el mes pasado" / "nunca registró un pago". */
+export function antiguedadPago(meses: number | null): string {
+  if (meses === null) return "Nunca registró un pago en el portal";
+  if (meses <= 0) return "Pagó este mes";
+  if (meses === 1) return "Último pago: el mes pasado";
+  return `Último pago: hace ${meses} meses`;
 }
 
 /** Por qué el sistema propuso a este titular, sin nombres de variable. */
