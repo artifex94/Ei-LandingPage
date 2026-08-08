@@ -1,11 +1,11 @@
 "use client";
 
-import { UserCheck, Unlink } from "lucide-react";
+import { UserCheck, Unlink, UserPlus } from "lucide-react";
 import Card from "@/components/ui/Card";
 import { DataTable, type Column } from "@/components/ui/DataTable";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { cuentas, distintivoDecision, pesos } from "@/lib/padron/presentacion";
-import type { CasoPadron, HuerfanoVista } from "@/lib/padron/vista";
+import type { CasoPadron, DecisionFueraDelExport, HuerfanoVista } from "@/lib/padron/vista";
 import { BotonDeshacer } from "./BotonDeshacer";
 import { Distintivo } from "./Distintivo";
 
@@ -20,14 +20,26 @@ import { Distintivo } from "./Distintivo";
 export function DecisionesTomadas({
   casos,
   huerfanos,
+  fueraDelExport,
   periodoLargo,
   onVerLineas,
 }: {
   casos: CasoPadron[];
   huerfanos: HuerfanoVista[];
+  fueraDelExport: DecisionFueraDelExport[];
   periodoLargo: string;
   onVerLineas: (caso: CasoPadron) => void;
 }) {
+  // "Falta darlo de alta" no es un caso cerrado: Treinta ya le factura y en el
+  // portal el cliente no existe. Archivado entre los resueltos —que dicen que
+  // "no vuelven a preguntar"— el alta pendiente se pierde de vista, así que se
+  // reclama arriba de la tabla y no sólo con un distintivo ámbar entre otros
+  // veinte verdes.
+  const altas = [
+    ...casos.filter((c) => c.decision?.estado === "SIN_CLIENTE").map((c) => c.contacto),
+    ...fueraDelExport.filter((d) => d.estado === "SIN_CLIENTE").map((d) => d.contacto),
+  ];
+
   const columnas: Column<CasoPadron>[] = [
     {
       id: "contacto",
@@ -92,6 +104,23 @@ export function DecisionesTomadas({
           Estos contactos no vuelven a preguntar. Si alguno quedó mal, deshacelo y vuelve a la cola.
         </p>
       </div>
+
+      {altas.length > 0 && (
+        <Card className="border-amber-700/60 bg-amber-950/25 p-4">
+          <div className="flex gap-3">
+            <UserPlus className="mt-0.5 h-5 w-5 shrink-0 text-amber-300" aria-hidden="true" />
+            <div className="min-w-0 space-y-1">
+              <p className="text-sm font-semibold text-amber-100">
+                {altas.length} contacto(s) esperan que los des de alta en el portal
+              </p>
+              <p className="text-sm text-amber-200/90">
+                Los cerraste como «Falta darlo de alta»: Treinta ya les factura y en el portal no existen. La
+                decisión está tomada, pero el alta sigue pendiente — {altas.join(", ")}.
+              </p>
+            </div>
+          </div>
+        </Card>
+      )}
 
       {huerfanos.length > 0 && (
         <Card className="border-amber-700/60 bg-amber-950/25 p-4">
@@ -163,6 +192,40 @@ export function DecisionesTomadas({
           </Card>
         )}
       />
+
+      {fueraDelExport.length > 0 && (
+        <Card muted className="space-y-3 p-4">
+          <div>
+            <h3 className="text-sm font-semibold text-white">
+              {fueraDelExport.length} decisión(es) sobre contactos que no vienen en esta planilla
+            </h3>
+            <p className="mt-1 text-sm text-slate-400">
+              La planilla es de deudas: el que pagó el mes no figura. Estas decisiones siguen guardadas y van a
+              mandar sobre el matcheo cuando el contacto vuelva a aparecer. Si alguna quedó mal, este es el
+              único lugar donde se puede deshacer.
+            </p>
+          </div>
+          <ul role="list" className="space-y-2">
+            {fueraDelExport.map((decision) => (
+              <li
+                key={decision.vinculoId}
+                className="flex flex-wrap items-start justify-between gap-2 border-t border-slate-700/60 pt-2 first:border-0 first:pt-0"
+              >
+                <div className="min-w-0 space-y-1">
+                  <p className="text-sm font-medium text-white">{decision.contacto}</p>
+                  <Distintivo datos={distintivoDecision(decision.estado)} />
+                  {decision.titular && <p className="text-sm text-slate-200">{decision.titular}</p>}
+                  {decision.notas && <p className="text-xs text-slate-400">“{decision.notas}”</p>}
+                  <p className="text-xs text-slate-400">
+                    {decision.por ?? "—"} · <span className="tabular-nums">{decision.cuando ?? ""}</span>
+                  </p>
+                </div>
+                <BotonDeshacer vinculoId={decision.vinculoId} contacto={decision.contacto} />
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
     </section>
   );
 }

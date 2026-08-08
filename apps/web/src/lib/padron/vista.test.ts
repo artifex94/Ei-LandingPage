@@ -87,6 +87,19 @@ describe("armarVista — las tres listas", () => {
     expect(leiza.firme).toBe(true);
     expect(leiza.confianza).toBe("ALTA");
   });
+
+  it("un conflicto de titular NO viene tildado, por más que el matcheo lo dé en ALTA", () => {
+    // Los códigos del contacto caen en dos titulares distintos: es un hallazgo
+    // de auditoría, no una propuesta lista para aceptar. Pre-tildado, el botón
+    // que acepta el bloque seguro de un saque escribiría un vínculo firme sobre
+    // el único caso que el sistema mismo marcó como ambiguo.
+    const vista = armarVista(entrada({ filas: [fila("Mezcla 0176 0078", "Agosto", 3)] }));
+
+    const mezcla = vista.cola.find((c) => c.contacto === "Mezcla 0176 0078")!;
+    expect(mezcla.confianza).toBe("ALTA");
+    expect(mezcla.conflictoTitular).toBe(true);
+    expect(mezcla.firme).toBe(false);
+  });
 });
 
 describe("armarVista — evidencia del conteo", () => {
@@ -203,6 +216,98 @@ describe("armarVista — decisiones guardadas", () => {
 
     expect(vista.resueltos).toEqual([]);
     expect(vista.cola.map((c) => c.contacto)).toContain("El Molino S.A.");
+    // Y vuelve SIN tildar: guardar encima no se puede (la acción respeta toda
+    // decisión firme), así que pre-tildarlo haría chocar el lote por defecto
+    // contra esa guarda todos los meses. Se resuelve con Deshacer.
+    expect(vista.cola.find((c) => c.contacto === "El Molino S.A.")!.firme).toBe(false);
+  });
+
+  it("la nota de un vínculo que volvió a la cola sigue a la vista", () => {
+    // Deshacer conserva la nota a propósito. Si la cola no la mostrara, la
+    // decisión siguiente la pisaría con null: el formulario manda el estado
+    // completo de la fila, no una edición parcial.
+    const vista = armarVista(
+      entrada({
+        vinculos: [
+          {
+            id: "v-4",
+            contacto_externo: "El Molino S.A.",
+            estado: "PENDIENTE",
+            perfil_id: null,
+            perfil_nombre: null,
+            notas: "confirmado por teléfono el 3/8",
+            decidido_por: null,
+            decidido_en: null,
+          },
+        ],
+      }),
+    );
+
+    const molino = vista.cola.find((c) => c.contacto === "El Molino S.A.")!;
+    expect(molino.decision).toBeNull();
+    expect(molino.notaGuardada).toBe("confirmado por teléfono el 3/8");
+  });
+});
+
+describe("armarVista — decisiones sobre contactos que no vienen en la planilla", () => {
+  const fuera: VinculoGuardado = {
+    id: "v-fuera",
+    contacto_externo: "Panadería Zaragoza",
+    estado: "VINCULADO",
+    perfil_id: "p-zaragoza",
+    perfil_nombre: "Zaragoza Hnos",
+    notas: null,
+    decidido_por: "Ramiro",
+    decidido_en: "07/08/2026 15:57",
+  };
+
+  it("se listan aparte, con su id, para poder deshacerlas", () => {
+    // El export es de DEUDA: el que pagó no figura. Sin esta lista, una decisión
+    // equivocada es invisible e intocable todos los meses en que el cliente esté
+    // al día, y vuelve a mandar cuando reaparece.
+    const vista = armarVista(
+      entrada({
+        decisiones: [
+          { contacto_externo: "Panadería Zaragoza", estado: "VINCULADO", titular: ZARAGOZA, notas: null },
+        ],
+        vinculos: [fuera],
+      }),
+    );
+
+    expect(vista.fueraDelExport.map((d) => d.contacto)).toEqual(["Panadería Zaragoza"]);
+    expect(vista.fueraDelExport[0].vinculoId).toBe("v-fuera");
+    expect(vista.resueltos.map((c) => c.contacto)).not.toContain("Panadería Zaragoza");
+  });
+
+  it("un contacto que SÍ viene en la planilla no se duplica en la lista", () => {
+    const vista = armarVista(
+      entrada({
+        filas: [fila("El Molino S.A.", "Agosto", 3)],
+        decisiones: [
+          { contacto_externo: "El Molino S.A.", estado: "VINCULADO", titular: MOLINO, notas: null },
+        ],
+        vinculos: [
+          {
+            ...fuera,
+            id: "v-molino",
+            contacto_externo: "El Molino S.A.",
+            perfil_id: "p-molino",
+            perfil_nombre: "El Molino",
+          },
+        ],
+      }),
+    );
+
+    expect(vista.fueraDelExport).toEqual([]);
+    expect(vista.resueltos.map((c) => c.contacto)).toEqual(["El Molino S.A."]);
+  });
+
+  it("los huérfanos no entran: ya tienen su propia tarjeta con su Deshacer", () => {
+    const vista = armarVista(
+      entrada({ vinculos: [{ ...fuera, id: "v-huerfano", perfil_id: "p-borrado", perfil_nombre: null }] }),
+    );
+
+    expect(vista.fueraDelExport).toEqual([]);
   });
 });
 
@@ -219,6 +324,43 @@ describe("armarVista — cifras", () => {
   it("la diferencia es portal menos Treinta, con su signo", () => {
     const vista = armarVista(entrada());
     expect(vista.resumen.diferencia).toBe(vista.resumen.cuentasPortal - vista.resumen.cuentasTreinta);
+  });
+
+  it("los «falta darlo de alta» tienen su propio contador, dentro y fuera de la planilla", () => {
+    // Archivados entre los resueltos —que dicen "no vuelven a preguntar"— los
+    // clientes que Treinta factura y el portal no conoce se pierden de vista.
+    const vista = armarVista(
+      entrada({
+        decisiones: [
+          { contacto_externo: "Panaderia Bonaparte", estado: "SIN_CLIENTE", titular: null, notas: null },
+          { contacto_externo: "Kiosco del Puerto", estado: "SIN_CLIENTE", titular: null, notas: null },
+        ],
+        vinculos: [
+          {
+            id: "v-bonaparte",
+            contacto_externo: "Panaderia Bonaparte",
+            estado: "SIN_CLIENTE",
+            perfil_id: null,
+            perfil_nombre: null,
+            notas: null,
+            decidido_por: "Ramiro",
+            decidido_en: "07/08/2026 15:57",
+          },
+          {
+            id: "v-kiosco",
+            contacto_externo: "Kiosco del Puerto",
+            estado: "SIN_CLIENTE",
+            perfil_id: null,
+            perfil_nombre: null,
+            notas: null,
+            decidido_por: "Ramiro",
+            decidido_en: "07/08/2026 15:57",
+          },
+        ],
+      }),
+    );
+
+    expect(vista.resumen.altasPendientes).toBe(2);
   });
 
   it("los contadores cuadran con el largo de cada lista", () => {

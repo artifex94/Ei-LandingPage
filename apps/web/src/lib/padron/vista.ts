@@ -91,6 +91,16 @@ export interface CasoPadron {
   firme: boolean;
   filas: FilaExportVista[];
   decision: DecisionVista | null;
+  /**
+   * La nota que quedó guardada en el vínculo, esté decidido o no.
+   *
+   * Existe por el camino de Deshacer: deshacer conserva la nota a propósito
+   * —es lo único que explica el razonamiento— pero el contacto vuelve a la cola
+   * SIN decisión, así que sin este campo la nota no se ve en ninguna parte y la
+   * siguiente decisión la pisa con null. Se muestra y se precarga en el campo de
+   * la fila, así vuelve a viajar con lo que se guarde.
+   */
+  notaGuardada: string | null;
 }
 
 /** Un titular del portal al que ningún contacto de Treinta reclama en firme. */
@@ -113,6 +123,15 @@ export interface ResumenPadron {
   resueltos: number;
   sinCandidato: number;
   titularesSinContacto: number;
+  /**
+   * Contactos cerrados como "hay que darlo de alta" (SIN_CLIENTE).
+   *
+   * Tiene contador propio porque NO es un caso cerrado: Treinta le factura y en
+   * el portal el cliente no existe. Archivado entre los resueltos —que dicen
+   * "estos no vuelven a preguntar"— el alta pendiente se pierde de vista, que es
+   * exactamente el agujero que `decididosSinTitular` documenta como el caso caro.
+   */
+  altasPendientes: number;
 }
 
 /** De qué archivo y de qué mes viene lo que se está mirando. */
@@ -138,6 +157,27 @@ export interface HuerfanoVista {
   titular: string | null;
 }
 
+/**
+ * Una decisión firme sobre un contacto que NO viene en la planilla que se está
+ * mirando.
+ *
+ * No es un error ni una alarma: la planilla es de DEUDAS, así que el cliente que
+ * pagó el mes simplemente no figura. Pero la decisión sigue viva y va a mandar
+ * sobre el matcheo el mes que vuelva a aparecer, y esta pantalla es el único
+ * lugar donde se puede deshacer. Sin esta lista, una decisión equivocada tomada
+ * en agosto es invisible e intocable durante todos los meses en que el cliente
+ * esté al día.
+ */
+export interface DecisionFueraDelExport {
+  vinculoId: string;
+  contacto: string;
+  estado: EstadoDecision;
+  titular: string | null;
+  notas: string | null;
+  por: string | null;
+  cuando: string | null;
+}
+
 export interface VistaPadron {
   /** Lo que pide una decisión y tiene al menos un candidato. */
   cola: CasoPadron[];
@@ -145,6 +185,8 @@ export interface VistaPadron {
   resueltos: CasoPadron[];
   /** Contactos que no se parecen a nadie del portal. Sólo lectura en esta fase. */
   sinCandidato: CasoPadron[];
+  /** Decisiones firmes cuyo contacto no aparece en esta planilla. */
+  fueraDelExport: DecisionFueraDelExport[];
   titularesSinContacto: TitularSinContactoVista[];
   resumen: ResumenPadron;
 }
@@ -235,9 +277,26 @@ export function armarVista(entrada: EntradaVista): VistaPadron {
   }
 
   const decisionPorContacto = new Map<string, VinculoGuardado>();
+  /**
+   * Contactos con una decisión firme guardada, esté o no aplicada.
+   *
+   * Un VINCULADO cuyo titular se cayó del padrón vivo VUELVE a la cola (no hay a
+   * quién apuntar, así que la lógica pura no lo da por resuelto) pero sigue
+   * siendo trabajo humano: guardar encima no se puede, y la acción lo saltea. Si
+   * viniera tildado, el lote por defecto chocaría contra esa guarda todos los
+   * meses. Se resuelve con Deshacer, que es lo que dice su propia tarjeta.
+   */
+  const yaDecididos = new Set<string>();
+  // Las notas se indexan aparte y sin mirar el estado: una nota de un vínculo
+  // que volvió a PENDIENTE por Deshacer sigue siendo la explicación de por qué
+  // se había decidido así, y es justo la que hay que tener a la vista al
+  // volverlo a decidir.
+  const notaPorContacto = new Map<string, string>();
   for (const vinculo of vinculos) {
-    if (!esFirme(vinculo)) continue;
     const clave = normalizarContacto(vinculo.contacto_externo);
+    if (vinculo.notas && !notaPorContacto.has(clave)) notaPorContacto.set(clave, vinculo.notas);
+    if (!esFirme(vinculo)) continue;
+    yaDecididos.add(clave);
     if (!decisionPorContacto.has(clave)) decisionPorContacto.set(clave, vinculo);
   }
 
@@ -258,8 +317,9 @@ export function armarVista(entrada: EntradaVista): VistaPadron {
       candidatos: propuesta.candidatos.map(aCandidatoVista),
       diferencia: propuesta.discrepancia,
       conflictoTitular: propuesta.conflicto_titular,
-      firme: propuesta.elegido !== null && esConfianzaFirme(propuesta),
+      firme: vienePreseleccionado(propuesta) && !yaDecididos.has(clave),
       filas: filasPorContacto.get(clave) ?? [],
+      notaGuardada: notaPorContacto.get(clave) ?? null,
       decision: vinculo
         ? {
             vinculoId: vinculo.id,
@@ -281,12 +341,41 @@ export function armarVista(entrada: EntradaVista): VistaPadron {
   const brecha = reconciliarBrecha(delPadron, propuestas);
   const sueltos = titularesSinVinculo(delPadron, propuestas);
 
+  const enElExport = new Set(propuestas.map((p) => normalizarContacto(p.contacto)));
+  const titularesVivos = new Set(titulares.map((t) => t.perfil_id));
+  const fueraDelExport: DecisionFueraDelExport[] = vinculos
+    .filter((vinculo) => {
+      if (!esFirme(vinculo)) return false;
+      if (enElExport.has(normalizarContacto(vinculo.contacto_externo))) return false;
+      // Los huérfanos —VINCULADO apuntando a un titular que ya no está en el
+      // padrón vivo— tienen su propia tarjeta con su Deshacer. Listarlos también
+      // acá sólo confunde sobre cuántas decisiones hay que revisar.
+      return !(vinculo.estado === "VINCULADO" && (!vinculo.perfil_id || !titularesVivos.has(vinculo.perfil_id)));
+    })
+    .map((vinculo) => ({
+      vinculoId: vinculo.id,
+      contacto: vinculo.contacto_externo,
+      estado: vinculo.estado,
+      titular: vinculo.perfil_nombre,
+      notas: vinculo.notas,
+      por: vinculo.decidido_por,
+      cuando: vinculo.decidido_en,
+    }))
+    .sort((a, b) => a.contacto.localeCompare(b.contacto, "es"));
+
+  // El alta pendiente no depende de que el contacto venga en la planilla de este
+  // mes: se cuenta acá y allá, porque lo que reclama es una carga en el portal.
+  const altasPendientes =
+    resueltos.filter((c) => c.decision?.estado === "SIN_CLIENTE").length +
+    fueraDelExport.filter((d) => d.estado === "SIN_CLIENTE").length;
+
   return {
     cola: cola.sort(porConfianzaYNombre),
     resueltos: resueltos.sort((a, b) => a.contacto.localeCompare(b.contacto, "es")),
     sinCandidato: sinCandidato.sort(
       (a, b) => b.cuentasEnTreinta - a.cuentasEnTreinta || a.contacto.localeCompare(b.contacto, "es"),
     ),
+    fueraDelExport,
     titularesSinContacto: sueltos
       .map(({ titular, reclamantes }) => ({
         perfil_id: titular.perfil_id,
@@ -313,16 +402,30 @@ export function armarVista(entrada: EntradaVista): VistaPadron {
       resueltos: resueltos.length,
       sinCandidato: sinCandidato.length,
       titularesSinContacto: sueltos.length,
+      altasPendientes,
     },
   };
 }
 
 /**
- * Sólo estas dos se preseleccionan: son las que el matcheo aplica sin
- * preguntar. Lo ambiguo entra a la pantalla SIN tildar — tildarlo por defecto
- * convierte "revisar" en "apretar aceptar", que es justo lo que esta pantalla
- * viene a evitar.
+ * ¿Esta propuesta entra a la pantalla ya tildada?
+ *
+ * Sólo ALTA y MEDIA_CONFIRMADA: son las que el matcheo aplica sin preguntar. Lo
+ * ambiguo entra SIN tildar — tildarlo por defecto convierte "revisar" en
+ * "apretar guardar", que es justo lo que esta pantalla viene a evitar.
+ *
+ * Y con la MISMA lógica queda afuera el conflicto de titular, aunque venga en
+ * ALTA: que los códigos de un contacto caigan en titulares distintos es un
+ * HALLAZGO —o el contacto de Treinta junta dos clientes, o las cuentas están mal
+ * atribuidas en el portal—, no una propuesta lista para aceptar. El matcher
+ * elige al mayoritario para tener algo que ofrecer, no porque esté resuelto.
+ * Pre-tildado, el botón que acepta el bloque seguro de un saque escribiría un
+ * vínculo firme sobre el único caso que el sistema mismo marcó como ambiguo, y a
+ * partir de ahí esa decisión gana sobre toda señal del matcher en cada corrida
+ * futura.
  */
-function esConfianzaFirme(propuesta: PropuestaVinculo): boolean {
+function vienePreseleccionado(propuesta: PropuestaVinculo): boolean {
+  if (propuesta.elegido === null) return false;
+  if (propuesta.conflicto_titular) return false;
   return propuesta.confianza === "ALTA" || propuesta.confianza === "MEDIA_CONFIRMADA";
 }

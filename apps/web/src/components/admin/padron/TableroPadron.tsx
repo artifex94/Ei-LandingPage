@@ -65,17 +65,50 @@ export function TableroPadron({ resumen }: { resumen: ResumenPadron }) {
         />
       </div>
 
-      <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      {/*
+        "Altas pendientes" tiene contador propio y no queda archivado entre los
+        resueltos: decidir "hay que darlo de alta" cierra la pregunta de la
+        conciliación pero abre una tarea en el portal. Sin este número, el
+        tablero decía "para decidir: 0" y la conciliación se daba por terminada
+        con clientes que Treinta factura y el portal no conoce.
+      */}
+      <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
         {[
           { t: "Para decidir", v: resumen.aResolver, d: "contactos esperando que digas quién es quién" },
           { t: "Ya resueltos", v: resumen.resueltos, d: "decisiones tuyas guardadas" },
+          {
+            t: "Altas pendientes",
+            v: resumen.altasPendientes,
+            d: "los cerraste como «falta darlo de alta»: hay que crearlos en el portal",
+            alerta: resumen.altasPendientes > 0,
+          },
           { t: "Sin candidato", v: resumen.sinCandidato, d: "no se parecen a nadie del portal" },
           { t: "Titulares sin contacto", v: resumen.titularesSinContacto, d: "no aparecen en esta planilla" },
         ].map((item) => (
-          <Card key={item.t} muted className="px-4 py-3">
-            <dt className="text-xs font-semibold uppercase tracking-wide text-slate-400">{item.t}</dt>
-            <dd className="mt-0.5 text-xl font-bold tabular-nums text-white">{item.v}</dd>
-            <dd className="mt-0.5 text-xs text-slate-400">{item.d}</dd>
+          <Card
+            key={item.t}
+            muted
+            className={cn("px-4 py-3", item.alerta && "border-amber-700/60 bg-amber-950/25")}
+          >
+            <dt
+              className={cn(
+                "text-xs font-semibold uppercase tracking-wide",
+                item.alerta ? "text-amber-200" : "text-slate-400",
+              )}
+            >
+              {item.t}
+            </dt>
+            <dd
+              className={cn(
+                "mt-0.5 text-xl font-bold tabular-nums",
+                item.alerta ? "text-amber-100" : "text-white",
+              )}
+            >
+              {item.v}
+            </dd>
+            <dd className={cn("mt-0.5 text-xs", item.alerta ? "text-amber-200/90" : "text-slate-400")}>
+              {item.d}
+            </dd>
           </Card>
         ))}
       </dl>

@@ -95,6 +95,7 @@ export function VistaPadronPantalla({
           <DecisionesTomadas
             casos={vista.resueltos}
             huerfanos={huerfanos}
+            fueraDelExport={vista.fueraDelExport}
             periodoLargo={periodoLargo}
             onVerLineas={setDetalle}
           />
