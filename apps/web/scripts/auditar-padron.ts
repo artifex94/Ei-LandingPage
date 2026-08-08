@@ -8,11 +8,24 @@
  *   npx tsx --env-file=.env.local scripts/auditar-padron.ts
  *   npx tsx --env-file=.env.local scripts/auditar-padron.ts --xlsx=/ruta/al/export.xlsx
  *   npx tsx --env-file=.env.local scripts/auditar-padron.ts --periodo=2026-08
+ *   npx tsx --env-file=.env.local scripts/auditar-padron.ts --aplicar [--por="Rami"]
  *
- * ES SÓLO LECTURA. No existe `--aplicar` ni ninguna otra bandera de escritura:
- * este script no crea, no modifica y no da de baja nada. Toda decisión sobre el
- * padrón la toma un humano en la pantalla de la Fase 2; acá sólo se expone la
- * brecha entre los dos sistemas.
+ * POR DEFECTO ES SÓLO LECTURA: sin `--aplicar` no se escribe una sola fila.
+ *
+ * QUÉ HACE `--aplicar` — Y QUÉ NO
+ * Guarda el SNAPSHOT de la corrida (`importaciones_externas` + `filas_externas`)
+ * y las propuestas del matcher como vínculos en estado PENDIENTE
+ * (`vinculos_externos`). Nada más: no toca `perfiles`, ni `cuentas`, ni `pagos`,
+ * no da de alta ni de baja a nadie, y JAMÁS pisa una decisión ya tomada — un
+ * vínculo que un humano dejó en VINCULADO, DESCARTADO, SIN_CLIENTE o IGNORADO
+ * se respeta tal cual y sólo se informa cuántos se respetaron.
+ *
+ * Es idempotente por el SHA-256 del archivo: correr dos veces el mismo export
+ * actualiza la misma importación en vez de duplicar 157 filas.
+ *
+ * Las decisiones guardadas se cargan SIEMPRE (con o sin `--aplicar`) y se
+ * aplican antes de imprimir: el informe muestra lo que un humano ya resolvió en
+ * vez de volver a preguntarlo.
  *
  * QUÉ ES EL ARCHIVO — Y QUÉ NO ES
  * Es un export de DEUDAS, no de facturación. La primera hoja se titula "Deudas"
@@ -38,6 +51,8 @@
  * listan aparte para que Rami las confirme, pero NO suman cuentas.
  */
 
+import { createHash } from "node:crypto";
+import { basename } from "node:path";
 import { readFileSync } from "node:fs";
 import * as XLSX from "xlsx";
 import { prisma } from "@/lib/prisma/client";
@@ -47,6 +62,7 @@ import { tarifaEstandarVigente, cargarCatalogo, contratacionesVigentes } from "@
 import { conceptosDeCuenta, importeMensual as importeDeConceptos } from "@/lib/tarifario";
 import {
   agruparPorContacto,
+  clasificarProducto,
   filasDeAbono,
   filasNoAbono,
   parsearConsolidado,
@@ -57,8 +73,16 @@ import {
 } from "@/lib/padron/parseo-treinta";
 import { proponerVinculos } from "@/lib/padron/matcheo";
 import {
+  aplicarDecisiones,
+  normalizarContacto,
+  resumirDecisiones,
+  type DecisionPrevia,
+  type ResumenDecisiones,
+} from "@/lib/padron/decisiones";
+import {
   distribuirPrecios,
   esTitularDelPadron,
+  esVinculoFirme,
   reconciliarBrecha,
   titularesSinVinculo,
   PREFIJO_PADRON,
@@ -72,11 +96,22 @@ import type { PropuestaVinculo, TitularBase } from "@/lib/padron/tipos";
 const XLSX_POR_DEFECTO =
   "/mnt/c/Users/rami_/Downloads/61656331-3066-5433-b565-636139623139-070826155736.xlsx";
 
+/** Plataforma externa de esta auditoría. Hoy hay una sola. */
+const PLATAFORMA = "TREINTA" as const;
+
+/** Autor del AuditLog cuando corre `--aplicar` desde la consola. */
+const AUTOR_ID = "system";
+const AUTOR_NOMBRE = "Script auditar-padron";
+
 // ── Argumentos ───────────────────────────────────────────────────────────────
 
 function argTexto(nombre: string): string | null {
   const arg = process.argv.find((a) => a.startsWith(`--${nombre}=`));
   return arg ? arg.slice(nombre.length + 3) : null;
+}
+
+function argBandera(nombre: string): boolean {
+  return process.argv.includes(`--${nombre}`);
 }
 
 function argPeriodo(): PeriodoAuditoria | null {
@@ -136,13 +171,28 @@ const clavePeriodo = (fecha: Date) => `${fecha.getUTCFullYear()}-${String(fecha.
 
 // ── Lectura del archivo ──────────────────────────────────────────────────────
 
+interface Consolidado {
+  hoja: string;
+  filas: FilaTreinta[];
+  descartadas: FilaDescartada[];
+  /**
+   * SHA-256 del contenido del archivo. Es la identidad de la importación: dos
+   * corridas del mismo export dan el mismo hash y actualizan la misma fila, así
+   * `--aplicar` es idempotente sin depender del nombre del archivo (que Treinta
+   * genera con un timestamp distinto en cada descarga).
+   */
+  hash: string;
+}
+
 /**
  * Elige la hoja del consolidado por CONTENIDO, no por nombre ni por posición:
  * la primera cuyo encabezado tenga Contacto, Producto, Cant. y Total. La hoja
  * "Deudas" no tiene Producto ni Cant., así que queda descartada sola.
  */
-function leerConsolidado(ruta: string): { hoja: string; filas: FilaTreinta[]; descartadas: FilaDescartada[] } {
-  const libro = XLSX.read(readFileSync(ruta), { type: "buffer" });
+function leerConsolidado(ruta: string): Consolidado {
+  const bytes = readFileSync(ruta);
+  const hash = createHash("sha256").update(bytes).digest("hex");
+  const libro = XLSX.read(bytes, { type: "buffer" });
   const errores: string[] = [];
 
   for (const hoja of libro.SheetNames) {
@@ -153,7 +203,7 @@ function leerConsolidado(ruta: string): { hoja: string; filas: FilaTreinta[]; de
     });
     try {
       const { filas, descartadas } = parsearConsolidado(matriz);
-      return { hoja, filas, descartadas };
+      return { hoja, filas, descartadas, hash };
     } catch (err) {
       errores.push(`  · ${hoja}: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -320,6 +370,84 @@ async function cargarCuotasEmitidas(periodo: PeriodoAuditoria): Promise<CuotasEm
   };
 }
 
+// ── Decisiones guardadas ─────────────────────────────────────────────────────
+
+/**
+ * Un vínculo VINCULADO cuyo titular ya no está en el padrón vivo: el perfil se
+ * quedó sin ninguna cuenta fuera de BAJA_DEFINITIVA, o dejó de ser CLIENTE, o
+ * (raro, porque el CHECK de la base lo frena) se borró y la FK lo dejó en null.
+ * La decisión NO se aplica —no hay a quién apuntar— y el informe la muestra,
+ * porque un vínculo huérfano es trabajo humano que se está por perder.
+ */
+interface VinculoHuerfano {
+  contacto: string;
+  perfil_id: string | null;
+  perfil_nombre: string | null;
+}
+
+interface DecisionesGuardadas {
+  decisiones: DecisionPrevia[];
+  huerfanos: VinculoHuerfano[];
+  /** Vínculos en PENDIENTE: propuestas guardadas, todavía sin revisar. */
+  pendientes: number;
+}
+
+/**
+ * Trae de la base lo que un humano ya decidió sobre los contactos de Treinta.
+ *
+ * Se leen TODOS los vínculos de la plataforma (son ~100 filas) y no sólo los del
+ * export de hoy: hace falta el padrón completo de decisiones para poder avisar
+ * que un contacto volvió con otra grafía.
+ */
+async function cargarDecisiones(padron: PadronPortal): Promise<DecisionesGuardadas> {
+  const filas = await prisma.vinculoExterno.findMany({
+    where: { plataforma: PLATAFORMA },
+    select: {
+      contacto_externo: true,
+      estado: true,
+      notas: true,
+      perfil_id: true,
+      perfil: { select: { nombre: true } },
+    },
+    orderBy: { contacto_externo: "asc" },
+  });
+
+  const porPerfil = new Map(padron.todos.map((t) => [t.perfil_id, t]));
+  const decisiones: DecisionPrevia[] = [];
+  const huerfanos: VinculoHuerfano[] = [];
+  let pendientes = 0;
+
+  for (const fila of filas) {
+    if (fila.estado === "PENDIENTE") pendientes++;
+
+    const titular = fila.perfil_id ? (porPerfil.get(fila.perfil_id) ?? null) : null;
+
+    // VINCULADO sin titular vivo: la decisión no se puede aplicar. Dejarla
+    // pasar con `titular: null` la haría comportarse como un DESCARTADO —
+    // vaciaría los candidatos y el contacto desaparecería de la revisión
+    // humana justo cuando MÁS falta hace mirarlo.
+    if (fila.estado === "VINCULADO" && !titular) {
+      huerfanos.push({
+        contacto: fila.contacto_externo,
+        perfil_id: fila.perfil_id,
+        perfil_nombre: fila.perfil?.nombre ?? null,
+      });
+      continue;
+    }
+
+    // El estado viene tipado con el enum de Prisma: si algún día se agrega un
+    // valor nuevo en la base y no en `EstadoDecision`, esta línea no compila.
+    decisiones.push({
+      contacto_externo: normalizarContacto(fila.contacto_externo),
+      estado: fila.estado,
+      titular,
+      notas: fila.notas,
+    });
+  }
+
+  return { decisiones, huerfanos, pendientes };
+}
+
 // ── Secciones del informe ────────────────────────────────────────────────────
 
 function seccionArchivo(
@@ -473,10 +601,56 @@ function seccionBrecha(padron: PadronPortal, brecha: BrechaConciliada, importeTr
   );
 }
 
-function seccionMatcheo(propuestas: PropuestaVinculo[]) {
+/**
+ * Qué de este informe lo decidió un humano y qué lo propuso el matcher.
+ *
+ * Sólo se imprime si hay algo que contar. Con la tabla vacía —el día 1, antes
+ * de que nadie decida nada— el informe sale exactamente igual que en la Fase 0.
+ */
+function bloqueDecisiones(guardadas: DecisionesGuardadas, resumen: ResumenDecisiones) {
+  if (resumen.total === 0 && guardadas.huerfanos.length === 0) return;
+
+  console.log("\n  ── Decisiones guardadas ──────────────────────────────────────────────────");
+  console.log(`  Vínculos en la base           : ${resumen.total}`);
+  for (const [estado, cuantos] of Object.entries(resumen.porEstado)) {
+    if (cuantos === 0) continue;
+    console.log(`    · ${estado.padEnd(26)}: ${cuantos}`);
+  }
+  console.log(`  Aplicadas en esta corrida     : ${resumen.aplicadas}   (pisan cualquier señal del matcher)`);
+  console.log(
+    `  Decididas sin contacto hoy    : ${resumen.sinContactoEnExport}   (el export es de DEUDA: quien pagó no figura)`,
+  );
+  console.log(`  Propuestas sin revisar        : ${guardadas.pendientes}   (PENDIENTE: las vuelve a proponer el matcher)`);
+
+  if (resumen.renombrados.length > 0) {
+    console.log(
+      `\n  ⚠ ${resumen.renombrados.length} contacto(s) que normalizan igual que uno YA decidido — ` +
+        "no se hereda solo, confirmalo:",
+    );
+    for (const r of resumen.renombrados) {
+      console.log(`    · "${r.contacto}"`);
+      console.log(`        ¿es el mismo que "${r.contacto_decidido}", vinculado a ${r.titular.nombre}?`);
+    }
+  }
+
+  if (guardadas.huerfanos.length > 0) {
+    console.log(
+      `\n  ⚠ ${guardadas.huerfanos.length} vínculo(s) VINCULADO cuyo titular ya no está en el padrón vivo.` +
+        "\n    La decisión sigue guardada pero NO se aplica: el perfil se quedó sin cuentas vivas," +
+        "\n    dejó de ser CLIENTE, o se borró. Es trabajo humano por perderse — reasignarlo o" +
+        "\n    cerrarlo en la pantalla de la Fase 2.",
+    );
+    for (const h of guardadas.huerfanos) {
+      console.log(`    · ${recortar(h.contacto, 44)} → ${h.perfil_nombre ?? `perfil ${h.perfil_id ?? "borrado"}`}`);
+    }
+  }
+}
+
+function seccionMatcheo(propuestas: PropuestaVinculo[], guardadas: DecisionesGuardadas, resumen: ResumenDecisiones) {
   titulo(4, "Matcheo por nivel de confianza");
-  const orden = ["ALTA", "MEDIA_CONFIRMADA", "MEDIA", "BAJA", "SIN_CANDIDATO"] as const;
+  const orden = ["DECIDIDA", "ALTA", "MEDIA_CONFIRMADA", "MEDIA", "BAJA", "SIN_CANDIDATO"] as const;
   const glosa: Record<(typeof orden)[number], string> = {
+    DECIDIDA: "lo resolvió un humano y quedó guardado — gana sobre toda señal",
     ALTA: "código de abonado o nombre idéntico — aplicable sin preguntar",
     MEDIA_CONFIRMADA: "parecido fuerte + misma cantidad de cuentas",
     MEDIA: "hay candidatos, decide un humano",
@@ -486,9 +660,14 @@ function seccionMatcheo(propuestas: PropuestaVinculo[]) {
 
   for (const nivel of orden) {
     const cuantos = propuestas.filter((p) => p.confianza === nivel).length;
+    // Sin decisiones guardadas ninguna propuesta puede ser DECIDIDA: la fila no
+    // se imprime para que el informe salga idéntico al de antes de la Fase 1.
+    if (nivel === "DECIDIDA" && cuantos === 0) continue;
     console.log(`  ${nivel.padEnd(18)}: ${String(cuantos).padStart(3)}   ${glosa[nivel]}`);
   }
   console.log(`  ${"TOTAL".padEnd(18)}: ${String(propuestas.length).padStart(3)}`);
+
+  bloqueDecisiones(guardadas, resumen);
 
   const conflictos = propuestas.filter((p) => p.conflicto_titular);
   if (conflictos.length > 0) {
@@ -505,7 +684,7 @@ function seccionMatcheo(propuestas: PropuestaVinculo[]) {
 function seccionDiferencias(propuestas: PropuestaVinculo[]) {
   titulo(5, "Diferencias de cantidad en los vínculos firmes");
   const firmes = propuestas
-    .filter((p) => (p.confianza === "ALTA" || p.confianza === "MEDIA_CONFIRMADA") && (p.discrepancia ?? 0) !== 0)
+    .filter((p) => esVinculoFirme(p) && (p.discrepancia ?? 0) !== 0)
     .sort((a, b) => Math.abs(b.discrepancia ?? 0) - Math.abs(a.discrepancia ?? 0));
 
   if (firmes.length === 0) {
@@ -683,7 +862,7 @@ function preguntasParaRami(datos: {
   }
 
   const peor = propuestas
-    .filter((p) => (p.confianza === "ALTA" || p.confianza === "MEDIA_CONFIRMADA") && (p.discrepancia ?? 0) < 0)
+    .filter((p) => esVinculoFirme(p) && (p.discrepancia ?? 0) < 0)
     .sort((a, b) => (a.discrepancia ?? 0) - (b.discrepancia ?? 0))[0];
   if (peor) {
     preguntas.push(
@@ -716,12 +895,218 @@ function seccionPreguntas(preguntas: string[]) {
   });
 }
 
+// ── Persistencia (--aplicar) ─────────────────────────────────────────────────
+
+interface ResultadoAplicar {
+  importacion_id: string;
+  /** `true` si el archivo ya se había importado antes (mismo SHA-256). */
+  reimportacion: boolean;
+  filas: number;
+  vinculosCreados: number;
+  /** Propuestas que ya existían en PENDIENTE y se refrescaron con este matcheo. */
+  vinculosActualizados: number;
+  /** Decisiones humanas que se encontraron y NO se tocaron. */
+  vinculosRespetados: number;
+}
+
+/**
+ * Persiste el snapshot de la corrida y las propuestas del matcher.
+ *
+ * TODO EN UNA TRANSACCIÓN. A medio aplicar es peor que no aplicar: quedaría una
+ * importación sin sus filas, o filas sin sus vínculos, y la próxima corrida
+ * partiría de un estado que nadie sabe leer.
+ *
+ * LO QUE NUNCA HACE
+ * Pisar una decisión. Un vínculo en cualquier estado que no sea PENDIENTE es
+ * trabajo humano: se cuenta y se deja intacto. Sólo se refrescan las propuestas
+ * que todavía nadie miró, para que un matcher mejorado se refleje en ellas.
+ *
+ * `propuestas` tiene que ser la salida CRUDA de `proponerVinculos`, sin las
+ * decisiones aplicadas: lo que se guarda es lo que el matcher propuso, no la
+ * conclusión del informe.
+ */
+async function aplicar(datos: {
+  consolidado: Consolidado;
+  ruta: string;
+  periodo: PeriodoAuditoria;
+  filas: FilaTreinta[];
+  abono: FilaTreinta[];
+  contactos: { contacto: string; cuentas: number; importe: number }[];
+  propuestas: PropuestaVinculo[];
+  importadoPor: string;
+}): Promise<ResultadoAplicar> {
+  const { consolidado, ruta, periodo, filas, abono, contactos, propuestas, importadoPor } = datos;
+
+  const periodoTexto = `${periodo.anio}-${String(periodo.mes).padStart(2, "0")}`;
+  const cuentas = contactos.reduce((a, c) => a + c.cuentas, 0);
+  const importeTotal = contactos.reduce((a, c) => a + c.importe, 0);
+
+  return prisma.$transaction(
+    async (tx) => {
+      const yaEstaba = await tx.importacionExterna.findUnique({
+        where: { archivo_hash: consolidado.hash },
+        select: { id: true },
+      });
+
+      const cabecera = {
+        plataforma: PLATAFORMA,
+        archivo_nombre: basename(ruta),
+        periodo: periodoTexto,
+        // El export no declara su fecha de generación en ninguna celda que el
+        // parser lea hoy. Queda en null antes que inventarla desde el nombre
+        // del archivo, que es un identificador opaco de Treinta.
+        generado_el: null,
+        filas_total: filas.length,
+        filas_abono: abono.length,
+        contactos: contactos.length,
+        cuentas,
+        importe_total: importeTotal,
+        importado_por: importadoPor,
+      };
+
+      const importacion = await tx.importacionExterna.upsert({
+        where: { archivo_hash: consolidado.hash },
+        create: { archivo_hash: consolidado.hash, ...cabecera },
+        update: cabecera,
+      });
+
+      // Re-importar el mismo archivo borra y reescribe SUS filas. Es lo que
+      // hace la corrida idempotente y además deja que una mejora del parser se
+      // refleje en el histórico en vez de convivir con la lectura vieja.
+      await tx.filaExterna.deleteMany({ where: { importacion_id: importacion.id } });
+      await tx.filaExterna.createMany({
+        data: filas.map((fila) => ({
+          importacion_id: importacion.id,
+          fila: fila.fila,
+          fecha: fila.fecha,
+          vendedor: fila.vendedor || null,
+          descripcion: fila.descripcion,
+          contacto_externo: normalizarContacto(fila.contacto),
+          producto: fila.producto,
+          // Contra el mes de SU propia fecha, no contra el período auditado:
+          // una fila de junio guardada en la corrida de agosto queda
+          // clasificada por lo que es.
+          es_abono: clasificarProducto(fila.producto, {
+            mes: fila.fecha.getUTCMonth() + 1,
+            anio: fila.fecha.getUTCFullYear(),
+          }),
+          cantidad: fila.cantidad,
+          precio_unit: fila.precio_unitario,
+          total: fila.total,
+        })),
+      });
+
+      const claves = propuestas.map((p) => normalizarContacto(p.contacto));
+      const existentes = await tx.vinculoExterno.findMany({
+        where: { plataforma: PLATAFORMA, contacto_externo: { in: claves } },
+        select: { id: true, contacto_externo: true, estado: true },
+      });
+      const porContacto = new Map(existentes.map((v) => [v.contacto_externo, v]));
+
+      const nuevos: {
+        plataforma: typeof PLATAFORMA;
+        contacto_externo: string;
+        contacto_norm: string;
+        perfil_id: string | null;
+        confianza: string;
+        senal: string | null;
+      }[] = [];
+      let vinculosActualizados = 0;
+      let vinculosRespetados = 0;
+
+      for (const propuesta of propuestas) {
+        const contacto_externo = normalizarContacto(propuesta.contacto);
+        const previo = porContacto.get(contacto_externo);
+        const datosDelMatcheo = {
+          contacto_norm: propuesta.contacto_norm,
+          perfil_id: propuesta.elegido?.perfil_id ?? null,
+          confianza: propuesta.confianza,
+          senal: propuesta.elegido?.senal ?? null,
+        };
+
+        if (!previo) {
+          nuevos.push({ plataforma: PLATAFORMA, contacto_externo, ...datosDelMatcheo });
+          continue;
+        }
+
+        // Cualquier estado que no sea PENDIENTE es una decisión humana: intacta.
+        if (previo.estado !== "PENDIENTE") {
+          vinculosRespetados++;
+          continue;
+        }
+
+        await tx.vinculoExterno.update({ where: { id: previo.id }, data: datosDelMatcheo });
+        vinculosActualizados++;
+      }
+
+      if (nuevos.length > 0) await tx.vinculoExterno.createMany({ data: nuevos });
+
+      const resumen = {
+        archivo: basename(ruta),
+        archivo_hash: consolidado.hash,
+        periodo: periodoTexto,
+        reimportacion: yaEstaba !== null,
+        filas_persistidas: filas.length,
+        contactos: contactos.length,
+        cuentas,
+        importe_total: importeTotal,
+        vinculos_creados: nuevos.length,
+        vinculos_actualizados: vinculosActualizados,
+        decisiones_respetadas: vinculosRespetados,
+      };
+
+      await tx.auditLog.create({
+        data: {
+          admin_id: AUTOR_ID,
+          admin_nombre: AUTOR_NOMBRE,
+          accion: "PADRON_IMPORTADO",
+          entidad: "importacion_externa",
+          entidad_id: importacion.id,
+          detalle: JSON.stringify(resumen),
+          justification: `Importación del export de ${PLATAFORMA} por ${importadoPor}`,
+        },
+      });
+
+      return {
+        importacion_id: importacion.id,
+        reimportacion: yaEstaba !== null,
+        filas: filas.length,
+        vinculosCreados: nuevos.length,
+        vinculosActualizados,
+        vinculosRespetados,
+      };
+    },
+    // El export real trae ~157 filas y ~104 contactos contra una base remota:
+    // los 5 s de la transacción interactiva por defecto quedan justos.
+    { timeout: 120_000, maxWait: 20_000 },
+  );
+}
+
+function seccionAplicado(resultado: ResultadoAplicar, importadoPor: string) {
+  const fila = (etiqueta: string, valor: string) => console.log(`  ${etiqueta.padEnd(32)}: ${valor}`);
+
+  console.log(`\n${linea("═")}`);
+  console.log("  PERSISTENCIA — qué se escribió");
+  console.log(linea("═"));
+  fila("Importación", resultado.importacion_id);
+  fila("Archivo", resultado.reimportacion ? "YA estaba importado (mismo SHA-256): se actualizó" : "nuevo");
+  fila("Filas crudas persistidas", String(resultado.filas));
+  fila("Vínculos creados (PENDIENTE)", String(resultado.vinculosCreados));
+  fila("Propuestas PENDIENTE refrescadas", String(resultado.vinculosActualizados));
+  fila("Decisiones humanas respetadas", `${resultado.vinculosRespetados}   (no se tocó ninguna)`);
+  fila("Importado por", importadoPor);
+  console.log("\n  No se escribió NADA fuera de importaciones_externas, filas_externas y vinculos_externos.");
+}
+
 // ── Main ─────────────────────────────────────────────────────────────────────
 
 async function main() {
   const ruta = argTexto("xlsx") ?? XLSX_POR_DEFECTO;
+  const modoAplicar = argBandera("aplicar");
+  const importadoPor = argTexto("por") ?? "script:auditar-padron";
 
-  const { hoja, filas, descartadas } = leerConsolidado(ruta);
+  const consolidado = leerConsolidado(ruta);
+  const { hoja, filas, descartadas } = consolidado;
   if (filas.length === 0) {
     console.error("❌ El consolidado no tiene ninguna fila de venta.");
     process.exit(1);
@@ -766,7 +1151,14 @@ async function main() {
   const tarifaEstandar = await tarifaEstandarVigente(alPeriodo);
   const padron = await cargarPadron(tarifaEstandar, alPeriodo);
   const emitido = await cargarCuotasEmitidas(periodo);
-  const propuestas = proponerVinculos(contactos, padron.todos);
+
+  // `propuestasCrudas` es lo que el matcher propone MIRANDO SÓLO LOS NOMBRES.
+  // Es lo que se persiste, porque es la propuesta cuya trazabilidad interesa.
+  // El informe, en cambio, se arma con las decisiones ya aplicadas encima.
+  const propuestasCrudas = proponerVinculos(contactos, padron.todos);
+  const guardadas = await cargarDecisiones(padron);
+  const propuestas = aplicarDecisiones(propuestasCrudas, guardadas.decisiones);
+  const resumenDecisiones = resumirDecisiones(propuestas, guardadas.decisiones);
 
   const brecha = reconciliarBrecha(padron.titulares, propuestas);
   const sueltos = titularesSinVinculo(padron.titulares, propuestas);
@@ -775,23 +1167,44 @@ async function main() {
   console.log(`\n${linea("═")}`);
   console.log("  AUDITORÍA DEL PADRÓN — deuda en Treinta vs padrón del portal");
   console.log(linea("═"));
-  console.log(`  Modo    : SÓLO LECTURA (no se escribe una sola fila)`);
+  console.log(
+    modoAplicar
+      ? `  Modo    : APLICAR — se guarda el snapshot y las propuestas nuevas (las decisiones NO se pisan)`
+      : `  Modo    : SÓLO LECTURA (no se escribe una sola fila)`,
+  );
   console.log(`  Período : ${etiquetaPeriodo(periodo)}`);
   console.log(`  Fuente  : export de DEUDAS de Treinta — el que ya pagó no figura`);
 
   seccionArchivo(ruta, hoja, filas, descartadas, periodo, abono, sueltas, contactos);
   seccionBase(padron, tarifaEstandar, emitido);
   seccionBrecha(padron, brecha, importeTreinta);
-  seccionMatcheo(propuestas);
+  seccionMatcheo(propuestas, guardadas, resumenDecisiones);
   seccionDiferencias(propuestas);
   seccionAmbiguos(propuestas);
   seccionSinCandidato(propuestas, new Map(contactos.map((c) => [c.contacto, c.filas])));
   seccionTitularesSinContacto(padron, sueltos);
   seccionPreguntas(preguntasParaRami({ periodo, abono, sueltas, padron, propuestas, brecha }));
 
-  console.log(`\n${linea("═")}`);
-  console.log("  Informe de sólo lectura: no se modificó nada en la base ni en Treinta.");
-  console.log(`${linea("═")}\n`);
+  if (modoAplicar) {
+    const resultado = await aplicar({
+      consolidado,
+      ruta,
+      periodo,
+      filas,
+      abono,
+      contactos,
+      propuestas: propuestasCrudas,
+      importadoPor,
+    });
+    seccionAplicado(resultado, importadoPor);
+    console.log(`\n${linea("═")}\n`);
+  } else {
+    console.log(`\n${linea("═")}`);
+    // Sin `--aplicar` el cierre es palabra por palabra el de la Fase 0: el
+    // informe de sólo lectura no cambió ni en una línea.
+    console.log("  Informe de sólo lectura: no se modificó nada en la base ni en Treinta.");
+    console.log(`${linea("═")}\n`);
+  }
 
   await prisma.$disconnect();
 }
