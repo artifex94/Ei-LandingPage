@@ -4,13 +4,26 @@ import {
   cuentas,
   distintivoConfianza,
   distintivoDecision,
+  distintivoEstadoCuenta,
+  distintivoFaltante,
   etiquetaCandidato,
+  explicacionCandidatas,
   explicacionDiferencia,
+  faltanCuentas,
   fechaDeExport,
+  lecturasCuentasDeMas,
   motivoDeSenal,
+  motivoFaltanteDudoso,
   pesos,
 } from "./presentacion";
+import type { ConfianzaFaltante, MotivoDudoso } from "./faltantes";
 import type { CandidatoTitular, ConfianzaMatch, EstadoDecision, SenalMatch } from "./tipos";
+
+const ESTADOS_CUENTA = ["ACTIVA", "SUSPENDIDA_PAGO", "EN_MANTENIMIENTO", "BAJA_DEFINITIVA"];
+
+const CONFIANZAS_FALTANTE: ConfianzaFaltante[] = ["ALTA", "MEDIA", "BAJA", "SIN_CANDIDATA"];
+
+const MOTIVOS_DUDOSOS: MotivoDudoso[] = ["una_sola_palabra", "cuenta_disputada"];
 
 const CONFIANZAS: ConfianzaMatch[] = [
   "DECIDIDA",
@@ -88,11 +101,70 @@ describe("triple canal", () => {
     expect(new Set(etiquetas).size).toBe(CONFIANZAS.length);
   });
 
+  it("cada estado de cuenta trae los tres canales", () => {
+    for (const estado of ESTADOS_CUENTA) {
+      const d = distintivoEstadoCuenta(estado);
+      expect(d.etiqueta.length).toBeGreaterThan(0);
+      expect(d.glosa.length).toBeGreaterThan(0);
+      expect(d.icono.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("un estado de cuenta que la pantalla no conoce no se inventa un significado", () => {
+    const d = distintivoEstadoCuenta("ALGO_NUEVO");
+    expect(d.etiqueta).not.toContain("ALGO_NUEVO");
+    expect(d.glosa.length).toBeGreaterThan(0);
+  });
+
+  it("cada nivel de propuesta de alta trae los tres canales", () => {
+    for (const nivel of CONFIANZAS_FALTANTE) {
+      const d = distintivoFaltante(nivel);
+      expect(d.etiqueta.length).toBeGreaterThan(0);
+      expect(d.glosa.length).toBeGreaterThan(0);
+      expect(d.icono.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("los niveles de propuesta de alta se distinguen por texto y por ícono", () => {
+    const etiquetas = CONFIANZAS_FALTANTE.map((n) => distintivoFaltante(n).etiqueta);
+    const iconos = CONFIANZAS_FALTANTE.map((n) => distintivoFaltante(n).icono);
+    expect(new Set(etiquetas).size).toBe(CONFIANZAS_FALTANTE.length);
+    expect(new Set(iconos).size).toBe(CONFIANZAS_FALTANTE.length);
+  });
+
+  it("lo que se confirma de una y lo que hay que ir a mirar no comparten color", () => {
+    expect(distintivoFaltante("ALTA").variante).not.toBe(distintivoFaltante("BAJA").variante);
+    expect(distintivoFaltante("MEDIA").variante).not.toBe(distintivoFaltante("BAJA").variante);
+  });
+
+  it("cada motivo de duda dice QUÉ hay que confirmar, y no se repite", () => {
+    const textos = MOTIVOS_DUDOSOS.map(motivoFaltanteDudoso);
+    for (const texto of textos) {
+      expect(texto.length).toBeGreaterThan(0);
+      expect(texto).toContain("SoftGuard");
+    }
+    expect(new Set(textos).size).toBe(MOTIVOS_DUDOSOS.length);
+  });
+
   it("lo que pide revisión y lo que no se distinguen también por ícono", () => {
     const seguro = distintivoConfianza("ALTA");
     const dudoso = distintivoConfianza("MEDIA");
     expect(seguro.icono).not.toBe(dudoso.icono);
     expect(seguro.variante).not.toBe(dudoso.variante);
+  });
+});
+
+describe("explicacionCandidatas", () => {
+  it("con más candidatas que faltantes hay algo que elegir", () => {
+    expect(explicacionCandidatas(3, 1)).toContain("elegí cuál");
+  });
+
+  it("con MENOS candidatas que faltantes no manda a elegir: manda a cargar a mano", () => {
+    // Es el caso que dejaba la fila sin salida: una sola opción y el texto
+    // pidiendo elegir entre ellas.
+    const texto = explicacionCandidatas(1, 2);
+    expect(texto).not.toContain("elegí cuál");
+    expect(texto).toContain("a mano");
   });
 });
 
@@ -123,6 +195,43 @@ describe("nada de jerga interna en pantalla", () => {
       expect(motivo.length).toBeGreaterThan(0);
       expect(motivo).not.toContain(senal);
     }
+  });
+
+  it("los estados de cuenta se dicen en criollo, no con el valor de la base", () => {
+    for (const estado of ESTADOS_CUENTA) {
+      const d = distintivoEstadoCuenta(estado);
+      expect(d.etiqueta).not.toContain(estado);
+      expect(d.etiqueta).not.toContain("_");
+    }
+  });
+
+  it("las propuestas de alta tampoco nombran el modelo de datos", () => {
+    for (const nivel of CONFIANZAS_FALTANTE) {
+      const d = distintivoFaltante(nivel);
+      for (const palabra of [...JERGA, "softguard_ref", "SIN_CANDIDATA"]) {
+        expect(d.etiqueta).not.toContain(palabra);
+        expect(d.glosa).not.toContain(palabra);
+      }
+    }
+  });
+});
+
+describe("lecturasCuentasDeMas", () => {
+  it("da las TRES lecturas, no sólo la que empuja a dar de baja", () => {
+    const lecturas = lecturasCuentasDeMas("agosto 2026");
+
+    expect(lecturas).toHaveLength(3);
+    for (const lectura of lecturas) {
+      expect(lectura.titulo.length).toBeGreaterThan(0);
+      expect(lectura.detalle.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("la primera es la más probable y la que no obliga a tocar nada", () => {
+    const [primera] = lecturasCuentasDeMas("agosto 2026");
+
+    expect(primera.titulo).toContain("pagó");
+    expect(primera.detalle).toContain("agosto 2026");
   });
 });
 
@@ -156,6 +265,11 @@ describe("formatos", () => {
     expect(cuentas(0)).toBe("0 cuentas");
     expect(cuentas(1)).toBe("1 cuenta");
     expect(cuentas(2)).toBe("2 cuentas");
+  });
+
+  it("el verbo concuerda con el número: nunca «le faltan 1 cuenta»", () => {
+    expect(faltanCuentas(1)).toBe("falta 1 cuenta");
+    expect(faltanCuentas(3)).toBe("faltan 3 cuentas");
   });
 
   it("la diferencia de cuentas se explica escrita: el número solo no dice de qué lado está el más", () => {

@@ -21,6 +21,8 @@
 import { prisma } from "@/lib/prisma/client";
 import { fechaAR, horaCortaAR } from "@/lib/fecha-ar";
 import { normalizarContacto, type DecisionPrevia } from "./decisiones";
+import { parsearClavePeriodo, type FilaTreinta, type PeriodoAuditoria } from "./parseo-treinta";
+import type { CuentaPortalVista } from "./vista";
 import type { EstadoDecision, TitularBase, VinculoGuardado } from "./tipos";
 
 /** Plataforma externa de esta auditoría. Hoy hay una sola. */
@@ -31,7 +33,13 @@ export interface PerfilDelPadron {
   id: string;
   nombre: string;
   telefono: string | null;
-  cuentas: { id: string; softguard_ref: string; estado: string; costo_mensual: unknown }[];
+  cuentas: {
+    id: string;
+    softguard_ref: string;
+    estado: string;
+    costo_mensual: unknown;
+    descripcion: string;
+  }[];
 }
 
 /**
@@ -51,7 +59,15 @@ export async function cargarPerfilesDelPadron(): Promise<PerfilDelPadron[]> {
       telefono: true,
       cuentas: {
         where: { estado: { not: "BAJA_DEFINITIVA" } },
-        select: { id: true, softguard_ref: true, estado: true, costo_mensual: true },
+        select: {
+          id: true,
+          softguard_ref: true,
+          estado: true,
+          costo_mensual: true,
+          // La dirección no la usa el matcheo: la usa la sección de diferencias
+          // para poder decir CUÁLES son las cuentas que el portal tiene de más.
+          descripcion: true,
+        },
         orderBy: { softguard_ref: "asc" },
       },
     },
@@ -198,4 +214,73 @@ export async function filasDeImportacion(importacionId: string) {
     where: { importacion_id: importacionId },
     orderBy: { fila: "asc" },
   });
+}
+
+/** Las cuentas vivas de cada titular, indexadas por `perfil_id`. */
+export function cuentasPorTitular(perfiles: PerfilDelPadron[]): Record<string, CuentaPortalVista[]> {
+  const indice: Record<string, CuentaPortalVista[]> = {};
+  for (const perfil of perfiles) {
+    indice[perfil.id] = perfil.cuentas.map((c) => ({
+      ref: c.softguard_ref,
+      estado: c.estado,
+      descripcion: c.descripcion,
+    }));
+  }
+  return indice;
+}
+
+/**
+ * TODO lo que hace falta para armar la vista del padrón, leído de una sola vez.
+ *
+ * Existe porque hay DOS caminos que necesitan exactamente lo mismo: la pantalla
+ * `/admin/padron`, que lo muestra, y las acciones que proponen altas de cuentas,
+ * que tienen que razonar sobre las MISMAS diferencias que la persona está
+ * viendo. Con la carga duplicada, un detalle que se moviera en un lado —el mes
+ * que se elige, cómo se normaliza el contacto de una fila— haría que la acción
+ * decidiera sobre un cruce distinto del que se ve en pantalla, sin ningún
+ * síntoma visible.
+ *
+ * Devuelve null si nunca se importó ninguna planilla.
+ */
+export async function cargarContextoPadron() {
+  const importacion = await ultimaImportacion();
+  if (!importacion) return null;
+
+  const [filasGuardadas, perfiles] = await Promise.all([
+    filasDeImportacion(importacion.id),
+    cargarPerfilesDelPadron(),
+  ]);
+  const titulares = perfiles.map(aTitularBase);
+  const { decisiones, vinculos, huerfanos } = await cargarDecisiones(titulares);
+
+  // Las filas vuelven a la misma forma con la que las leyó el parser, así el
+  // agrupado por contacto y la clasificación de abono corren con el código de
+  // siempre en vez de con una segunda versión escrita para la pantalla.
+  const filas: FilaTreinta[] = filasGuardadas.map((f) => ({
+    fila: f.fila,
+    fecha: f.fecha,
+    vendedor: f.vendedor ?? "",
+    descripcion: f.descripcion,
+    contacto: f.contacto_externo,
+    producto: f.producto,
+    cantidad: f.cantidad,
+    precio_unitario: Number(f.precio_unit),
+    total: Number(f.total),
+  }));
+
+  // El período es el que se auditó al importar, no el mes de hoy: la pantalla
+  // tiene que mostrar exactamente lo mismo que se guardó.
+  const periodo: PeriodoAuditoria | null = parsearClavePeriodo(importacion.periodo);
+
+  return {
+    importacion,
+    periodo,
+    filas,
+    perfiles,
+    titulares,
+    decisiones,
+    vinculos,
+    huerfanos,
+    cuentasPorTitular: cuentasPorTitular(perfiles),
+  };
 }

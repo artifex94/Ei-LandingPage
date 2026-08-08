@@ -72,7 +72,7 @@ export function TableroPadron({ resumen }: { resumen: ResumenPadron }) {
         tablero decía "para decidir: 0" y la conciliación se daba por terminada
         con clientes que Treinta factura y el portal no conoce.
       */}
-      <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+      <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {[
           { t: "Para decidir", v: resumen.aResolver, d: "contactos esperando que digas quién es quién" },
           { t: "Ya resueltos", v: resumen.resueltos, d: "decisiones tuyas guardadas" },
@@ -81,6 +81,12 @@ export function TableroPadron({ resumen }: { resumen: ResumenPadron }) {
             v: resumen.altasPendientes,
             d: "los cerraste como «falta darlo de alta»: hay que crearlos en el portal",
             alerta: resumen.altasPendientes > 0,
+          },
+          {
+            t: "No cuadran en cuentas",
+            v: resumen.titularesConDiferencia,
+            d: "clientes ya identificados a los que les falta o les sobra alguna cuenta",
+            alerta: resumen.titularesConDiferencia > 0,
           },
           { t: "Sin candidato", v: resumen.sinCandidato, d: "no se parecen a nadie del portal" },
           { t: "Titulares sin contacto", v: resumen.titularesSinContacto, d: "no aparecen en esta planilla" },

@@ -18,6 +18,7 @@
  */
 
 import type { BadgeVariant } from "@/components/ui/Badge";
+import type { ConfianzaFaltante, MotivoDudoso } from "./faltantes";
 import type { CandidatoTitular, ConfianzaMatch, EstadoDecision, SenalMatch } from "./tipos";
 
 /** Clave de ícono. La vista la mapea a un componente concreto. */
@@ -121,6 +122,155 @@ export function distintivoDecision(estado: EstadoDecision): Distintivo {
   return DECISION[estado];
 }
 
+/**
+ * En qué estado está una cuenta del portal, dicho para el que la lee.
+ *
+ * Hace falta acá porque la sección de diferencias LISTA las cuentas de un titular
+ * cuando el portal tiene más de las que Treinta factura, y el estado es lo que
+ * distingue las tres lecturas posibles: una cuenta suspendida hace pensar en
+ * deuda, una en mantenimiento en un servicio parado, y una activa en una cuenta
+ * que Treinta factura bajo otro contacto.
+ */
+const ESTADO_CUENTA: Record<string, Distintivo> = {
+  ACTIVA: {
+    etiqueta: "Activa",
+    glosa: "Se le factura todos los meses.",
+    icono: "seguro",
+    variante: "success",
+  },
+  SUSPENDIDA_PAGO: {
+    etiqueta: "Suspendida por falta de pago",
+    glosa: "El servicio está cortado por deuda, pero la cuenta sigue existiendo.",
+    icono: "flojo",
+    variante: "warning",
+  },
+  EN_MANTENIMIENTO: {
+    etiqueta: "En mantenimiento",
+    glosa: "Está parada por un trabajo técnico.",
+    icono: "revisar",
+    variante: "info",
+  },
+  BAJA_DEFINITIVA: {
+    etiqueta: "Dada de baja",
+    glosa: "Ya no se monitorea ni se factura.",
+    icono: "fuera",
+    variante: "neutral",
+  },
+};
+
+/** Estado desconocido: se muestra igual, pero sin inventarle un significado. */
+const ESTADO_DESCONOCIDO: Distintivo = {
+  etiqueta: "Estado sin traducir",
+  glosa: "La cuenta está en un estado que esta pantalla todavía no sabe explicar.",
+  icono: "revisar",
+  variante: "neutral",
+};
+
+export function distintivoEstadoCuenta(estado: string): Distintivo {
+  return ESTADO_CUENTA[estado] ?? ESTADO_DESCONOCIDO;
+}
+
+/**
+ * Qué tan lista está la propuesta de alta de una cuenta faltante.
+ *
+ * Las tres dicen lo mismo en distinto grado: si el sistema ya sabe QUÉ cuenta
+ * dar de alta. Nunca dicen "ya está": el alta la confirma una persona.
+ */
+const FALTANTE: Record<ConfianzaFaltante, Distintivo> = {
+  ALTA: {
+    etiqueta: "Cuenta identificada",
+    glosa: "SoftGuard tiene justo las cuentas que faltan: hay que confirmar el alta.",
+    icono: "alta",
+    variante: "success",
+  },
+  MEDIA: {
+    etiqueta: "Hay que elegir cuál",
+    glosa: "SoftGuard tiene cuentas de este cliente, pero no la misma cantidad que falta.",
+    icono: "revisar",
+    variante: "warning",
+  },
+  BAJA: {
+    etiqueta: "Confirmá de quién es",
+    glosa: "La cantidad cuadra, pero el parecido no alcanza para dar de alta sin mirar SoftGuard.",
+    icono: "flojo",
+    variante: "danger",
+  },
+  SIN_CANDIDATA: {
+    etiqueta: "Falta el código de abonado",
+    glosa: "En el reporte de SoftGuard no hay ninguna cuenta sin importar de este cliente.",
+    icono: "sin-candidato",
+    variante: "neutral",
+  },
+};
+
+export function distintivoFaltante(confianza: ConfianzaFaltante): Distintivo {
+  return FALTANTE[confianza];
+}
+
+/**
+ * Qué es exactamente lo que hace dudar de una candidata.
+ *
+ * La glosa del distintivo dice que hay que confirmar; esto dice QUÉ confirmar,
+ * que es lo único que convierte el aviso en una acción. Las dos situaciones se
+ * ven idénticas en pantalla —una cuenta, una faltante— y se resuelven distinto:
+ * en una hay que leer el nombre completo en SoftGuard, en la otra hay que decidir
+ * entre dos clientes del portal.
+ */
+const MOTIVO_DUDOSO: Record<MotivoDudoso, string> = {
+  una_sola_palabra:
+    "El parecido se apoya en UNA sola palabra del nombre, así que la cuenta puede ser de otro cliente que la comparte. Abrila en SoftGuard y fijate el nombre completo antes de confirmar.",
+  cuenta_disputada:
+    "Esa misma cuenta le calza igual de bien a otro cliente del portal, y el sistema no tiene con qué decidir cuál de los dos es. Confirmalo en SoftGuard antes de darla de alta.",
+};
+
+export function motivoFaltanteDudoso(motivo: MotivoDudoso): string {
+  return MOTIVO_DUDOSO[motivo];
+}
+
+/**
+ * Qué hacer cuando SoftGuard trae candidatas pero la cantidad no cuadra.
+ *
+ * Los dos lados del desajuste piden cosas distintas y hasta ahora la pantalla
+ * sólo decía la mitad: con MÁS candidatas que faltantes hay que elegir, pero con
+ * MENOS no hay nada que elegir —hay que dar de alta lo que hay y conseguir a
+ * mano el código de lo que falta—. Decirle "elegí cuál" a alguien que tiene una
+ * sola opción lo deja mirando una fila sin salida.
+ */
+export function explicacionCandidatas(candidatas: number, faltan: number): string {
+  const base =
+    `SoftGuard tiene ${cuentas(candidatas)} de este cliente sin importar ` +
+    `y al portal le ${faltanCuentas(faltan)}`;
+  if (candidatas > faltan) return `${base}: elegí cuál dar de alta.`;
+  return `${base}: con eso no alcanza. Lo que quede hay que cargarlo a mano con el código que saques de SoftGuard.`;
+}
+
+/**
+ * Las TRES lecturas posibles de que el portal tenga más cuentas que las que
+ * Treinta factura en el mes. Ninguna se puede descartar desde esta pantalla.
+ *
+ * Van escritas y juntas a propósito: el número solo ("−2") empuja a la
+ * conclusión más cara —"estamos cobrando de más, hay que dar de baja"— cuando la
+ * explicación más probable es la primera, que no requiere tocar nada.
+ */
+export function lecturasCuentasDeMas(periodoLargo: string): { titulo: string; detalle: string }[] {
+  return [
+    {
+      titulo: "Ya pagó esas cuentas",
+      detalle: `La planilla de Treinta es de DEUDAS: lo que el cliente pagó de ${periodoLargo} no figura. Es la explicación más probable y no hay que hacer nada.`,
+    },
+    {
+      titulo: "La cuenta está de baja y el portal no se enteró",
+      detalle:
+        "Se desconectó la instalación pero en el portal quedó viva. Ahí sí hay que darla de baja, desde la ficha de la cuenta.",
+    },
+    {
+      titulo: "Treinta la factura bajo otro contacto",
+      detalle:
+        "El mismo cliente tiene dos fichas en Treinta y esta cuenta cuelga de la otra. Se resuelve vinculando ese contacto en la cola de decisiones.",
+    },
+  ];
+}
+
 /** Por qué el sistema propuso a este titular, sin nombres de variable. */
 const SENAL: Record<SenalMatch, string> = {
   codigo_abonado: "trae el código de abonado en el nombre",
@@ -137,6 +287,17 @@ export function motivoDeSenal(senal: SenalMatch): string {
 /** Plural simple: "1 cuenta" / "3 cuentas". */
 export function cuentas(n: number): string {
   return n === 1 ? "1 cuenta" : `${n} cuentas`;
+}
+
+/**
+ * "falta 1 cuenta" / "faltan 3 cuentas": el verbo concuerda con el número.
+ *
+ * Existe para no dejar "le faltan 1 cuenta" en pantalla. Es una frase que se
+ * arma sola en tres lugares distintos de la sección de diferencias, y escrita a
+ * mano en cada uno alguno queda mal tarde o temprano.
+ */
+export function faltanCuentas(n: number): string {
+  return `${n === 1 ? "falta" : "faltan"} ${cuentas(n)}`;
 }
 
 /**

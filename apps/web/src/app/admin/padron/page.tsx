@@ -1,15 +1,11 @@
 import type { Metadata } from "next";
 import { requireAdmin } from "@/lib/auth/session";
 import { armarVista } from "@/lib/padron/vista";
-import { etiquetaPeriodo, parsearClavePeriodo, type FilaTreinta } from "@/lib/padron/parseo-treinta";
+import { etiquetaPeriodo } from "@/lib/padron/parseo-treinta";
 import { fechaAR, horaCortaAR } from "@/lib/fecha-ar";
-import {
-  aTitularBase,
-  cargarDecisiones,
-  cargarPerfilesDelPadron,
-  filasDeImportacion,
-  ultimaImportacion,
-} from "@/lib/padron/repositorio";
+import { cargarContextoPadron } from "@/lib/padron/repositorio";
+import { cargarSaneamientoCostos } from "@/lib/padron/saneamiento";
+import { tarifaEstandarVigente } from "@/lib/servicios/catalogo";
 import { VistaPadronPantalla } from "@/components/admin/padron/VistaPadronPantalla";
 
 export const metadata: Metadata = { title: "Padrón" };
@@ -26,39 +22,38 @@ export const metadata: Metadata = { title: "Padrón" };
 export default async function PadronPage() {
   await requireAdmin();
 
-  const importacion = await ultimaImportacion();
+  const contexto = await cargarContextoPadron();
 
-  if (!importacion) {
-    return <VistaPadronPantalla importacion={null} vista={null} huerfanos={[]} />;
+  if (!contexto) {
+    return (
+      <VistaPadronPantalla
+        importacion={null}
+        vista={null}
+        huerfanos={[]}
+        saneamiento={{ desalineaciones: [], resumen: { cuentas: 0, titulares: 0, riesgoMensual: 0 } }}
+        tarifaEstandar={0}
+      />
+    );
   }
 
-  // El período es el que se auditó al importar, no el mes de hoy: la pantalla
-  // tiene que mostrar exactamente lo mismo que se guardó.
-  const periodo = parsearClavePeriodo(importacion.periodo);
+  const { importacion, periodo, filas, perfiles, titulares, decisiones, vinculos, huerfanos } = contexto;
 
-  const [filasGuardadas, perfiles] = await Promise.all([
-    filasDeImportacion(importacion.id),
-    cargarPerfilesDelPadron(),
+  const ahora = new Date();
+  const [saneamiento, tarifaEstandar] = await Promise.all([
+    cargarSaneamientoCostos(perfiles, ahora),
+    tarifaEstandarVigente(ahora),
   ]);
-  const titulares = perfiles.map(aTitularBase);
-  const { decisiones, vinculos, huerfanos } = await cargarDecisiones(titulares);
 
-  // Las filas vuelven a la misma forma con la que las leyó el parser, así el
-  // agrupado por contacto y la clasificación de abono corren con el código de
-  // siempre en vez de con una segunda versión escrita para la pantalla.
-  const filas: FilaTreinta[] = filasGuardadas.map((f) => ({
-    fila: f.fila,
-    fecha: f.fecha,
-    vendedor: f.vendedor ?? "",
-    descripcion: f.descripcion,
-    contacto: f.contacto_externo,
-    producto: f.producto,
-    cantidad: f.cantidad,
-    precio_unitario: Number(f.precio_unit),
-    total: Number(f.total),
-  }));
-
-  const vista = periodo ? armarVista({ periodo, filas, titulares, decisiones, vinculos }) : null;
+  const vista = periodo
+    ? armarVista({
+        periodo,
+        filas,
+        titulares,
+        decisiones,
+        vinculos,
+        cuentasPorTitular: contexto.cuentasPorTitular,
+      })
+    : null;
 
   return (
     <VistaPadronPantalla
@@ -76,6 +71,8 @@ export default async function PadronPage() {
         contacto: h.contacto,
         titular: h.perfil_nombre,
       }))}
+      saneamiento={saneamiento}
+      tarifaEstandar={tarifaEstandar}
     />
   );
 }

@@ -16,7 +16,7 @@
  */
 
 import { conciliar } from "./conciliacion";
-import { esTitularDelPadron, reconciliarBrecha, titularesSinVinculo } from "./informe";
+import { diferenciasPorTitular, esTitularDelPadron, reconciliarBrecha, titularesSinVinculo } from "./informe";
 import { normalizarContacto, type DecisionPrevia } from "./decisiones";
 import {
   agruparPorContacto,
@@ -113,6 +113,36 @@ export interface TitularSinContactoVista {
   reclamantes: string[];
 }
 
+/** Una cuenta del portal, para poder explicar por qué un titular tiene de más. */
+export interface CuentaPortalVista {
+  ref: string;
+  /** `EstadoCuenta` de Prisma tal cual: la vista lo traduce a criollo. */
+  estado: string;
+  descripcion: string;
+}
+
+/**
+ * Un titular cuyo número de cuentas NO coincide entre los dos sistemas.
+ *
+ * Se calcula AGRUPADO POR TITULAR y no por contacto: dos fichas de Treinta del
+ * mismo cliente ("Lucio" y "Lucio Galpon") se comparan cada una contra el total
+ * de cuentas del titular, así que sueltas inventan una diferencia que no existe.
+ * Es exactamente lo que hace `diferenciasPorTitular` para el informe de consola.
+ */
+export interface DiferenciaVista {
+  perfil_id: string;
+  /** Nombre en el portal. */
+  titular: string;
+  /** Nombres con los que Treinta le factura. Puede haber más de uno. */
+  contactos: string[];
+  cuentasEnTreinta: number;
+  cuentasEnPortal: number;
+  /** `cuentasEnTreinta − cuentasEnPortal`. Nunca 0 en esta lista. */
+  diferencia: number;
+  /** Las cuentas que el titular tiene HOY en el portal, con su estado. */
+  cuentasPortal: CuentaPortalVista[];
+}
+
 export interface ResumenPadron {
   cuentasPortal: number;
   cuentasTreinta: number;
@@ -123,6 +153,8 @@ export interface ResumenPadron {
   resueltos: number;
   sinCandidato: number;
   titularesSinContacto: number;
+  /** Titulares vinculados en firme a los que no les cuadra la cantidad de cuentas. */
+  titularesConDiferencia: number;
   /**
    * Contactos cerrados como "hay que darlo de alta" (SIN_CLIENTE).
    *
@@ -188,6 +220,8 @@ export interface VistaPadron {
   /** Decisiones firmes cuyo contacto no aparece en esta planilla. */
   fueraDelExport: DecisionFueraDelExport[];
   titularesSinContacto: TitularSinContactoVista[];
+  /** Vínculos firmes en los que no coincide la cantidad de cuentas. */
+  diferencias: DiferenciaVista[];
   resumen: ResumenPadron;
 }
 
@@ -199,6 +233,15 @@ export interface EntradaVista {
   titulares: TitularBase[];
   decisiones: DecisionPrevia[];
   vinculos: VinculoGuardado[];
+  /**
+   * Cuentas vivas de cada titular, indexadas por `perfil_id`.
+   *
+   * Opcional porque el matcheo no las necesita: sólo hacen falta para explicar
+   * el caso "el portal tiene MÁS cuentas que las que Treinta factura", donde la
+   * única salida es mirar cuáles son y decidir a mano. Sin ellas la sección de
+   * diferencias sigue funcionando, con la lista de cuentas vacía.
+   */
+  cuentasPorTitular?: Record<string, CuentaPortalVista[]>;
 }
 
 // ── Armado ───────────────────────────────────────────────────────────────────
@@ -363,6 +406,21 @@ export function armarVista(entrada: EntradaVista): VistaPadron {
     }))
     .sort((a, b) => a.contacto.localeCompare(b.contacto, "es"));
 
+  // Las diferencias salen de los vínculos FIRMES y agrupadas por titular: es la
+  // misma función que imprime el informe de consola, así la pantalla y la
+  // consola no pueden decir dos cosas sobre el mismo archivo.
+  const diferencias: DiferenciaVista[] = diferenciasPorTitular(propuestas)
+    .filter((d) => d.discrepancia !== 0)
+    .map((d) => ({
+      perfil_id: d.perfil_id,
+      titular: d.titular,
+      contactos: d.contactos,
+      cuentasEnTreinta: d.cuentas_en_excel,
+      cuentasEnPortal: d.cuentas_en_base,
+      diferencia: d.discrepancia,
+      cuentasPortal: entrada.cuentasPorTitular?.[d.perfil_id] ?? [],
+    }));
+
   // El alta pendiente no depende de que el contacto venga en la planilla de este
   // mes: se cuenta acá y allá, porque lo que reclama es una carga en el portal.
   const altasPendientes =
@@ -392,6 +450,7 @@ export function armarVista(entrada: EntradaVista): VistaPadron {
           b.cuentas - a.cuentas ||
           a.nombre.localeCompare(b.nombre, "es"),
       ),
+    diferencias,
     resumen: {
       cuentasPortal: brecha.cuentasPortal,
       cuentasTreinta: brecha.cuentasTreinta,
@@ -402,6 +461,7 @@ export function armarVista(entrada: EntradaVista): VistaPadron {
       resueltos: resueltos.length,
       sinCandidato: sinCandidato.length,
       titularesSinContacto: sueltos.length,
+      titularesConDiferencia: diferencias.length,
       altasPendientes,
     },
   };
