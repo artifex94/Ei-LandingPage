@@ -81,6 +81,45 @@ describe("prepararAvisoMorosidad", () => {
     expect(aviso).toBeNull();
   });
 
+  it("caso MIXTO: con una cuenta bonificada y otra que debe, el mensaje solo nombra la que debe", () => {
+    // El filtro por monto se aplica pago por pago, no sobre el total: si no, el
+    // total daba $15.000 (> 0) y el aviso salía nombrando los cuatro meses de
+    // $0 de la cuenta bonificada, que el cliente no adeuda.
+    const aviso = prepararAvisoMorosidad(
+      [
+        cuenta("Depósito bonificado", [
+          { mes: 1, anio: 2026, estado: "VENCIDO", importe: 0 },
+          { mes: 2, anio: 2026, estado: "VENCIDO", importe: 0 },
+          { mes: 3, anio: 2026, estado: "VENCIDO", importe: 0 },
+          { mes: 4, anio: 2026, estado: "VENCIDO", importe: 0 },
+        ]),
+        cuenta("Local", [{ mes: 5, anio: 2026, estado: "VENCIDO", importe: 15000 }]),
+      ],
+      JUNIO,
+    );
+    expect(aviso).not.toBeNull();
+    expect(aviso!.totalImporte).toBe(15000);
+    expect(aviso!.meses).toEqual(["mayo 2026"]);
+    expect(aviso!.mesesTexto).toBe("mayo 2026");
+    expect(aviso!.lineas).toEqual(["• Local: mayo 2026 (VENCIDO)"]);
+    expect(aviso!.resumen).toBe("Aviso de morosidad: 1 pago(s) vencido(s)");
+  });
+
+  it("caso MIXTO dentro de UNA cuenta: los períodos de $0 no viajan en el mensaje", () => {
+    const aviso = prepararAvisoMorosidad(
+      [
+        cuenta("Casa", [
+          { mes: 3, anio: 2026, estado: "VENCIDO", importe: 0 },
+          { mes: 4, anio: 2026, estado: "VENCIDO", importe: 12000 },
+        ]),
+      ],
+      JUNIO,
+    );
+    expect(aviso!.totalImporte).toBe(12000);
+    expect(aviso!.meses).toEqual(["abril 2026"]);
+    expect(aviso!.lineas).toEqual(["• Casa: abril 2026 (VENCIDO)"]);
+  });
+
   it("suma varias cuentas y ordena períodos y líneas del más antiguo al más reciente", () => {
     const aviso = prepararAvisoMorosidad(
       [

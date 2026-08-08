@@ -8,15 +8,21 @@
  * un `null`, no envía nada ni registra `NotificacionCliente`.
  *
  * El criterio de qué es deuda es el compartido (`deuda-vencida.ts`), el mismo
- * que usan las vistas de tesorería, morosidad y el hub de mensajería. Acá se
- * agrega el ÚNICO filtro extra que ya aplicaban esas pantallas: deber $0 no es
- * adeudar (una cuenta bonificada emite cuotas de $0 que vencen igual). Contra
- * un cliente real, un falso positivo —acusar de moroso a alguien que está al
- * día— cuesta mucho más caro que un falso negativo, así que ante la duda no se
- * notifica.
+ * que usan las vistas de tesorería, morosidad y el hub de mensajería: período
+ * ya cerrado Y monto > 0. Contra un cliente real, un falso positivo —acusar de
+ * moroso a alguien que está al día— cuesta mucho más caro que un falso
+ * negativo, así que ante la duda no se notifica.
+ *
+ * El filtro por monto se aplica PAGO POR PAGO, no sobre el total del titular.
+ * Aplicarlo solo al total dejaba pasar el caso mixto: un titular con una cuenta
+ * bonificada (cuotas de $0 que vencen todos los meses) más una cuenta que sí
+ * debe $15.000 de mayo recibía "$15.000 · enero, febrero, marzo, abril, mayo" —
+ * cuatro meses que no adeuda— y una línea "• Depósito bonificado: enero 2026
+ * (VENCIDO)". La pantalla de /admin/morosidad, que sí filtra por monto, no
+ * listaba nada de eso: el WhatsApp automático y la pantalla se contradecían.
  */
 
-import { soloDeudaVencida, type Periodo } from "./deuda-vencida";
+import { soloDeudaCobrable, type Periodo } from "./deuda-vencida";
 
 const MESES_ES = [
   "enero", "febrero", "marzo", "abril", "mayo", "junio",
@@ -62,8 +68,10 @@ export function prepararAvisoMorosidad(
   cuentas: readonly CuentaParaAviso[],
   ref: Periodo,
 ): AvisoMorosidad | null {
+  // `soloDeudaCobrable` aplica las DOS mitades del criterio (período + monto)
+  // pago por pago: lo que quede acá es lo único que el mensaje puede nombrar.
   const porCuenta = cuentas
-    .map((cuenta) => ({ descripcion: cuenta.descripcion, pagos: soloDeudaVencida(cuenta.pagos, ref) }))
+    .map((cuenta) => ({ descripcion: cuenta.descripcion, pagos: soloDeudaCobrable(cuenta.pagos, ref) }))
     .filter((cuenta) => cuenta.pagos.length > 0);
 
   const pagos = porCuenta
@@ -72,8 +80,9 @@ export function prepararAvisoMorosidad(
   if (pagos.length === 0) return null;
 
   const totalImporte = pagos.reduce((suma, pago) => suma + pago.importe, 0);
-  // Deber $0 no es adeudar — mismo criterio por monto que /admin/morosidad y el
-  // ranking de deudores del hub de tesorería.
+  // Red de contención: con el filtro por pago esto ya no debería dispararse,
+  // pero un total no positivo (importes negativos por una corrección manual)
+  // significa que no hay nada que reclamar. Ante la duda, no se notifica.
   if (totalImporte <= 0) return null;
 
   const meses = [...new Set(pagos.map((pago) => etiquetaPeriodo(pago.mes, pago.anio)))];

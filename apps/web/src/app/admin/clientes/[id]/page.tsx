@@ -103,6 +103,11 @@ export default async function ClienteDetallePage({
   // año) + pagos acreditados recientemente — no el subconjunto del año corriente que
   // muestra la ficha. Se consulta por cuenta (pagos anidados) para poder armar el desglose
   // por cuenta y el agregado desde la MISMA fuente, sin proyectar el pago dos veces.
+  //
+  // El `where` trae los PENDIENTE/VENCIDO SIN filtrar el período a propósito:
+  // `motivosDeCobranza` necesita la cuota del mes en curso para poder ofrecer
+  // "Vencimiento próximo", y es ÉL quien aplica el criterio de deuda vencida
+  // (`deuda-vencida.ts`) antes de armar el recordatorio y el aviso de mora.
   const hace30dias = new Date();
   hace30dias.setDate(hace30dias.getDate() - 30);
   const filtroPagosMotivos: Prisma.PagoWhereInput = {

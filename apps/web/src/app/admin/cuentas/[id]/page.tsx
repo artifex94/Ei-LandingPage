@@ -110,6 +110,11 @@ export default async function CuentaAdminPage({
   // Motivos de WhatsApp sobre la deuda COMPLETA de la cuenta (no los 12 pagos paginados
   // de la tabla) + pagos acreditados recientemente, para que el recordatorio y la
   // confirmación usen montos/fechas correctos.
+  //
+  // El `where` trae los PENDIENTE/VENCIDO SIN filtrar el período a propósito:
+  // `motivosDeCobranza` necesita la cuota del mes en curso para poder ofrecer
+  // "Vencimiento próximo", y es ÉL quien aplica el criterio de deuda vencida
+  // (`deuda-vencida.ts`) antes de armar el recordatorio y el aviso de mora.
   const hace30dias = new Date();
   hace30dias.setDate(hace30dias.getDate() - 30);
   const pagosMotivos = await prisma.pago.findMany({
