@@ -100,6 +100,11 @@ const MIME_PERMITIDOS = new Set([
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", // .xlsx
   "application/vnd.ms-excel", // .xls, y lo que mandan varios navegadores por .xlsx
   "application/octet-stream", // Windows sin la asociación de tipo registrada
+  // El navegador manda la cadena VACÍA cuando el sistema operativo no tiene
+  // registrado el tipo de la extensión: una máquina sin Office, o un archivo que
+  // llegó por WhatsApp o Drive. El archivo es un .xlsx perfectamente legible y
+  // rechazarlo mandaba a bajarlo de nuevo, que es lo único que NO lo arregla.
+  "",
 ]);
 
 function validarArchivo(valor: FormDataEntryValue | null): { archivo: File } | { error: string } {
