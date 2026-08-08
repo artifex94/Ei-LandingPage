@@ -17,13 +17,15 @@
 -- `perfiles`, y solo como destino de una FK.
 --
 -- Impacto funcional al aplicarlo: CERO. Las tres tablas nacen VACÍAS y ninguna
--- pantalla las lee — la UI de decisiones llega en la Fase 2. La única cosa que
--- las escribe es `scripts/auditar-padron.ts --aplicar`, que se corre a mano.
+-- pantalla las muestra — la UI de decisiones llega en la Fase 2. La única cosa
+-- que las escribe es `scripts/auditar-padron.ts --aplicar`, que se corre a mano.
 --
--- ⚠ ORDEN DE DESPLIEGUE — este archivo va ANTES de correr el script. Sin las
--- tablas, `cargarDecisiones` consulta `vinculos_externos` y la corrida muere,
--- CON o SIN `--aplicar`. El build de la app, en cambio, no las consulta en
--- ningún lado: si se aplicara tarde no se rompe ninguna pantalla.
+-- ⚠ ORDEN DE DESPLIEGUE — este archivo va ANTES de correr el script Y ANTES de
+-- desplegar la app. Sin las tablas, `cargarDecisiones` consulta
+-- `vinculos_externos` y la corrida muere (con o sin `--aplicar`), y
+-- `eliminarCliente` cuenta los vínculos VINCULADO del perfil antes de borrarlo,
+-- así que también fallaría. Ese conteo existe para no comerse el error crudo del
+-- CHECK de más abajo; ver el comentario de la FK de `vinculos_externos`.
 --
 -- Orden de aplicación:
 --   1. 2026-08-10_padron-externo.sql       (este)
@@ -196,6 +198,11 @@ CREATE INDEX IF NOT EXISTS "vinculos_externos_estado_idx"
 -- vivo", que es trabajo humano por rescatar. Con CASCADE, borrar un perfil por
 -- error borraría en silencio la única constancia de que ese contacto de Treinta
 -- ya había sido resuelto.
+--
+-- Del lado de la app, `eliminarCliente` (src/app/admin/clientes/actions.ts)
+-- cuenta los VINCULADO del perfil y lo frena con un mensaje entendible ANTES de
+-- llegar al DELETE. Sin esa guarda el usuario ve la página de error genérica de
+-- Next: el error del CHECK no dice ni qué contacto ni qué hacer.
 --
 -- ⚠ CÓMO CONVIVE ESTE `SET NULL` CON EL CHECK DE MÁS ABAJO — leer antes de
 -- extrañarse. El CHECK exige que un VINCULADO tenga titular, así que el
