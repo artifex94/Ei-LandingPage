@@ -1,0 +1,186 @@
+/**
+ * Las lecturas de base que comparten la pantalla `/admin/padron` y el script
+ * `scripts/auditar-padron.ts`.
+ *
+ * No es una capa por prolijidad: acá viven dos definiciones que, duplicadas,
+ * hacen que los dos caminos hablen de padrones distintos.
+ *
+ *   · QUIÉN ES DEL PADRÓN VIVO — un perfil CLIENTE con al menos una cuenta que
+ *     no esté en BAJA_DEFINITIVA. Si la pantalla contara las bajas y el script
+ *     no, la brecha contra Treinta daría dos números y ninguno sería falso.
+ *   · QUÉ SE HACE CON UN VINCULADO HUÉRFANO — el que apunta a un perfil que ya
+ *     no está en ese padrón. Esa decisión NO se puede aplicar (no hay a quién
+ *     apuntar) y dejarla pasar la haría comportarse como un DESCARTADO: vaciaría
+ *     los candidatos y el contacto desaparecería de la revisión justo cuando más
+ *     falta hace mirarlo.
+ *
+ * SIN `import "server-only"`: lo importa el script bajo tsx. Usa Prisma, así
+ * que nunca se importa desde un componente de cliente.
+ */
+
+import { prisma } from "@/lib/prisma/client";
+import { fechaAR, horaCortaAR } from "@/lib/fecha-ar";
+import { normalizarContacto, type DecisionPrevia } from "./decisiones";
+import type { EstadoDecision, TitularBase, VinculoGuardado } from "./tipos";
+
+/** Plataforma externa de esta auditoría. Hoy hay una sola. */
+export const PLATAFORMA = "TREINTA" as const;
+
+/** Perfil del padrón vivo con sus cuentas, tal como lo devuelve la consulta. */
+export interface PerfilDelPadron {
+  id: string;
+  nombre: string;
+  telefono: string | null;
+  cuentas: { id: string; softguard_ref: string; estado: string; costo_mensual: unknown }[];
+}
+
+/**
+ * Titulares CLIENTE con al menos una cuenta viva, con sus cuentas vivas.
+ *
+ * Devuelve el perfil completo (con `costo_mensual` y `estado` de cada cuenta)
+ * aunque la pantalla sólo use el nombre y las refs: el script calcula plata
+ * sobre estas mismas filas y una segunda consulta con otro `where` es la forma
+ * más fácil de que los dos informes dejen de coincidir.
+ */
+export async function cargarPerfilesDelPadron(): Promise<PerfilDelPadron[]> {
+  return prisma.perfil.findMany({
+    where: { rol: "CLIENTE", cuentas: { some: { estado: { not: "BAJA_DEFINITIVA" } } } },
+    select: {
+      id: true,
+      nombre: true,
+      telefono: true,
+      cuentas: {
+        where: { estado: { not: "BAJA_DEFINITIVA" } },
+        select: { id: true, softguard_ref: true, estado: true, costo_mensual: true },
+        orderBy: { softguard_ref: "asc" },
+      },
+    },
+    orderBy: { nombre: "asc" },
+  });
+}
+
+/** Lo mínimo que el matcheo necesita de un titular. */
+export function aTitularBase(perfil: PerfilDelPadron): TitularBase {
+  return {
+    perfil_id: perfil.id,
+    nombre: perfil.nombre,
+    telefono: perfil.telefono,
+    refs: perfil.cuentas.map((c) => c.softguard_ref),
+    cuentas: perfil.cuentas.length,
+  };
+}
+
+/**
+ * Un vínculo VINCULADO cuyo titular ya no está en el padrón vivo: el perfil se
+ * quedó sin cuentas fuera de BAJA_DEFINITIVA, dejó de ser CLIENTE, o (raro,
+ * porque el CHECK de la base lo frena) se borró y la FK lo dejó en null.
+ */
+export interface VinculoHuerfano {
+  id: string;
+  contacto: string;
+  perfil_id: string | null;
+  perfil_nombre: string | null;
+}
+
+export interface DecisionesGuardadas {
+  /** Las que la lógica pura puede aplicar. */
+  decisiones: DecisionPrevia[];
+  /** Todas las filas, para poder mostrarlas y deshacerlas desde la pantalla. */
+  vinculos: VinculoGuardado[];
+  huerfanos: VinculoHuerfano[];
+  /** Vínculos en PENDIENTE: propuestas guardadas, todavía sin revisar. */
+  pendientes: number;
+}
+
+/** "07/08/2026 15:57" en hora de Argentina, o null si nunca se decidió. */
+function momento(fecha: Date | null): string | null {
+  return fecha ? `${fechaAR(fecha)} ${horaCortaAR(fecha)}` : null;
+}
+
+/**
+ * Trae lo que un humano ya decidió sobre los contactos de Treinta.
+ *
+ * Se leen TODOS los vínculos de la plataforma (son ~100 filas) y no sólo los
+ * del export de hoy: hace falta el padrón completo de decisiones para poder
+ * avisar que un contacto volvió con otra grafía.
+ *
+ * `titulares` tiene que ser el padrón vivo COMPLETO (incluidos los perfiles que
+ * quedan fuera del padrón real): es contra esa lista que se resuelve si un
+ * VINCULADO tiene a quién apuntar.
+ */
+export async function cargarDecisiones(titulares: TitularBase[]): Promise<DecisionesGuardadas> {
+  const filas = await prisma.vinculoExterno.findMany({
+    where: { plataforma: PLATAFORMA },
+    select: {
+      id: true,
+      contacto_externo: true,
+      estado: true,
+      notas: true,
+      perfil_id: true,
+      decidido_por: true,
+      decidido_en: true,
+      perfil: { select: { nombre: true } },
+    },
+    orderBy: { contacto_externo: "asc" },
+  });
+
+  const porPerfil = new Map(titulares.map((t) => [t.perfil_id, t]));
+  const decisiones: DecisionPrevia[] = [];
+  const vinculos: VinculoGuardado[] = [];
+  const huerfanos: VinculoHuerfano[] = [];
+  let pendientes = 0;
+
+  for (const fila of filas) {
+    if (fila.estado === "PENDIENTE") pendientes++;
+
+    const titular = fila.perfil_id ? (porPerfil.get(fila.perfil_id) ?? null) : null;
+
+    vinculos.push({
+      id: fila.id,
+      contacto_externo: fila.contacto_externo,
+      // El estado viene tipado con el enum de Prisma: si algún día se agrega un
+      // valor en la base y no en `EstadoDecision`, esta línea no compila.
+      estado: fila.estado satisfies EstadoDecision,
+      perfil_id: fila.perfil_id,
+      perfil_nombre: fila.perfil?.nombre ?? null,
+      notas: fila.notas,
+      decidido_por: fila.decidido_por,
+      decidido_en: momento(fila.decidido_en),
+    });
+
+    if (fila.estado === "VINCULADO" && !titular) {
+      huerfanos.push({
+        id: fila.id,
+        contacto: fila.contacto_externo,
+        perfil_id: fila.perfil_id,
+        perfil_nombre: fila.perfil?.nombre ?? null,
+      });
+      continue;
+    }
+
+    decisiones.push({
+      contacto_externo: normalizarContacto(fila.contacto_externo),
+      estado: fila.estado,
+      titular,
+      notas: fila.notas,
+    });
+  }
+
+  return { decisiones, vinculos, huerfanos, pendientes };
+}
+
+/** La importación más reciente de la plataforma, o null si nunca se subió nada. */
+export async function ultimaImportacion() {
+  return prisma.importacionExterna.findFirst({
+    where: { plataforma: PLATAFORMA },
+    orderBy: { created_at: "desc" },
+  });
+}
+
+/** Las filas crudas que se guardaron en esa importación, en orden de planilla. */
+export async function filasDeImportacion(importacionId: string) {
+  return prisma.filaExterna.findMany({
+    where: { importacion_id: importacionId },
+    orderBy: { fila: "asc" },
+  });
+}

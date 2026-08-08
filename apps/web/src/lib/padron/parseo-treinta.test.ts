@@ -2,12 +2,17 @@ import { describe, expect, it } from "vitest";
 import {
   agruparPorContacto,
   clasificarProducto,
+  clavePeriodo,
+  etiquetaPeriodo,
   filasDeAbono,
   filasNoAbono,
+  parsearClavePeriodo,
   parsearConsolidado,
   parsearFechaTreinta,
   parsearNumeroTreinta,
+  periodoMasReciente,
   productosDelPeriodo,
+  type FilaTreinta,
   type PeriodoAuditoria,
 } from "./parseo-treinta";
 
@@ -266,5 +271,66 @@ describe("filasDeAbono / filasNoAbono", () => {
       "Diaz Cesar 0145-0168-0169",
     ]);
     expect(filasNoAbono(filas, AGOSTO_2026).map((f) => f.producto)).toEqual(["Carga de chip", "Agroinsumos Victoria"]);
+  });
+});
+
+describe("identidad del período", () => {
+  it("la clave es la mitad de la identidad de la importación: siempre AAAA-MM", () => {
+    expect(clavePeriodo({ mes: 8, anio: 2026 })).toBe("2026-08");
+    expect(clavePeriodo({ mes: 12, anio: 2025 })).toBe("2025-12");
+  });
+
+  it("ida y vuelta: lo que se guarda se vuelve a leer igual", () => {
+    // Si esto se rompiera, la pantalla leería un período distinto del que se
+    // guardó y la próxima importación crearía una fila nueva en vez de
+    // actualizar la que ya existe.
+    const periodo: PeriodoAuditoria = { mes: 8, anio: 2026 };
+    expect(parsearClavePeriodo(clavePeriodo(periodo))).toEqual(periodo);
+  });
+
+  it("acepta el mes sin cero adelante que se puede tipear a mano", () => {
+    expect(parsearClavePeriodo("2026-8")).toEqual({ mes: 8, anio: 2026 });
+  });
+
+  it("rechaza lo que no es un período en vez de inventar uno", () => {
+    expect(parsearClavePeriodo("2026-13")).toBeNull();
+    expect(parsearClavePeriodo("2026-00")).toBeNull();
+    expect(parsearClavePeriodo("agosto")).toBeNull();
+    expect(parsearClavePeriodo("")).toBeNull();
+  });
+
+  it("la etiqueta se lee en castellano, no en clave", () => {
+    expect(etiquetaPeriodo({ mes: 8, anio: 2026 })).toBe("agosto 2026");
+  });
+});
+
+describe("periodoMasReciente", () => {
+  function fila(anio: number, mes: number, dia: number): FilaTreinta {
+    return {
+      fila: 1,
+      fecha: new Date(Date.UTC(anio, mes - 1, dia)),
+      vendedor: "",
+      descripcion: "",
+      contacto: "X",
+      producto: "Agosto",
+      cantidad: 1,
+      precio_unitario: 0,
+      total: 0,
+    };
+  }
+
+  it("elige el mes más nuevo del archivo, no el mes de hoy", () => {
+    // File-driven a propósito: subir el mismo export dos meses después tiene
+    // que auditar el mismo período y actualizar la misma importación.
+    const filas = [fila(2026, 4, 2), fila(2026, 8, 7), fila(2026, 7, 11)];
+    expect(periodoMasReciente(filas)).toEqual({ mes: 8, anio: 2026 });
+  });
+
+  it("cruza el año sin equivocarse de mes", () => {
+    expect(periodoMasReciente([fila(2025, 12, 30), fila(2026, 1, 2)])).toEqual({ mes: 1, anio: 2026 });
+  });
+
+  it("sin filas devuelve null: no hay período que inventar", () => {
+    expect(periodoMasReciente([])).toBeNull();
   });
 });

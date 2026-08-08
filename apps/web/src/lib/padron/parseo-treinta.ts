@@ -370,6 +370,47 @@ export function filasNoAbono(filas: FilaTreinta[], periodo: PeriodoAuditoria): F
   return filas.filter((f) => esDelPeriodo(f, periodo) && !clasificarProducto(f.producto, periodo));
 }
 
+// ── Identidad del período ────────────────────────────────────────────────────
+//
+// Estas cuatro funciones son la traducción entre las tres formas en que el
+// período viaja por el sistema: el objeto `{mes, anio}` con el que se calcula,
+// el texto "2026-08" que es MITAD DE LA IDENTIDAD de la importación en la base,
+// y la etiqueta "agosto 2026" que se le muestra a una persona. Estaban escritas
+// a mano en el script; con la pantalla leyendo y escribiendo las mismas filas,
+// dos implementaciones del mismo formato son dos maneras de crear importaciones
+// duplicadas sin que nada lo delate.
+
+/** "2026-08". Es lo que se guarda en `importaciones_externas.periodo`. */
+export function clavePeriodo(periodo: PeriodoAuditoria): string {
+  return `${periodo.anio}-${String(periodo.mes).padStart(2, "0")}`;
+}
+
+/** "agosto 2026": cómo se nombra el período en pantalla. */
+export function etiquetaPeriodo(periodo: PeriodoAuditoria): string {
+  return `${NOMBRES_MES[periodo.mes - 1] ?? "mes desconocido"} ${periodo.anio}`;
+}
+
+/** "2026-08" → `{mes: 8, anio: 2026}`. `null` si el texto no tiene esa forma. */
+export function parsearClavePeriodo(raw: string): PeriodoAuditoria | null {
+  const m = /^(\d{4})-(\d{1,2})$/.exec(raw.trim());
+  if (!m) return null;
+  const mes = Number(m[2]);
+  return mes >= 1 && mes <= 12 ? { mes, anio: Number(m[1]) } : null;
+}
+
+/**
+ * Mes más reciente que aparece en el archivo, o `null` si no hay filas.
+ *
+ * Es file-driven A PROPÓSITO, no `new Date()`: subir el mismo export dos meses
+ * después tiene que auditar el mismo período y actualizar la misma importación,
+ * no crear una segunda con los mismos datos bajo otro nombre.
+ */
+export function periodoMasReciente(filas: FilaTreinta[]): PeriodoAuditoria | null {
+  if (filas.length === 0) return null;
+  const ultima = filas.reduce((max, f) => (f.fecha > max ? f.fecha : max), filas[0].fecha);
+  return { mes: ultima.getUTCMonth() + 1, anio: ultima.getUTCFullYear() };
+}
+
 /**
  * Agrupa las filas de abono del período por contacto, sumando `Cant.` e
  * importe. La `Cant.` desglosada es la razón por la que se usa esta hoja y no
