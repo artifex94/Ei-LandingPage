@@ -18,6 +18,47 @@ describe("motivosDeCobranza", () => {
     expect(ms).toContain("LIBRE");
   });
 
+  it("un titular al día NO tiene motivos de cobranza por la cuota que el cierre acaba de emitir", () => {
+    // 02/08: el cron del día 1 emitió la cuota de agosto de sus 3 cuentas. Está
+    // todo pagado hasta julio, así que no hay nada que reclamar — solo el aviso
+    // preventivo de vencimiento próximo.
+    vi.useFakeTimers().setSystemTime(new Date(2026, 7, 2));
+    const ms = motivos("Juan", [
+      { mes: 8, anio: 2026, importe: 15000, estado: "PENDIENTE" },
+      { mes: 8, anio: 2026, importe: 15000, estado: "PENDIENTE" },
+      { mes: 8, anio: 2026, importe: 15000, estado: "PENDIENTE" },
+    ]);
+    expect(ms).not.toContain("RECORDATORIO_PAGO");
+    expect(ms).not.toContain("MORA_SUSPENSION");
+    expect(ms).toContain("VENCIMIENTO_PROXIMO");
+  });
+
+  it("pasado el día de vto la cuota del mes en curso se puede reclamar, pero NUNCA como aviso de mora", () => {
+    // 15/08: la factura de agosto venció el 10 y sigue impaga. El operador tiene
+    // que poder mandarle el recordatorio (era el hueco del día 11 a fin de mes),
+    // pero amenazar con cortar el monitoreo por una cuota de 5 días es otra cosa.
+    vi.useFakeTimers().setSystemTime(new Date(2026, 7, 15));
+    const ms = motivos("Juan", [
+      { mes: 8, anio: 2026, importe: 15000, estado: "PENDIENTE" },
+      { mes: 8, anio: 2026, importe: 15000, estado: "PENDIENTE" },
+      { mes: 8, anio: 2026, importe: 15000, estado: "PENDIENTE" },
+    ]);
+    expect(ms).toContain("RECORDATORIO_PAGO");
+    expect(ms).not.toContain("MORA_SUSPENSION");
+    expect(ms).not.toContain("VENCIMIENTO_PROXIMO");
+  });
+
+  it("una cuota vencida de $0 (cuenta bonificada) no genera ningún motivo de cobranza", () => {
+    vi.useFakeTimers().setSystemTime(new Date(2026, 5, 20));
+    const ms = motivos("Juan", [
+      { mes: 3, anio: 2026, importe: 0, estado: "VENCIDO" },
+      { mes: 4, anio: 2026, importe: 0, estado: "VENCIDO" },
+      { mes: 5, anio: 2026, importe: 0, estado: "VENCIDO" },
+    ]);
+    expect(ms).not.toContain("RECORDATORIO_PAGO");
+    expect(ms).not.toContain("MORA_SUSPENSION");
+  });
+
   it("ofrece VENCIMIENTO_PROXIMO solo si todavía no llegó el día de vto", () => {
     vi.useFakeTimers().setSystemTime(new Date(2026, 5, 5)); // 05/06, antes del 10
     expect(motivos("Ana", [{ mes: 6, anio: 2026, importe: 15000, estado: "PENDIENTE" }])).toContain(
@@ -65,6 +106,17 @@ describe("motivosDeCobranza", () => {
     vi.useFakeTimers().setSystemTime(new Date(2026, 5, 20));
     const ms = motivos("Juan", [
       { mes: 4, anio: 2026, importe: 15000, estado: "VENCIDO" },
+      { mes: 5, anio: 2026, importe: 15000, estado: "VENCIDO" },
+    ]);
+    expect(ms).toContain("RECORDATORIO_PAGO");
+    expect(ms).not.toContain("MORA_SUSPENSION");
+  });
+
+  it("el umbral cuenta PERÍODOS, no filas: 3 cuentas que deben el MISMO mes no son mora", () => {
+    vi.useFakeTimers().setSystemTime(new Date(2026, 5, 20));
+    const ms = motivos("Juan", [
+      { mes: 5, anio: 2026, importe: 15000, estado: "VENCIDO" },
+      { mes: 5, anio: 2026, importe: 15000, estado: "VENCIDO" },
       { mes: 5, anio: 2026, importe: 15000, estado: "VENCIDO" },
     ]);
     expect(ms).toContain("RECORDATORIO_PAGO");
@@ -137,7 +189,14 @@ describe("motivosDeCobranza con pagosPorCuenta (desglose multi-cuenta)", () => {
 
   it("el desglose también viaja al aviso de mora (3+ períodos impagos)", () => {
     vi.useFakeTimers().setSystemTime(new Date(2026, 5, 20));
-    const mora = motivosDeCobranza("Juan", agregado, porCuenta).find((m) => m.motivo === "MORA_SUSPENSION");
+    // Casa debe marzo y abril, Local debe mayo: TRES períodos distintos. Con
+    // marzo+abril en Casa y abril en Local serían 3 filas pero solo 2 períodos,
+    // y el aviso de mora no corresponde (ver el test del umbral por período).
+    const localMayo = [{ mes: 5, anio: 2026, importe: 15000, estado: "VENCIDO" }];
+    const mora = motivosDeCobranza("Juan", [...pagosCasa, ...localMayo], [
+      { etiqueta: "*Casa* (Rawson 255)", pagos: pagosCasa },
+      { etiqueta: "*Local*", pagos: localMayo },
+    ]).find((m) => m.motivo === "MORA_SUSPENSION");
     expect(mora).toBeDefined();
     expect(mora!.mensaje).toContain("· *Casa* (Rawson 255): $30.000");
     expect(mora!.mensaje).toContain("· *Local*: $15.000");

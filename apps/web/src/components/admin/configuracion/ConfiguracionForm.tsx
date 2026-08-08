@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useTransition } from "react";
+import Link from "next/link";
 import { actualizarTarifa } from "@/lib/actions/configuracion";
 import { siteConfig } from "@/config/site";
 
@@ -49,7 +50,21 @@ export function ConfiguracionForm({ tarifaActual }: { tarifaActual: number }) {
       <section className="rounded-xl border border-slate-700 bg-slate-800/50 p-5 space-y-4">
         <h2 className="text-sm font-bold text-white uppercase tracking-wider">Tarifa estándar mensual</h2>
         <p className="text-xs text-slate-400">
-          Las cuentas sin precio override usan esta tarifa. Actualizar crea un registro en el historial.
+          Es el precio del <strong className="text-slate-200">abono base</strong> del catálogo:
+          editarlo cambia lo que van a pagar todas las cuentas que no tengan un precio propio, desde
+          el cierre mensual siguiente. Las cuentas con precio propio no se tocan.
+        </p>
+        <p className="text-xs text-slate-400">
+          Al guardar se escribe el historial de tarifas y, con la misma fecha, un escalón nuevo del
+          abono base — así la pantalla y el cobro nunca dicen números distintos. Para programar una
+          suba a futuro o ver el historial completo, entrá a{" "}
+          <Link
+            href="/admin/servicios"
+            className="text-orange-400 underline underline-offset-2 transition-colors hover:text-orange-300"
+          >
+            Servicios
+          </Link>
+          .
         </p>
 
         <form action={handleSubmit} className="space-y-4">

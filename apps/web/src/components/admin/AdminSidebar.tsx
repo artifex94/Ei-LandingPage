@@ -9,16 +9,16 @@ import {
   LayoutDashboard,
   Users, ShieldCheck, CreditCard, AlertTriangle, Wrench, FilePen,
   ClipboardList, CalendarDays, Truck, CalendarCheck,
-  Receipt, Bell, Briefcase,
-  FileUp, Database, ScrollText, Radio, Settings, UmbrellaOff,
-  UserPlus, Activity, MessageCircle, MessageSquareWarning,
+  Receipt, Bell, Briefcase, ArrowLeftRight, TrendingUp,
+  FileUp, Database, ScrollText, Radio, Settings, UmbrellaOff, Scale,
+  UserPlus, Activity, MessageCircle, MessageSquareWarning, PackageOpen, Boxes, ShoppingBag,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { LogoutButton } from "@/components/ui/LogoutButton";
 
 // ── Tipos ─────────────────────────────────────────────────────────────────────
 
-type BadgeKey = "pendingSolicitudes" | "pendingMantenimiento" | "cuentasEnMora" | "otsPendientes" | "altasUsuarioPendientes" | "eventosSinProcesar" | "morososSinContactar" | "feedbackPendiente" | "cambiosTurnoPendientes";
+type BadgeKey = "pendingSolicitudes" | "pendingMantenimiento" | "cuentasEnMora" | "otsPendientes" | "altasUsuarioPendientes" | "eventosSinProcesar" | "morososSinContactar" | "feedbackPendiente" | "cambiosTurnoPendientes" | "serviciosSolicitados" | "stockBajo" | "pedidosPendientes";
 
 interface NavItem {
   href: string;
@@ -28,7 +28,7 @@ interface NavItem {
 }
 
 interface NavSection {
-  id: "general" | "pendientes" | "operacion" | "clientes" | "equipo" | "sistema";
+  id: "general" | "pendientes" | "operacion" | "clientes" | "tesoreria" | "equipo" | "sistema";
   label: string | null;
   items: NavItem[];
 }
@@ -69,12 +69,26 @@ const NAV_SECTIONS: NavSection[] = [
     id: "clientes",
     label: "Clientes",
     items: [
-      { href: "/admin/clientes",    label: "Clientes",    icon: Users },
-      { href: "/admin/cuentas",     label: "Cuentas",     icon: ShieldCheck },
-      { href: "/admin/morosidad",   label: "Morosidad",   icon: AlertTriangle, badge: "cuentasEnMora" },
-      { href: "/admin/mensajeria",  label: "Mensajería",  icon: MessageCircle, badge: "morososSinContactar" },
-      { href: "/admin/pagos",       label: "Pagos",       icon: CreditCard },
-      { href: "/admin/facturacion", label: "Facturación", icon: Receipt },
+      { href: "/admin/clientes",   label: "Clientes",   icon: Users },
+      { href: "/admin/cuentas",    label: "Cuentas",    icon: ShieldCheck },
+      { href: "/admin/servicios",  label: "Servicios",  icon: PackageOpen,   badge: "serviciosSolicitados" },
+      { href: "/admin/productos",  label: "Productos",  icon: Boxes,         badge: "stockBajo" },
+      { href: "/admin/pedidos",    label: "Pedidos",    icon: ShoppingBag,   badge: "pedidosPendientes" },
+      { href: "/admin/mensajeria", label: "Mensajería", icon: MessageCircle, badge: "morososSinContactar" },
+    ],
+  },
+  // Tesorería agrupa el módulo de plata completo. Las mismas cuatro vistas
+  // existen bajo /cobros para el agente con `puede_facturar`; acá se listan las
+  // rutas de admin (ver components/tesoreria/audiencia.ts).
+  {
+    id: "tesoreria",
+    label: "Tesorería",
+    items: [
+      { href: "/admin/morosidad",    label: "Morosidad",    icon: AlertTriangle,   badge: "cuentasEnMora" },
+      { href: "/admin/pagos",        label: "Pagos",        icon: CreditCard },
+      { href: "/admin/conciliacion", label: "Conciliación", icon: ArrowLeftRight },
+      { href: "/admin/tesoreria",    label: "Tesorería",    icon: TrendingUp },
+      { href: "/admin/facturacion",  label: "Facturación",  icon: Receipt },
     ],
   },
   {
@@ -93,6 +107,12 @@ const NAV_SECTIONS: NavSection[] = [
       { href: "/admin/sync-softguard", label: "SoftGuard",      icon: Radio },
       { href: "/admin/importar",       label: "Importar datos", icon: FileUp },
       { href: "/admin/higienizar",     label: "Higienizar BD",  icon: Database },
+      // SIN badge a propósito. El precedente está documentado en
+      // prisma/sql-manual/2026-08-08_tienda.sql: `contarPendientesAdmin` arma
+      // los contadores del sidebar en una sola consulta y una subquery contra
+      // una tabla que todavía no existe en la base tira abajo TODO /admin, no
+      // sólo el número. Los contactos por decidir se cuentan al entrar acá.
+      { href: "/admin/padron",         label: "Padrón",         icon: Scale },
       { href: "/admin/auditoria",      label: "Auditoría",      icon: ScrollText },
     ],
   },
@@ -110,6 +130,9 @@ const BADGE_COLOR: Record<BadgeKey, string> = {
   morososSinContactar:     "bg-green-500",
   feedbackPendiente:       "bg-cyan-500",
   cambiosTurnoPendientes:  "bg-violet-500",
+  serviciosSolicitados:    "bg-teal-500",
+  stockBajo:               "bg-fuchsia-500",
+  pedidosPendientes:       "bg-indigo-500",
 };
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -418,6 +441,9 @@ export function AdminSidebar({
   morososSinContactar = 0,
   feedbackPendiente = 0,
   cambiosTurnoPendientes = 0,
+  serviciosSolicitados = 0,
+  stockBajo = 0,
+  pedidosPendientes = 0,
 }: {
   nombreAdmin: string;
   pendingSolicitudes?: number;
@@ -429,6 +455,9 @@ export function AdminSidebar({
   morososSinContactar?: number;
   feedbackPendiente?: number;
   cambiosTurnoPendientes?: number;
+  serviciosSolicitados?: number;
+  stockBajo?: number;
+  pedidosPendientes?: number;
 }) {
   const pathname = usePathname();
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -493,9 +522,12 @@ export function AdminSidebar({
     morososSinContactar,
     feedbackPendiente,
     cambiosTurnoPendientes,
+    serviciosSolicitados,
+    stockBajo,
+    pedidosPendientes,
   };
 
-  const totalAlertas = pendingSolicitudes + pendingMantenimiento + cuentasEnMora + otsPendientes + altasUsuarioPendientes + eventosSinProcesar + morososSinContactar + feedbackPendiente + cambiosTurnoPendientes;
+  const totalAlertas = pendingSolicitudes + pendingMantenimiento + cuentasEnMora + otsPendientes + altasUsuarioPendientes + eventosSinProcesar + morososSinContactar + feedbackPendiente + cambiosTurnoPendientes + serviciosSolicitados + stockBajo + pedidosPendientes;
 
   return (
     <>

@@ -67,6 +67,15 @@ export const CATALOGO_PARAMETROS = [
     min: 1,
   },
   {
+    clave: "DIAS_VENCE_AVISO_TRANSFERENCIA",
+    tipo: "INT" as const,
+    categoria: "cobranza",
+    descripcion:
+      "Días que un aviso de transferencia puede quedar en verificación (PROCESANDO) antes de que el barrido diario lo revierta.",
+    defaultValor: 5,
+    min: 1,
+  },
+  {
     clave: "COBERTURA_DIAS_TURNOS",
     tipo: "INT" as const,
     categoria: "turnos",

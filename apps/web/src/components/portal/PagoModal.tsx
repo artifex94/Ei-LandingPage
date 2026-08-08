@@ -3,6 +3,7 @@
 import { useState, useTransition, useRef, useEffect } from "react";
 import { Modal } from "@/components/ui/Modal";
 import type { PagoPlano } from "@/components/portal/CalendarioPagos";
+import { DesglosePago } from "@/components/portal/DesglosePago";
 import {
   crearPreferenciaMercadoPago,
   crearIntencionTalo,
@@ -153,8 +154,15 @@ export function PagoModal({ pago, cuentaId, nombreMes, onClose }: Props) {
   );
 
   // ── Vista: selección de método ──────────────────────────────────────────────
+  // El desglose va ANTES de los botones: el cliente decide pagar sabiendo qué
+  // está pagando. Los pagos previos al catálogo no tienen ítems y no muestran
+  // nada, igual que siempre.
   const vistaOpciones = (
     <div className="flex flex-col gap-3">
+      {(pago.items?.length ?? 0) > 0 && (
+        <DesglosePago items={pago.items ?? []} importe={Number(pago.importe)} />
+      )}
+
       <button
         onClick={() => setConfirmarMP(true)}
         disabled={isPending}

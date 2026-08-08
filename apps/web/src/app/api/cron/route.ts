@@ -35,9 +35,11 @@ export async function POST(req: NextRequest) {
 
   console.log(
     `[cron] mes=${r.mes}/${r.anio} pagosCreados=${r.pagosCreados} vencidos=${r.marcadosVencidos} ` +
-      `notificados=${r.notificados} yaAvisados=${r.yaAvisados} errores=${r.erroresEnvio} ` +
+      `conDeudaVencida=${r.candidatosNotificacion} notificados=${r.notificados} yaAvisados=${r.yaAvisados} ` +
+      `sinDeudaVencida=${r.sinDeudaVencida} sinTelefono=${r.sinTelefono} errores=${r.erroresEnvio} ` +
+      `sinConfirmar=${r.enviosSinConfirmar} ` +
       `candidatosSuspension=${r.candidatosSuspensionCreados}/${r.candidatosSuspensionActualizados}/${r.candidatosSuspensionCerradosPago} ` +
-      `facturasBorradores=${r.facturasBorradores} facturasOmitidas=${r.facturasOmitidas}`,
+      `facturasBorradores=${r.facturasBorradores} facturasOmitidas=${r.facturasOmitidas} facturasErrores=${r.facturasErrores}`,
   );
 
   return NextResponse.json({ ok: true, periodo: `${r.mes}/${r.anio}` });

@@ -3,18 +3,38 @@ import * as XLSX from "xlsx";
 import { getSesionReal } from "@/lib/auth/session";
 import { prisma } from "@/lib/prisma/client";
 
-async function verificarAdmin() {
+/**
+ * Exports que un empleado con `puede_facturar` también puede bajar: son los dos
+ * que expone la vista de tesorería (compartida entre /admin y /cobros). El
+ * resto — clientes, cuentas, OTs — sigue siendo ADMIN-only: son padrones
+ * completos que exceden lo que necesita un agente de cobranza.
+ */
+const TIPOS_TESORERIA = new Set(["pagos", "morosidad"]);
+
+/**
+ * Gate del export. FAIL-CLOSED, mismo criterio que `requireCapacidad` pero
+ * devolviendo null en vez de redirigir: este handler tiene que responder 401
+ * JSON, no un 307 a /login que el navegador seguiría al hacer clic en el link.
+ */
+async function verificarAcceso(tipo: string) {
   const sesion = await getSesionReal();
-  if (!sesion || sesion.perfil.rol !== "ADMIN") return null;
-  return sesion.perfil;
+  if (!sesion) return null;
+  if (sesion.perfil.rol === "ADMIN") return sesion.perfil;
+  if (!TIPOS_TESORERIA.has(tipo)) return null;
+
+  const empleado = await prisma.empleado.findFirst({
+    where: { perfil_id: sesion.userId },
+    select: { puede_facturar: true },
+  });
+  return empleado?.puede_facturar ? sesion.perfil : null;
 }
 
 export async function GET(req: NextRequest) {
-  const admin = await verificarAdmin();
-  if (!admin) return NextResponse.json({ error: "No autorizado" }, { status: 401 });
-
   const { searchParams } = new URL(req.url);
   const tipo = searchParams.get("tipo") ?? "clientes";
+
+  const actor = await verificarAcceso(tipo);
+  if (!actor) return NextResponse.json({ error: "No autorizado" }, { status: 401 });
 
   const mesRaw  = Number(searchParams.get("mes")  ?? new Date().getMonth() + 1);
   const anioRaw = Number(searchParams.get("anio") ?? new Date().getFullYear());
@@ -27,6 +47,8 @@ export async function GET(req: NextRequest) {
 
   const mes  = mesRaw;
   const anio = anioRaw;
+
+  const esAdmin = actor.rol === "ADMIN";
 
   let rows: Record<string, unknown>[] = [];
   let nombre = "";
@@ -105,17 +127,21 @@ export async function GET(req: NextRequest) {
       orderBy: { cuenta: { perfil: { nombre: "asc" } } },
     });
 
+    // El export de pagos incluye una fila por cuenta activa (el cierre mensual
+    // genera una cuota para todas), así que las columnas de contacto e
+    // identificación equivalen al padrón completo. Un agente de cobranza no ve
+    // ese dato en pantalla; tampoco lo baja en la planilla.
     rows = pagos.map((p) => ({
       Período: `${MESES[p.mes]} ${p.anio}`,
       Cliente: p.cuenta.perfil.nombre,
-      Teléfono: p.cuenta.perfil.telefono ?? "",
+      ...(esAdmin ? { Teléfono: p.cuenta.perfil.telefono ?? "" } : {}),
       Cuenta: p.cuenta.descripcion,
-      "Ref. Softguard": p.cuenta.softguard_ref,
+      ...(esAdmin ? { "Ref. Softguard": p.cuenta.softguard_ref } : {}),
       Estado: p.estado,
       Importe: Number(p.importe),
       Método: p.metodo ?? "",
       "Acreditado en": p.acreditado_en ? new Date(p.acreditado_en).toLocaleDateString("es-AR") : "",
-      "Registrado por": p.registrado_por ?? "",
+      ...(esAdmin ? { "Registrado por": p.registrado_por ?? "" } : {}),
     }));
     nombre = `pagos_${mes}_${anio}`;
   }
@@ -128,6 +154,11 @@ export async function GET(req: NextRequest) {
 
     const pagosVencidos = await prisma.pago.findMany({
       where: {
+        // Mismo universo que la pantalla de morosidad: los pagos de una cuenta
+        // dada de baja nunca se saldan ni se borran, así que sin este filtro la
+        // planilla arrastra ex-clientes para siempre y su total no coincide con
+        // el que muestra la vista.
+        cuenta: { estado: { not: "BAJA_DEFINITIVA" } },
         OR: [
           { estado: "VENCIDO" },
           {
@@ -146,6 +177,8 @@ export async function GET(req: NextRequest) {
       take: 10_000,
     });
 
+    // Acá el contacto SÍ va para las dos audiencias: son los morosos que el
+    // agente tiene que llamar, y ya los ve en pantalla con su botón de WhatsApp.
     rows = pagosVencidos.map((p) => ({
       Cliente: p.cuenta.perfil.nombre,
       Teléfono: p.cuenta.perfil.telefono ?? "",

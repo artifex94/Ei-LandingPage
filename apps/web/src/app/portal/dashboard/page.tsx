@@ -1,8 +1,8 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import {
-  CreditCard, FileText, Zap, Wrench, ClipboardList, User,
-  MessageCircle, ChevronRight, AlertTriangle, MessageSquareWarning,
+  CreditCard, FileText, Zap, Wrench, ClipboardList, User, PackageOpen,
+  MessageCircle, ChevronRight, AlertTriangle, MessageSquareWarning, ShoppingBag,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { requireSesion } from "@/lib/auth/session";
@@ -140,6 +140,8 @@ export default async function DashboardPage() {
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
           {(
             [
+              { href: "/portal/servicios",   label: "Mis servicios",     icon: PackageOpen },
+              { href: "/portal/tienda/pedidos", label: "Mis pedidos",    icon: ShoppingBag },
               { href: "/portal/documentos",  label: "Documentos",        icon: FileText },
               { href: "/portal/eventos",     label: "Eventos",           icon: Zap },
               { href: "/portal/solicitudes", label: "Mis solicitudes",   icon: ClipboardList },

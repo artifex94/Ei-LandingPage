@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma/client";
 import { BotonEnviarWhatsApp } from "@/components/admin/BotonEnviarWhatsApp";
 import { motivosDeCobranza, agruparPagosPorCuenta, UMBRAL_MORA } from "@/lib/mensajeria-motivos";
 import { resumenDeudaCuentas } from "@/lib/billing-deuda";
+import { filtroPagoVencido } from "@/lib/deuda-vencida";
 import { getParam } from "@/lib/parametros";
 
 export const metadata: Metadata = { title: "Mensajería" };
@@ -17,25 +18,18 @@ export default async function MensajeriaPage() {
   const anioActual = ahora.getFullYear();
   const inicioMes = new Date(anioActual, mesActual - 1, 1);
 
-  // Mismos criterios de deuda que /admin/morosidad.
-  const filtroPagoVencido = {
-    OR: [
-      { estado: "VENCIDO" as const },
-      {
-        estado: "PENDIENTE" as const,
-        OR: [{ anio: { lt: anioActual } }, { anio: anioActual, mes: { lt: mesActual } }],
-      },
-    ],
-  };
+  // Mismo criterio de deuda que /admin/morosidad, /admin/tesoreria y el cron de
+  // cierre mensual — vive en `deuda-vencida.ts`, no se re-escribe acá.
+  const filtroVencido = filtroPagoVencido({ mes: mesActual, anio: anioActual });
 
   const umbralMora = await getParam("UMBRAL_MORA", UMBRAL_MORA);
 
   const [cuentasVencidas, contactadosRows, historialRows] = await Promise.all([
     prisma.cuenta.findMany({
-      where: { estado: { not: "BAJA_DEFINITIVA" }, pagos: { some: filtroPagoVencido } },
+      where: { estado: { not: "BAJA_DEFINITIVA" }, pagos: { some: filtroVencido } },
       include: {
         perfil: { select: { id: true, nombre: true, telefono: true } },
-        pagos: { where: filtroPagoVencido, orderBy: [{ anio: "asc" }, { mes: "asc" }] },
+        pagos: { where: filtroVencido, orderBy: [{ anio: "asc" }, { mes: "asc" }] },
       },
     }),
     prisma.notificacionCliente.findMany({

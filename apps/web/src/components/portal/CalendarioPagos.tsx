@@ -3,7 +3,9 @@
 import { useState } from "react";
 import type { EstadoPago } from "@/generated/prisma/client";
 import { Badge, type BadgeVariant } from "@/components/ui/Badge";
+import { Modal } from "@/components/ui/Modal";
 import { PagoModal } from "./PagoModal";
+import { DesglosePago, type ItemPagoPlano } from "./DesglosePago";
 
 // ── Tipos ──────────────────────────────────────────────────────────────────────
 
@@ -20,6 +22,12 @@ export interface PagoPlano {
   registrado_por: string | null;
   created_at: Date | string;
   updated_at: Date | string;
+  /**
+   * Desglose congelado del importe. Opcional a propósito: los pagos previos al
+   * catálogo no tienen ítems y se siguen mostrando como siempre, con el importe
+   * solo. Quien construya un `PagoPlano` sin desglose no rompe nada.
+   */
+  items?: ItemPagoPlano[];
 }
 
 interface Props {
@@ -51,6 +59,7 @@ export function CalendarioPagos({ pagos, anio, cuentaId }: Props) {
   const [pagoSeleccionado, setPagoSeleccionado] = useState<{
     mes: number; pago: PagoPlano | null;
   } | null>(null);
+  const [detalle, setDetalle] = useState<{ mes: number; pago: PagoPlano } | null>(null);
 
   const pagosPorMes = new Map(pagos.map((p) => [p.mes, p]));
 
@@ -115,6 +124,19 @@ export function CalendarioPagos({ pagos, anio, cuentaId }: Props) {
                   Pagar
                 </button>
               )}
+
+              {/* Desglose de los meses que ya no se pueden pagar (abonados o en
+                  proceso): el modal de pago no está para ellos, pero el detalle
+                  de qué compone el importe sí tiene que estar. */}
+              {!cfg.esAccionable && pago && (pago.items?.length ?? 0) > 0 && (
+                <button
+                  onClick={() => setDetalle({ mes: numMes, pago })}
+                  className="mt-auto min-h-[44px] w-full border-t border-white/10 px-3 text-center text-xs font-semibold text-slate-300 transition-colors hover:bg-white/[0.06] hover:text-white"
+                  aria-label={`Ver el detalle de ${nombreMes} — ${importeStr}`}
+                >
+                  Ver detalle
+                </button>
+              )}
             </div>
           );
         })}
@@ -128,6 +150,19 @@ export function CalendarioPagos({ pagos, anio, cuentaId }: Props) {
           nombreMes={MESES[pagoSeleccionado.mes - 1]}
           onClose={() => setPagoSeleccionado(null)}
         />
+      )}
+
+      {/* Detalle de un mes ya cerrado */}
+      {detalle && (
+        <Modal
+          open
+          onClose={() => setDetalle(null)}
+          size="md"
+          title={`${MESES[detalle.mes - 1]} ${anio}`}
+          description="Detalle de lo que se cobró en este período."
+        >
+          <DesglosePago items={detalle.pago.items ?? []} importe={Number(detalle.pago.importe)} />
+        </Modal>
       )}
     </>
   );

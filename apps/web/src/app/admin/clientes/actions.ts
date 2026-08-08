@@ -371,6 +371,24 @@ export async function eliminarCliente(
     };
   }
 
+  // La base ya frena este borrado, pero de la peor manera: `vinculos_externos`
+  // tiene ON DELETE SET NULL y un CHECK que exige titular en VINCULADO, así que
+  // el DELETE aborta con un error crudo de Postgres y la pantalla termina en el
+  // error genérico de Next. El escenario lo empuja el propio informe del padrón,
+  // que marca como huérfano al vínculo cuyo perfil se quedó sin cuentas vivas —
+  // exactamente los perfiles que esta acción deja borrar.
+  const vinculosConfirmados = await prisma.vinculoExterno.count({
+    where: { perfil_id: id, estado: "VINCULADO" },
+  });
+
+  if (vinculosConfirmados > 0) {
+    return {
+      errores: [
+        `Este cliente tiene ${vinculosConfirmados} vínculo(s) confirmado(s) con contactos de Treinta. Resolvé esos vínculos en la auditoría del padrón antes de eliminar el perfil, o desactivá el perfil en su lugar.`,
+      ],
+    };
+  }
+
   await prisma.$transaction([
     prisma.solicitudCambioInfo.deleteMany({ where: { perfil_id: id } }),
     prisma.perfil.delete({ where: { id } }),

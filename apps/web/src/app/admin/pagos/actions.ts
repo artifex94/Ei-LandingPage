@@ -1,11 +1,14 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { RUTAS_REVALIDAR_COBROS } from "@/lib/pagos/rutas-revalidacion";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma/client";
 import { registrarAudit, registrarAuditTx } from "@/lib/audit";
 import { requireCapacidad } from "@/lib/auth/session";
 import { UUID_RE } from "@/lib/constants/validation";
+import { cerrarCandidatosSuspensionPorPago } from "@/lib/pagos/cerrar-candidatos";
+import { limpiarDesgloseDesactualizado } from "@/lib/pagos/desglose";
 
 // Señaliza que el pago cambió de estado entre el snapshot y el borrado
 // (control de concurrencia optimista en anularPago).
@@ -58,9 +61,21 @@ export async function editarPago(
       estado,
       importe,
       ...(metodo !== undefined ? { metodo } : {}),
-      ...(estado === "PAGADO" ? { acreditado_en: new Date(), registrado_por: admin.nombre } : {}),
+      // PAGADO limpia procesando_desde (H2: el reloj de verificación termina).
+      ...(estado === "PAGADO"
+        ? { acreditado_en: new Date(), registrado_por: admin.nombre, procesando_desde: null }
+        : {}),
+      // Transición manual a PROCESANDO arranca el reloj de verificación; si ya
+      // estaba PROCESANDO no se resetea (editar el importe no extiende el plazo).
+      ...(estado === "PROCESANDO" && pagoAntes.estado !== "PROCESANDO"
+        ? { procesando_desde: new Date() }
+        : {}),
     },
   });
+
+  // El desglose es un snapshot de cómo se compuso el importe: si el importe
+  // cambió, el detalle que ve el cliente ya no explica lo que se le cobra.
+  await limpiarDesgloseDesactualizado(pago_id, importe);
 
   await registrarAudit({
     admin_id: admin.id,
@@ -74,8 +89,20 @@ export async function editarPago(
     },
   });
 
-  revalidatePath("/admin/pagos");
-  revalidatePath("/cobros/pagos");
+  // H4: si el pago quedó PAGADO y la cuenta quedó al día, cerrar su candidato
+  // de suspensión abierto. Best-effort: la tabla puede no existir (drift conocido).
+  if (estado === "PAGADO") {
+    try {
+      await cerrarCandidatosSuspensionPorPago(prisma, [pagoAntes.cuenta_id], {
+        admin_id: admin.id,
+        admin_nombre: admin.nombre,
+      });
+    } catch (err) {
+      console.warn("[pagos] no se pudieron cerrar candidatos de suspensión:", err);
+    }
+  }
+
+  for (const ruta of RUTAS_REVALIDAR_COBROS) revalidatePath(ruta);
   return { ok: true };
 }
 
@@ -127,8 +154,7 @@ export async function anularPago(pagoId: string): Promise<{ error?: string }> {
     throw e;
   }
 
-  revalidatePath("/admin/pagos");
-  revalidatePath("/cobros/pagos");
+  for (const ruta of RUTAS_REVALIDAR_COBROS) revalidatePath(ruta);
   return {};
 }
 
@@ -141,16 +167,20 @@ export async function confirmarTransferencia(
   const pagoId = (formData.get("pago_id") as string ?? "").trim();
   if (!UUID_RE.test(pagoId)) return { error: "ID de pago inválido." };
 
+  let cuentaId: string | null = null;
   try {
     await prisma.$transaction(async (tx) => {
-      await tx.pago.update({
+      const pago = await tx.pago.update({
         where: { id: pagoId },
         data: {
           estado: "PAGADO",
           acreditado_en: new Date(),
           registrado_por: admin.nombre ?? "Admin",
+          procesando_desde: null,
         },
+        select: { cuenta_id: true },
       });
+      cuentaId = pago.cuenta_id;
       await registrarAuditTx(tx, {
         admin_id: admin.id,
         admin_nombre: admin.nombre ?? "Admin",
@@ -173,7 +203,19 @@ export async function confirmarTransferencia(
     throw e;
   }
 
-  revalidatePath("/admin/pagos");
-  revalidatePath("/cobros/pagos");
+  // H4: si la cuenta quedó al día con esta confirmación, cerrar su candidato
+  // de suspensión abierto. Best-effort: la tabla puede no existir (drift conocido).
+  if (cuentaId) {
+    try {
+      await cerrarCandidatosSuspensionPorPago(prisma, [cuentaId], {
+        admin_id: admin.id,
+        admin_nombre: admin.nombre ?? "Admin",
+      });
+    } catch (err) {
+      console.warn("[pagos] no se pudieron cerrar candidatos de suspensión:", err);
+    }
+  }
+
+  for (const ruta of RUTAS_REVALIDAR_COBROS) revalidatePath(ruta);
   return { ok: true };
 }

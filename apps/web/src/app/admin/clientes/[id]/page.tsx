@@ -13,6 +13,10 @@ import { UUID_RE } from "@/lib/constants/validation";
 import { BotonEnviarWhatsApp } from "@/components/admin/BotonEnviarWhatsApp";
 import { motivosDeCobranza, motivosGenerales, agruparPagosPorCuenta, UMBRAL_MORA } from "@/lib/mensajeria-motivos";
 import { getParam } from "@/lib/parametros";
+import { tarifaEstandarVigente } from "@/lib/servicios/catalogo";
+import { cargarPanelServicios } from "@/lib/servicios/panel";
+import { PanelServicios, type BloqueDesglose } from "@/components/admin/servicios/PanelServicios";
+import { aValorInputFecha, proximoInicioDeMes } from "@/lib/constants/servicios";
 
 const getClientePerfil = cache(async (id: string) => {
   return prisma.perfil.findUnique({
@@ -82,9 +86,11 @@ export default async function ClienteDetallePage({
 }) {
   const { id } = await params;
   if (!UUID_RE.test(id)) notFound();
-  const [perfil, tarifaActual, umbralMora] = await Promise.all([
+  // Tarifa efectiva (catálogo + `tarifas_historico`), la misma que usa el
+  // cierre mensual: es el importe que precarga el alta de pago manual.
+  const [perfil, tarifaEstandar, umbralMora] = await Promise.all([
     getClientePerfil(id),
-    prisma.tarifaHistorico.findFirst({ orderBy: { vigente_desde: "desc" }, select: { monto: true } }),
+    tarifaEstandarVigente(new Date()),
     getParam("UMBRAL_MORA", UMBRAL_MORA),
   ]);
 
@@ -92,12 +98,16 @@ export default async function ClienteDetallePage({
 
   const anio = new Date().getFullYear();
   const mes = new Date().getMonth() + 1;
-  const tarifaEstandar = Number(tarifaActual?.monto ?? 0);
 
   // Motivos de WhatsApp sobre la deuda COMPLETA del cliente (todas sus cuentas, cualquier
   // año) + pagos acreditados recientemente — no el subconjunto del año corriente que
   // muestra la ficha. Se consulta por cuenta (pagos anidados) para poder armar el desglose
   // por cuenta y el agregado desde la MISMA fuente, sin proyectar el pago dos veces.
+  //
+  // El `where` trae los PENDIENTE/VENCIDO SIN filtrar el período a propósito:
+  // `motivosDeCobranza` necesita la cuota del mes en curso para poder ofrecer
+  // "Vencimiento próximo", y es ÉL quien aplica el criterio de deuda vencida
+  // (`deuda-vencida.ts`) antes de armar el recordatorio y el aviso de mora.
   const hace30dias = new Date();
   hace30dias.setDate(hace30dias.getDate() - 30);
   const filtroPagosMotivos: Prisma.PagoWhereInput = {
@@ -142,6 +152,31 @@ export default async function ClienteDetallePage({
     ...motivosDeCobranza(perfil.nombre, pagosMotivos, pagosPorCuenta, umbralMora),
     ...motivosGenerales(perfil.nombre),
   ];
+
+  // Servicios del titular. Los de ámbito TITULAR van en su propio bloque
+  // (valen para TODAS sus instalaciones aunque se cobren en una sola) y cada
+  // cuenta muestra aparte lo suyo: mezclarlos haría creer que SmartPanics se
+  // paga una vez por domicilio.
+  const panel = await cargarPanelServicios(perfil.id);
+  const bloquesServicios: BloqueDesglose[] = [
+    ...(panel.resumen.lineasTitular.length > 0
+      ? [
+          {
+            titulo: "Servicios del titular",
+            ayuda: "Valen para todas las instalaciones del cliente; se cobran en una sola.",
+            lineas: panel.resumen.lineasTitular,
+            total: panel.resumen.subtotalTitular,
+          },
+        ]
+      : []),
+    ...panel.resumen.cuentas.map((c) => ({
+      titulo: c.descripcion,
+      ayuda: "Abono y adicionales de esta instalación.",
+      lineas: c.lineas,
+      total: c.subtotal,
+    })),
+  ];
+  const cuentaPortadora = panel.cuentas[0];
 
   return (
     <div className="space-y-8">
@@ -310,6 +345,30 @@ export default async function ClienteDetallePage({
         {/* Agregar nueva cuenta */}
         <NuevaCuentaForm perfilId={id} />
       </section>
+
+      {/* Servicios contratados del titular */}
+      {cuentaPortadora && (
+        <section aria-labelledby="servicios-heading">
+          <h2 id="servicios-heading" className="text-lg font-semibold text-white mb-1">
+            Servicios contratados
+          </h2>
+          <p className="text-sm text-slate-400 mb-4">
+            Todo lo que el cliente paga por mes, agrupado por lo que vale para él y por lo que paga
+            cada instalación.
+          </p>
+          <PanelServicios
+            cuentaId={cuentaPortadora.id}
+            cuentaDescripcion={cuentaPortadora.descripcion}
+            cuentas={panel.cuentas}
+            contrataciones={panel.contrataciones}
+            opcionesPorCuenta={panel.opcionesPorCuenta}
+            bloques={bloquesServicios}
+            total={panel.resumen.total}
+            fechaSugerida={aValorInputFecha(proximoInicioDeMes())}
+            permiteElegirCuenta={panel.cuentas.length > 1}
+          />
+        </section>
+      )}
 
       {/* Solicitudes de cambio de datos pendientes */}
       {perfil.solicitudes_cambio.length > 0 && (

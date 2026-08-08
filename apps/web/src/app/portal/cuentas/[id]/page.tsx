@@ -13,6 +13,8 @@ import { Badge } from "@/components/ui/Badge";
 import { UUID_RE } from "@/lib/constants/validation";
 import { softguardWebApiConfigured, fetchContactosCuenta } from "@/lib/softguard/api";
 import { CAMPO_ORDEN_AVISOS } from "@/lib/solicitudes-cambio";
+import { cargarPanelServicios, lineasDeCuenta } from "@/lib/servicios/panel";
+import { DesgloseImporte } from "@/components/servicios/DesgloseImporte";
 
 /** Contactos de aviso de la cuenta (de la central). `null` = aún no disponible (sin iid o sin respuesta). */
 async function getContactosAviso(iid: number | null) {
@@ -161,6 +163,18 @@ export default async function CuentaPage({
     (p) => p.estado === "PENDIENTE" || p.estado === "VENCIDO"
   );
 
+  // Lo que paga ESTA instalación. Incluye los servicios de ámbito titular que
+  // se cobran acá (la app se registra en una sola cuenta), y por eso cada línea
+  // dice a qué corresponde en vez de mostrar un total pelado.
+  const panel = await cargarPanelServicios(userId);
+  const lineasServicios = lineasDeCuenta(panel.resumen, cuenta.id);
+  const subtotalServicios = lineasServicios.reduce((acc, l) => acc + l.subtotal, 0);
+  // Servicios del TITULAR que se cobran acá. Hay que nombrarlos: en
+  // /portal/servicios esta instalación figura sólo con su abono (la app va en su
+  // propia sección, porque vale para todas), así que sin esta aclaración el
+  // cliente ve dos importes distintos para la misma casa y ninguna explicación.
+  const portadosAca = panel.resumen.lineasTitular.filter((l) => l.cuentaId === cuenta.id);
+
   const contactos = await getContactosAviso(cuenta.iid_softguard);
   const tienePendienteOrden =
     (await prisma.solicitudCambioInfo.findFirst({
@@ -229,6 +243,29 @@ export default async function CuentaPage({
           </Link>
         </PortalSection>
       )}
+
+      {/* Servicios de esta instalación */}
+      <PortalSection title="Servicios de esta instalación" titleId="servicios-cuenta-heading">
+        <DesgloseImporte
+          lineas={lineasServicios}
+          total={subtotalServicios}
+          caption={`Servicios y abono mensual de ${cuenta.descripcion}`}
+          etiquetaTotal="Se cobra en esta instalación"
+        />
+        {portadosAca.length > 0 && (
+          <p className="mt-3 text-xs text-slate-500">
+            Incluye {portadosAca.map((l) => l.descripcion).join(", ")}, que{" "}
+            {portadosAca.length === 1 ? "vale" : "valen"} para todas tus instalaciones y se{" "}
+            {portadosAca.length === 1 ? "cobra" : "cobran"} en ésta.
+          </p>
+        )}
+        <Link
+          href="/portal/servicios"
+          className="mt-3 inline-block text-xs text-orange-400 transition-colors hover:text-orange-300"
+        >
+          Ver todos mis servicios →
+        </Link>
+      </PortalSection>
 
       {/* Sensores */}
       <PortalSection title="Dispositivos instalados" titleId="sensores-heading">

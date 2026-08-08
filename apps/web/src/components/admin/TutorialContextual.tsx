@@ -12,9 +12,21 @@ interface Props {
   section: string;
   titulo: string;
   steps: Step[];
+  /**
+   * Sube el botón y el panel en mobile para no quedar debajo de una barra de
+   * navegación inferior fija. Las áreas de operación (/cobros, /monitoreo)
+   * montan `AreaNav mobile` — `fixed bottom-0 z-40`, ~58px + safe-area — que,
+   * a igual z-index y por ir después en el DOM, taparía el botón.
+   */
+  sobreNavInferior?: boolean;
 }
 
-export function TutorialContextual({ section, titulo, steps }: Props) {
+export function TutorialContextual({
+  section,
+  titulo,
+  steps,
+  sobreNavInferior = false,
+}: Props) {
   const [open, setOpen] = useState(false);
   const [visto, setVisto] = useState(true); // true = ya fue visto (no pulsar)
   const [mounted, setMounted] = useState(false);
@@ -52,7 +64,11 @@ export function TutorialContextual({ section, titulo, steps }: Props) {
   return (
     <>
       {/* Botón flotante — pulsa si es la primera vez */}
-      <div className="fixed bottom-6 right-6 z-40">
+      <div
+        className={`fixed right-6 z-50 ${
+          sobreNavInferior ? "bottom-24 lg:bottom-6" : "bottom-6"
+        }`}
+      >
         {!visto && (
           <span
             className="absolute inset-0 rounded-full bg-orange-500/30 animate-ping"
@@ -79,7 +95,9 @@ export function TutorialContextual({ section, titulo, steps }: Props) {
           role="dialog"
           aria-labelledby={`tutorial-title-${section}`}
           aria-modal="false"
-          className="fixed bottom-20 right-6 z-40 w-80 rounded-xl border border-slate-700 bg-slate-800/95 backdrop-blur-sm shadow-2xl"
+          className={`fixed right-6 z-50 w-80 rounded-xl border border-slate-700 bg-slate-800/95 backdrop-blur-sm shadow-2xl ${
+            sobreNavInferior ? "bottom-40 lg:bottom-20" : "bottom-20"
+          }`}
         >
           <div className="flex items-center justify-between px-4 py-3 border-b border-slate-700/80">
             <div className="flex items-center gap-2">

@@ -1,10 +1,12 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { RUTAS_REVALIDAR_TESORERIA } from "@/lib/pagos/rutas-revalidacion";
 import { requireCapacidad } from "@/lib/auth/session";
 import { registrarAuditTx } from "@/lib/audit";
 import { prisma } from "@/lib/prisma/client";
 import { resumenDeudaCuentas } from "@/lib/billing-deuda";
+import { filtroPagoCobrable, periodoDe } from "@/lib/deuda-vencida";
 
 /**
  * Resolución humana de la cola "A suspender hoy" (Fase 3 del plan maestro).
@@ -57,11 +59,17 @@ export async function suspenderCandidato(
 
   // El candidato guarda dpd/deuda del último cron (hasta 1 mes de antigüedad).
   // Si el cliente pagó después de esa corrida, suspenderlo con esos datos
-  // stale sería un error operativo — re-consultamos la deuda real (mismo
-  // criterio que `resumenDeudaCuentas`, ya usado en /admin/morosidad y en el
-  // cron de cierre mensual) ANTES de tocar el estado de la cuenta.
+  // stale sería un error operativo — re-consultamos la deuda real ANTES de
+  // tocar el estado de la cuenta.
+  //
+  // El criterio es el compartido de `deuda-vencida.ts` (período ya cerrado +
+  // monto > 0), el mismo de /admin/morosidad y del cron. Sin él este guard era
+  // INALCANZABLE: el paso 1 del cierre le emite una cuota PENDIENTE del mes en
+  // curso a TODA cuenta ACTIVA, así que "impagos sin filtrar" daba > 0 siempre
+  // y se llegaba a cortar el monitoreo de un cliente que había pagado todo lo
+  // vencido el día anterior.
   const pagosImpagos = await prisma.pago.findMany({
-    where: { cuenta_id: candidato.cuenta_id, estado: { in: ["PENDIENTE", "VENCIDO"] } },
+    where: { cuenta_id: candidato.cuenta_id, ...filtroPagoCobrable(periodoDe()) },
     select: { mes: true, anio: true, importe: true, estado: true },
   });
   const { deudaTotal } = resumenDeudaCuentas(
@@ -90,8 +98,7 @@ export async function suspenderCandidato(
       });
     });
 
-    revalidatePath("/cobros");
-    revalidatePath("/admin/morosidad");
+    for (const ruta of RUTAS_REVALIDAR_TESORERIA) revalidatePath(ruta);
     return { error: "La cuenta ya está al día — no se suspendió. El candidato se cerró como pago recibido." };
   }
 
@@ -120,8 +127,7 @@ export async function suspenderCandidato(
     });
   });
 
-  revalidatePath("/cobros");
-  revalidatePath("/admin/morosidad");
+  for (const ruta of RUTAS_REVALIDAR_TESORERIA) revalidatePath(ruta);
   return { ok: true };
 }
 
@@ -159,7 +165,6 @@ export async function condonarCandidato(
     });
   });
 
-  revalidatePath("/cobros");
-  revalidatePath("/admin/morosidad");
+  for (const ruta of RUTAS_REVALIDAR_TESORERIA) revalidatePath(ruta);
   return { ok: true };
 }

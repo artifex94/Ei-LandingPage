@@ -1,11 +1,18 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import {
+  RUTAS_REVALIDAR_COBROS,
+  RUTAS_REVALIDAR_TESORERIA,
+  RUTAS_REVALIDAR_TIENDA,
+} from "@/lib/pagos/rutas-revalidacion";
+import { acreditarPedido } from "@/lib/pedidos/acreditar-pedido";
 import { prisma } from "@/lib/prisma/client";
 import { registrarAudit, registrarAuditTx } from "@/lib/audit";
 import { requireCapacidad } from "@/lib/auth/session";
 import { UUID_RE } from "@/lib/constants/validation";
 import { parsearExtractoCSV } from "@/lib/conciliacion-bancaria";
+import { cerrarCandidatosSuspensionPorPago } from "@/lib/pagos/cerrar-candidatos";
 
 /**
  * Persistencia de la conciliación bancaria (Fase 6 del plan maestro). El
@@ -64,13 +71,16 @@ export async function importarExtracto(texto: string): Promise<ImportarExtractoR
     detalle: { importados: count, duplicados, erroresParseo: errores.length },
   });
 
-  revalidatePath("/cobros/conciliacion");
+  for (const ruta of RUTAS_REVALIDAR_TESORERIA) revalidatePath(ruta);
   return { ok: true, importados: count, duplicados, erroresParseo: errores };
 }
 
 export interface ParConciliacion {
   movimiento_id: string;
-  pago_id: string;
+  /** Cobro elegido por el tesorero. `tipo` decide contra qué tabla se escribe. */
+  cobro_id: string;
+  /** "CUOTA" = fila de `Pago` (abono mensual). "PEDIDO" = venta de la tienda. */
+  tipo: "CUOTA" | "PEDIDO";
 }
 
 export interface ConciliarMovimientosResult {
@@ -82,9 +92,17 @@ export interface ConciliarMovimientosResult {
 
 /**
  * Aplica la conciliación confirmada por el tesorero: por cada par
- * movimiento/pago, en una transacción propia, marca el Pago PAGADO y el
- * movimiento conciliado. Idempotente por par: si el pago ya está PAGADO o el
- * movimiento ya fue conciliado, se omite (no rompe el resto del lote).
+ * movimiento/cobro, en una transacción propia, acredita el cobro y marca el
+ * movimiento conciliado. Idempotente por par: si el cobro ya estaba acreditado o
+ * el movimiento ya fue conciliado, se omite (no rompe el resto del lote).
+ *
+ * Un crédito bancario puede corresponder a una CUOTA del abono o a una VENTA de
+ * la tienda: el cliente avisa las dos con el mismo código EI-. Acreditarlas es
+ * distinto —una marca un `Pago`, la otra descuenta stock y puede generar una
+ * orden de instalación— y por eso el pedido NO se acredita acá a mano: se delega
+ * en `acreditarPedido`, la misma función que usan el webhook y el cobro en
+ * mostrador. Un pedido no puede terminar acreditado por dos caminos distintos
+ * con reglas distintas.
  */
 export async function conciliarMovimientos(pares: ParConciliacion[]): Promise<ConciliarMovimientosResult> {
   const admin = await requireCapacidad("puede_facturar");
@@ -93,31 +111,103 @@ export async function conciliarMovimientos(pares: ParConciliacion[]): Promise<Co
   if (pares.length > MAX_PARES_BULK) {
     return { error: `No se pueden conciliar más de ${MAX_PARES_BULK} movimientos a la vez.` };
   }
-  if (pares.some((p) => !UUID_RE.test(p.movimiento_id) || !UUID_RE.test(p.pago_id))) {
+  if (pares.some((p) => !UUID_RE.test(p.movimiento_id) || !UUID_RE.test(p.cobro_id))) {
     return { error: "IDs inválidos." };
+  }
+  if (pares.some((p) => p.tipo !== "CUOTA" && p.tipo !== "PEDIDO")) {
+    return { error: "Tipo de cobro inválido." };
   }
 
   let conciliados = 0;
+  let huboPedidos = false;
   const omitidos: { movimiento_id: string; motivo: string }[] = [];
+  const cuentasAcreditadas = new Set<string>();
 
   for (const par of pares) {
     try {
       await prisma.$transaction(async (tx) => {
-        const [movimiento, pago] = await Promise.all([
-          tx.movimientoBancario.findUnique({ where: { id: par.movimiento_id } }),
-          tx.pago.findUnique({ where: { id: par.pago_id } }),
-        ]);
+        const movimiento = await tx.movimientoBancario.findUnique({
+          where: { id: par.movimiento_id },
+        });
 
         if (!movimiento) {
           omitidos.push({ movimiento_id: par.movimiento_id, motivo: "Movimiento no encontrado." });
           return;
         }
-        if (!pago) {
-          omitidos.push({ movimiento_id: par.movimiento_id, motivo: "Pago no encontrado." });
-          return;
-        }
         if (movimiento.conciliado_en) {
           omitidos.push({ movimiento_id: par.movimiento_id, motivo: "El movimiento ya estaba conciliado." });
+          return;
+        }
+
+        // ── Venta de la tienda ────────────────────────────────────────────────
+        if (par.tipo === "PEDIDO") {
+          const pedido = await tx.pedido.findUnique({
+            where: { id: par.cobro_id },
+            select: { id: true, numero: true, estado: true, total: true },
+          });
+          if (!pedido) {
+            omitidos.push({ movimiento_id: par.movimiento_id, motivo: "Pedido no encontrado." });
+            return;
+          }
+          if (pedido.estado !== "PENDIENTE_PAGO") {
+            omitidos.push({ movimiento_id: par.movimiento_id, motivo: "El pedido ya estaba acreditado." });
+            return;
+          }
+          if (!movimiento.importe.equals(pedido.total)) {
+            omitidos.push({
+              movimiento_id: par.movimiento_id,
+              motivo: `El importe no coincide (movimiento $${movimiento.importe.toFixed(2)} vs pedido $${pedido.total.toFixed(2)}).`,
+            });
+            return;
+          }
+
+          const resultado = await acreditarPedido(tx, pedido.id, {
+            metodo: "TRANSFERENCIA_BANCARIA",
+            // La plata entró el día del extracto, no hoy: es lo que hace que la
+            // liquidez del mes cuente el ingreso en el mes correcto.
+            fechaPago: movimiento.fecha,
+            actor: { id: admin.id, nombre: admin.nombre },
+          });
+
+          if (!resultado.acreditado) {
+            omitidos.push({
+              movimiento_id: par.movimiento_id,
+              motivo: "El pedido ya estaba acreditado.",
+            });
+            return;
+          }
+
+          await tx.movimientoBancario.update({
+            where: { id: movimiento.id },
+            data: { pedido_id: pedido.id, conciliado_en: new Date() },
+          });
+
+          await registrarAuditTx(tx, {
+            admin_id: admin.id,
+            admin_nombre: admin.nombre,
+            accion: "TRANSFERENCIA_CONCILIADA_PEDIDO",
+            entidad: "pedido",
+            entidad_id: pedido.id,
+            state_transition: { prior_state: "PENDIENTE_PAGO", new_state: "PAGADO" },
+            detalle: {
+              numero: pedido.numero,
+              movimiento_id: movimiento.id,
+              importe: Number(movimiento.importe),
+              fecha_movimiento: movimiento.fecha,
+              ot_id: resultado.otId ?? null,
+            },
+          });
+
+          conciliados++;
+          huboPedidos = true;
+          return;
+        }
+
+        // ── Cuota del abono ───────────────────────────────────────────────────
+        const pago = await tx.pago.findUnique({ where: { id: par.cobro_id } });
+
+        if (!pago) {
+          omitidos.push({ movimiento_id: par.movimiento_id, motivo: "Pago no encontrado." });
           return;
         }
         if (pago.estado === "PAGADO") {
@@ -141,6 +231,7 @@ export async function conciliarMovimientos(pares: ParConciliacion[]): Promise<Co
             metodo: "TRANSFERENCIA_BANCARIA",
             acreditado_en: movimiento.fecha,
             registrado_por: admin.nombre,
+            procesando_desde: null,
           },
         });
 
@@ -164,14 +255,31 @@ export async function conciliarMovimientos(pares: ParConciliacion[]): Promise<Co
         });
 
         conciliados++;
+        cuentasAcreditadas.add(pago.cuenta_id);
       });
-    } catch {
+    } catch (err) {
+      console.error("[conciliacion] error al conciliar un par:", err);
       omitidos.push({ movimiento_id: par.movimiento_id, motivo: "Error al conciliar." });
     }
   }
 
-  revalidatePath("/cobros/conciliacion");
-  revalidatePath("/cobros/pagos");
-  revalidatePath("/admin/pagos");
+  // H4: cerrar candidatos de suspensión abiertos de las cuentas que quedaron
+  // al día con este lote. Best-effort: la tabla puede no existir (drift conocido).
+  // Sólo aplica a cuotas: una venta de la tienda no salda deuda del abono.
+  if (cuentasAcreditadas.size > 0) {
+    try {
+      await cerrarCandidatosSuspensionPorPago(prisma, [...cuentasAcreditadas], {
+        admin_id: admin.id,
+        admin_nombre: admin.nombre,
+      });
+    } catch (err) {
+      console.warn("[conciliacion] no se pudieron cerrar candidatos de suspensión:", err);
+    }
+  }
+
+  for (const ruta of RUTAS_REVALIDAR_COBROS) revalidatePath(ruta);
+  if (huboPedidos) {
+    for (const ruta of RUTAS_REVALIDAR_TIENDA) revalidatePath(ruta);
+  }
   return { ok: true, conciliados, omitidos };
 }

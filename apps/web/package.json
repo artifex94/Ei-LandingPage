@@ -17,6 +17,7 @@
     "test:billing": "PW_SKIP_WEBSERVER=1 playwright test tests/billing.spec.ts",
     "test:flujos": "playwright test tests/flujos.spec.ts",
     "test:ui": "playwright test --ui",
+    "db:sql": "tsx --env-file=.env.local scripts/aplicar-sql.ts",
     "test:script": "bash scripts/run-tests.sh",
     "test:script:browser": "bash scripts/run-tests.sh --solo-browser",
     "test:script:auth": "bash scripts/run-tests.sh --con-auth"
@@ -69,6 +70,7 @@
     "eslint": "^9",
     "eslint-config-next": "16.1.6",
     "jsdom": "^29.1.1",
+    "postgres": "^3.4.9",
     "tsx": "^4.21.0",
     "vitest": "^3.2.6"
   }

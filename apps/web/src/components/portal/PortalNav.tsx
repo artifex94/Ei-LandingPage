@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   ShieldCheck, CreditCard, Headphones, FolderOpen, User,
-  Bell, CalendarDays, Clock, MessageSquareWarning,
+  Bell, CalendarDays, Clock, MessageSquareWarning, PackageOpen, ShoppingBag,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { LogoutButton } from "@/components/ui/LogoutButton";
@@ -34,6 +34,18 @@ const NAV_CLIENTE: NavDef[] = [
     label: "Pagos",
     mobileLabel: "Pagos",
     icon: CreditCard,
+  },
+  {
+    href: "/portal/servicios",
+    label: "Mis servicios",
+    mobileLabel: "Servicios",
+    icon: PackageOpen,
+  },
+  {
+    href: "/portal/tienda",
+    label: "Tienda",
+    mobileLabel: "Tienda",
+    icon: ShoppingBag,
   },
   {
     href: "/portal/soporte",
@@ -69,12 +81,32 @@ const ITEM_EVENTOS: NavDef = {
   icon: Bell,
 };
 
-// En mobile, Eventos reemplaza a Documentos (consulta esporádica, accesible
-// desde los accesos rápidos del dashboard y el nav desktop). Sugerencias
-// queda afuera del bottom nav (5 destinos máximo): se accede desde los
-// accesos rápidos del dashboard y el nav desktop.
+// El bottom nav tiene un máximo de 5 destinos: más ítems achican el target
+// táctil por debajo del mínimo accesible y convierten la barra en una lista.
+//
+// Quiénes entran y por qué:
+//   Inicio, Pagos, Ayuda        — lo que un cliente de monitoreo usa siempre.
+//   Actividad (Eventos)         — reemplaza a Documentos, que es consulta
+//                                 esporádica; es lo que se mira todos los días.
+//   Tienda                      — ocupa el lugar de Mi perfil. El perfil es una
+//                                 pantalla de configuración que se toca dos
+//                                 veces por año y está a UN tap desde Inicio
+//                                 ("Más opciones" del dashboard); la tienda, en
+//                                 cambio, sólo existe si se la ve: un catálogo
+//                                 al que hay que llegar por tres toques no lo
+//                                 abre nadie, y el celular es donde el cliente
+//                                 realmente navega.
+//
+// Afuera quedan Sugerencias, Documentos, Mi perfil y "Mis servicios" — todas
+// pantallas de consulta ocasional, alcanzables desde los accesos rápidos del
+// dashboard y desde el nav de escritorio.
 const NAV_CLIENTE_MOBILE: NavDef[] = NAV_CLIENTE
-  .filter((nav) => nav.href !== "/portal/feedback")
+  .filter(
+    (nav) =>
+      nav.href !== "/portal/feedback" &&
+      nav.href !== "/portal/servicios" &&
+      nav.href !== "/portal/perfil",
+  )
   .map((nav) => (nav.href === "/portal/documentos" ? ITEM_EVENTOS : nav));
 
 const NAV_EMPLEADO_MOBILE: NavDef[] = [

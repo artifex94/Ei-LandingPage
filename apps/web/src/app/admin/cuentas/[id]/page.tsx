@@ -12,6 +12,9 @@ import { DataTable, type Column } from "@/components/ui/DataTable";
 import { BotonEnviarWhatsApp } from "@/components/admin/BotonEnviarWhatsApp";
 import { motivosDeCobranza, motivosGenerales, UMBRAL_MORA } from "@/lib/mensajeria-motivos";
 import { getParam } from "@/lib/parametros";
+import { cargarPanelServicios, lineasDeCuenta } from "@/lib/servicios/panel";
+import { PanelServicios } from "@/components/admin/servicios/PanelServicios";
+import { aValorInputFecha, proximoInicioDeMes } from "@/lib/constants/servicios";
 
 const getCuenta = cache(async (id: string) => {
   return prisma.cuenta.findUnique({
@@ -107,6 +110,11 @@ export default async function CuentaAdminPage({
   // Motivos de WhatsApp sobre la deuda COMPLETA de la cuenta (no los 12 pagos paginados
   // de la tabla) + pagos acreditados recientemente, para que el recordatorio y la
   // confirmación usen montos/fechas correctos.
+  //
+  // El `where` trae los PENDIENTE/VENCIDO SIN filtrar el período a propósito:
+  // `motivosDeCobranza` necesita la cuota del mes en curso para poder ofrecer
+  // "Vencimiento próximo", y es ÉL quien aplica el criterio de deuda vencida
+  // (`deuda-vencida.ts`) antes de armar el recordatorio y el aviso de mora.
   const hace30dias = new Date();
   hace30dias.setDate(hace30dias.getDate() - 30);
   const pagosMotivos = await prisma.pago.findMany({
@@ -119,6 +127,13 @@ export default async function CuentaAdminPage({
     },
     select: { mes: true, anio: true, importe: true, estado: true, acreditado_en: true },
   });
+  // Panel de servicios. Se carga a nivel TITULAR aunque acá se muestre una sola
+  // cuenta: las reglas del catálogo (exclusividad, prerequisitos, SmartPanics
+  // una vez por cliente) se evalúan mirando todas sus instalaciones.
+  const panel = await cargarPanelServicios(cuenta.perfil.id);
+  const lineasDeEstaCuenta = lineasDeCuenta(panel.resumen, cuenta.id);
+  const subtotalDeEstaCuenta = lineasDeEstaCuenta.reduce((acc, l) => acc + l.subtotal, 0);
+
   const motivosWA = [
     ...motivosDeCobranza(
       cuenta.perfil.nombre,
@@ -293,6 +308,33 @@ export default async function CuentaAdminPage({
             notas_tecnicas: cuenta.notas_tecnicas,
           }} />
         </div>
+      </section>
+
+      {/* Servicios contratados y desglose del abono */}
+      <section aria-labelledby="servicios-heading">
+        <h2 id="servicios-heading" className="text-lg font-semibold text-white mb-1">
+          Servicios contratados
+        </h2>
+        <p className="text-sm text-slate-400 mb-4">
+          Lo que esta instalación paga por mes, concepto por concepto. Es el mismo cálculo que usa el
+          cierre mensual.
+        </p>
+        <PanelServicios
+          cuentaId={cuenta.id}
+          cuentaDescripcion={cuenta.descripcion}
+          cuentas={panel.cuentas}
+          contrataciones={panel.contrataciones.filter((c) => c.cuentaId === cuenta.id)}
+          opcionesPorCuenta={panel.opcionesPorCuenta}
+          bloques={[
+            {
+              titulo: cuenta.descripcion,
+              lineas: lineasDeEstaCuenta,
+              total: subtotalDeEstaCuenta,
+            },
+          ]}
+          total={subtotalDeEstaCuenta}
+          fechaSugerida={aValorInputFecha(proximoInicioDeMes())}
+        />
       </section>
 
       {/* Gestión de sensores */}

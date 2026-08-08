@@ -5,8 +5,11 @@ import { useRouter } from "next/navigation";
 import { conciliarMovimientos, type ConciliarMovimientosResult } from "@/lib/actions/conciliacion";
 import { DataTable, type Column } from "@/components/ui/DataTable";
 
+export type TipoCobroRow = "CUOTA" | "PEDIDO";
+
 export interface CandidatoRow {
-  pagoId: string;
+  tipo: TipoCobroRow;
+  id: string;
   label: string;
 }
 
@@ -16,8 +19,24 @@ export interface MovimientoRow {
   importe: number;
   descripcion: string;
   clasificacion: "confiable" | "ambiguo" | "sin_match";
-  pagoIdPropuesto: string | null;
+  cobroPropuesto: { tipo: TipoCobroRow; id: string } | null;
   candidatos: CandidatoRow[];
+}
+
+/**
+ * Clave de selección: el id solo no alcanza para saber contra qué tabla se
+ * acredita, así que la selección guarda "TIPO:id" y se parte al enviar.
+ */
+function claveCobro(tipo: TipoCobroRow, id: string): string {
+  return `${tipo}:${id}`;
+}
+
+function partirClave(clave: string): { tipo: TipoCobroRow; cobro_id: string } | null {
+  const corte = clave.indexOf(":");
+  if (corte === -1) return null;
+  const tipo = clave.slice(0, corte);
+  if (tipo !== "CUOTA" && tipo !== "PEDIDO") return null;
+  return { tipo, cobro_id: clave.slice(corte + 1) };
 }
 
 const CLASIFICACION_CONFIG: Record<
@@ -41,12 +60,12 @@ export function ConciliacionMovimientosTable({ movimientos }: { movimientos: Mov
   const [isPending, startTransition] = useTransition();
   const [resultado, setResultado] = useState<ConciliarMovimientosResult | null>(null);
 
-  // movimiento_id -> pago_id seleccionado (string vacía = no incluido en el lote).
+  // movimiento_id -> "TIPO:id" seleccionado (string vacía = no incluido en el lote).
   const inicial = useMemo(() => {
     const m: Record<string, string> = {};
     for (const mov of movimientos) {
-      if (mov.clasificacion === "confiable" && mov.pagoIdPropuesto) {
-        m[mov.id] = mov.pagoIdPropuesto;
+      if (mov.clasificacion === "confiable" && mov.cobroPropuesto) {
+        m[mov.id] = claveCobro(mov.cobroPropuesto.tipo, mov.cobroPropuesto.id);
       } else {
         m[mov.id] = "";
       }
@@ -66,18 +85,21 @@ export function ConciliacionMovimientosTable({ movimientos }: { movimientos: Mov
 
   const cantidadSeleccionada = Object.values(seleccion).filter(Boolean).length;
 
-  function toggleConfiable(id: string, pagoId: string, incluir: boolean) {
-    setSeleccion((prev) => ({ ...prev, [id]: incluir ? pagoId : "" }));
+  function toggleConfiable(id: string, clave: string, incluir: boolean) {
+    setSeleccion((prev) => ({ ...prev, [id]: incluir ? clave : "" }));
   }
 
-  function elegirCandidato(id: string, pagoId: string) {
-    setSeleccion((prev) => ({ ...prev, [id]: pagoId }));
+  function elegirCandidato(id: string, clave: string) {
+    setSeleccion((prev) => ({ ...prev, [id]: clave }));
   }
 
   function conciliarSeleccionados() {
     const pares = Object.entries(seleccion)
-      .filter(([, pagoId]) => pagoId)
-      .map(([movimiento_id, pago_id]) => ({ movimiento_id, pago_id }));
+      .map(([movimiento_id, clave]) => {
+        const cobro = clave ? partirClave(clave) : null;
+        return cobro ? { movimiento_id, ...cobro } : null;
+      })
+      .filter((p): p is { movimiento_id: string; tipo: TipoCobroRow; cobro_id: string } => p !== null);
     if (pares.length === 0) return;
 
     setResultado(null);
@@ -114,16 +136,17 @@ export function ConciliacionMovimientosTable({ movimientos }: { movimientos: Mov
     },
     {
       id: "accion",
-      header: "Pago propuesto",
+      header: "Cobro propuesto",
       cell: (m) => {
-        if (m.clasificacion === "confiable" && m.pagoIdPropuesto) {
+        if (m.clasificacion === "confiable" && m.cobroPropuesto) {
           const candidato = m.candidatos[0];
+          const clave = claveCobro(m.cobroPropuesto.tipo, m.cobroPropuesto.id);
           return (
             <label className="flex items-center gap-2 text-sm text-slate-300">
               <input
                 type="checkbox"
                 checked={Boolean(seleccion[m.id])}
-                onChange={(e) => toggleConfiable(m.id, m.pagoIdPropuesto!, e.target.checked)}
+                onChange={(e) => toggleConfiable(m.id, clave, e.target.checked)}
                 className="h-4 w-4 accent-green-500"
               />
               <span className="truncate max-w-[220px]">{candidato?.label ?? "—"}</span>
@@ -135,19 +158,19 @@ export function ConciliacionMovimientosTable({ movimientos }: { movimientos: Mov
             <select
               value={seleccion[m.id] ?? ""}
               onChange={(e) => elegirCandidato(m.id, e.target.value)}
-              aria-label={`Elegir pago para el movimiento del ${m.fechaLabel}`}
+              aria-label={`Elegir el cobro para el movimiento del ${m.fechaLabel}`}
               className="bg-slate-700 border border-slate-600 text-white rounded-lg px-2 py-1.5 text-xs max-w-[240px]"
             >
-              <option value="">— Elegir pago —</option>
+              <option value="">— Elegir cobro —</option>
               {m.candidatos.map((c) => (
-                <option key={c.pagoId} value={c.pagoId}>
+                <option key={claveCobro(c.tipo, c.id)} value={claveCobro(c.tipo, c.id)}>
                   {c.label}
                 </option>
               ))}
             </select>
           );
         }
-        return <span className="text-slate-500 text-sm">Sin candidatos</span>;
+        return <span className="text-slate-400 text-sm">Sin candidatos</span>;
       },
     },
   ];

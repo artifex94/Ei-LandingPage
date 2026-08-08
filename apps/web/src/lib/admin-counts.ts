@@ -11,6 +11,9 @@ export interface PendientesAdmin {
   morososSinContactar: number;
   feedbackPendiente: number;
   cambiosTurnoPendientes: number;
+  serviciosSolicitados: number;
+  stockBajo: number;
+  pedidosPendientes: number;
 }
 
 interface FilaCounts {
@@ -22,6 +25,9 @@ interface FilaCounts {
   eventos_sin_procesar: number;
   morosos_sin_contactar: number;
   cambios_turno_pendientes: number;
+  servicios_solicitados: number;
+  stock_bajo: number;
+  pedidos_pendientes: number;
 }
 
 /**
@@ -29,6 +35,10 @@ interface FilaCounts {
  * solo roundtrip a la BD (subqueries escalares) en lugar de 8 queries
  * paralelas que compiten por conexiones del pool. Medido en prod: el bloque
  * paralelo daba mediana ~142ms con picos de 350ms; esta versión ~79ms estable.
+ *
+ * Cada pendiente nuevo entra como una subquery MÁS en este SELECT, no como una
+ * query aparte: el badge de servicios solicitados no le agrega ni un roundtrip
+ * al layout.
  *
  * Los WHERE replican 1:1 los filtros previos de Prisma del layout. En
  * particular, "morosos sin contactar" usa el mismo criterio de mora que
@@ -66,6 +76,71 @@ export async function contarPendientesAdmin(): Promise<PendientesAdmin> {
           WHERE estado = 'PENDIENTE')::int AS cambios_turno_pendientes,
         (SELECT count(*) FROM eventos_alarma
           WHERE estado = 'NUEVO')::int AS eventos_sin_procesar,
+        -- Mismo filtro que la cola de /admin/servicios: una solicitud ya cerrada
+        -- (arrastrada por la baja de su prerequisito o de la cuenta) no es
+        -- accionable, así que no puede inflar el badge.
+        (SELECT count(*) FROM cuenta_servicios
+          WHERE estado = 'SOLICITADA' AND vigente_hasta IS NULL)::int AS servicios_solicitados,
+        -- Productos que necesitan atención del depósito. Replica en SQL lo que
+        -- nivelStock (src/lib/stock.ts) llama distinto de NORMAL:
+        --   sin unidades libres (stock - reservado <= 0)  → SIN_STOCK
+        --   stock físico en el mínimo o por debajo        → BAJO
+        -- Sólo cuenta los ACTIVOS: un producto discontinuado sin stock no es un
+        -- pendiente, es una decisión comercial ya tomada. Es el mismo criterio
+        -- del filtro "Solo con faltante" de /admin/productos, para que el badge
+        -- y la pantalla no digan números distintos.
+        --
+        -- Los KITS van por la otra rama del CASE, no afuera. Un kit no tiene
+        -- stock propio (es 0 por invariante), así que las condiciones de arriba
+        -- le darían true SIEMPRE — pero excluirlos del todo rompía el mismo
+        -- invariante por el otro lado: nivelStock evalúa el DISPONIBLE antes de
+        -- la salida temprana de los virtuales, así que un kit que no se puede
+        -- armar SI es SIN_STOCK y la pantalla lo listaba en rojo mientras el
+        -- badge no contaba nada. Un kit no se arma cuando alguna de sus partes
+        -- no alcanza para una unidad: es exactamente disponibleDeKit() = 0.
+        -- BAJO no aplica: un kit no se repone, se reponen sus partes, que ya
+        -- cuentan por su cuenta.
+        -- OJO: nada de backticks en estos comentarios — cierran el template.
+        (SELECT count(*) FROM productos p
+          WHERE p.activo = true
+            AND CASE
+              WHEN EXISTS (SELECT 1 FROM producto_componentes pc WHERE pc.kit_id = p.id)
+                THEN EXISTS (
+                  SELECT 1 FROM producto_componentes pc
+                    JOIN productos c ON c.id = pc.componente_id
+                   WHERE pc.kit_id = p.id
+                     AND c.stock - c.stock_reservado < pc.cantidad
+                )
+              ELSE (p.stock - p.stock_reservado <= 0 OR p.stock <= p.stock_minimo)
+            END)::int AS stock_bajo,
+        -- Pedidos de la tienda que esperan una acción del negocio: los ya
+        -- cobrados que todavía no se prepararon ni se entregaron. Los
+        -- PENDIENTE_PAGO quedan afuera a propósito — ahí la pelota la tiene el
+        -- cliente, y los que nadie pague los cancela solo el barrido diario; un
+        -- badge que sube por cada checkout abandonado deja de significar nada.
+        -- La excepción son los COBROS SIN APLICAR (entró plata que no se pudo
+        -- acreditar): ahí la pelota es nuestra y la plata está en la pasarela,
+        -- así que suman al badge en cualquier estado. Un incidente sigue abierto
+        -- hasta que un operador escribe la fila de resolución (ver
+        -- src/lib/pedidos/incidentes-pago.ts).
+        -- OJO: nada de backticks en estos comentarios — cierran el template.
+        (SELECT count(*) FROM pedidos p
+          WHERE p.estado IN ('PAGADO', 'EN_PREPARACION')
+             OR EXISTS (
+               SELECT 1 FROM audit_log a
+                WHERE a.entidad = 'pedido' AND a.entidad_id = p.id
+                  AND a.accion IN (
+                    'PEDIDO_MONTO_DISCREPANTE',
+                    'PEDIDO_PAGO_HUERFANO',
+                    'PEDIDO_ACREDITACION_FALLIDA'
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM audit_log r
+                     WHERE r.entidad = 'pedido' AND r.entidad_id = p.id
+                       AND r.accion = 'PEDIDO_INCIDENTE_RESUELTO'
+                       AND r.created_at > a.created_at
+                  )
+             ))::int AS pedidos_pendientes,
         (SELECT count(DISTINCT c.perfil_id) FROM cuentas c
           WHERE c.estado <> 'BAJA_DEFINITIVA'
             AND EXISTS (
@@ -98,5 +173,8 @@ export async function contarPendientesAdmin(): Promise<PendientesAdmin> {
     morososSinContactar: fila.morosos_sin_contactar,
     feedbackPendiente,
     cambiosTurnoPendientes: fila.cambios_turno_pendientes,
+    serviciosSolicitados: fila.servicios_solicitados,
+    stockBajo: fila.stock_bajo,
+    pedidosPendientes: fila.pedidos_pendientes,
   };
 }

@@ -23,6 +23,18 @@ export function calcularCostoTotalMateriales(materiales: MaterialUsadoResumen[])
 // enteras — no tiene sentido "0.5 sensores".
 const UNIDADES_CON_DECIMALES = new Set(["metros", "metro", "m"]);
 
+/**
+ * ¿La unidad de este material admite cantidades con decimales?
+ *
+ * Lo usa el técnico al cargar la cantidad y, desde el PR de kits, también el
+ * puente con la tienda: un insumo que se mide a metros NO se puede vincular a
+ * un producto, porque el stock de un producto son unidades enteras y "12,5"
+ * no se descuenta de un `Int` (ver `validarVinculoMaterial` en src/lib/stock.ts).
+ */
+export function unidadAdmiteDecimales(unidad: string): boolean {
+  return UNIDADES_CON_DECIMALES.has(unidad.trim().toLowerCase());
+}
+
 export interface ValidacionCantidad {
   valido: boolean;
   error?: string;
@@ -35,8 +47,7 @@ export function validarCantidadMaterial(cantidad: number, unidad: string): Valid
   if (!Number.isFinite(cantidad) || cantidad <= 0) {
     return { valido: false, error: "La cantidad debe ser mayor a cero." };
   }
-  const permiteDecimales = UNIDADES_CON_DECIMALES.has(unidad.trim().toLowerCase());
-  if (!permiteDecimales && !Number.isInteger(cantidad)) {
+  if (!unidadAdmiteDecimales(unidad) && !Number.isInteger(cantidad)) {
     return { valido: false, error: `La cantidad en "${unidad}" no admite decimales.` };
   }
   return { valido: true };

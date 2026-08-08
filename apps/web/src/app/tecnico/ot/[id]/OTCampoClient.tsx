@@ -64,6 +64,8 @@ export function OTCampoClient({
   const [busquedaMaterial, setBusquedaMaterial] = useState("");
   const [cantidadesPendientes, setCantidadesPendientes] = useState<Record<string, string>>({});
   const [materialPending, setMaterialPending] = useState<string | null>(null);
+  /** Corrigiendo los materiales de una OT YA cerrada (ver más abajo). */
+  const [corrigiendo, setCorrigiendo] = useState(false);
 
   // Cliente ausente / rechazó firmar — Fase 9
   const [clienteAusente, setClienteAusente] = useState(false);
@@ -287,6 +289,22 @@ export function OTCampoClient({
 
   const completada = ot.estado === "COMPLETADA" || ot.estado === "CANCELADA";
 
+  /*
+    Corregir los materiales DESPUÉS de cerrar la orden está permitido a
+    propósito (ver la cabecera de `agregarMaterialOT` en src/lib/actions/ot.ts):
+    el técnico se olvidó una línea, o cargó una de más, y se da cuenta al minuto
+    de cerrar. El servidor lo soporta y vuelve a conciliar el depósito, pero la
+    pantalla escondía los dos controles justo en ese estado — así que la única
+    salida era llamar a la oficina para que hiciera un ajuste de stock a mano,
+    que es exactamente el ida y vuelta que el permiso vino a evitar.
+
+    Detrás de un botón y no siempre a la vista: en una orden cerrada, tocar
+    materiales es una CORRECCIÓN, no la carga del día. Y sólo en COMPLETADA —
+    una orden CANCELADA no registró consumo que corregir.
+  */
+  const puedeCorregirMateriales = ot.estado === "COMPLETADA";
+  const editaMateriales = ot.estado === "EN_SITIO" || (puedeCorregirMateriales && corrigiendo);
+
   return (
     <div className="space-y-4">
       {/* Header */}
@@ -409,13 +427,33 @@ export function OTCampoClient({
             )}
           </div>
 
-          {!completada && catalogo.length === 0 && (
+          {puedeCorregirMateriales && !corrigiendo && (
+            <button type="button" onClick={() => { setError(null); setCorrigiendo(true); }}
+              className="w-full min-h-[44px] rounded-lg border border-slate-600 text-slate-300 text-sm hover:bg-slate-700 active:bg-slate-600 transition-colors">
+              Corregir materiales
+            </button>
+          )}
+
+          {puedeCorregirMateriales && corrigiendo && (
+            <div className="rounded-lg border border-amber-700/60 bg-amber-900/20 px-3 py-2 space-y-2">
+              <p className="text-xs text-amber-100">
+                La orden ya está cerrada: cada material que agregues o quites vuelve a ajustar el
+                depósito solo. Usalo para corregir lo que cargaste, no para sumar un trabajo nuevo.
+              </p>
+              <button type="button" onClick={() => setCorrigiendo(false)}
+                className="min-h-[36px] px-3 rounded-lg border border-amber-700 text-amber-200 text-xs hover:bg-amber-900/40">
+                Listo, terminé de corregir
+              </button>
+            </div>
+          )}
+
+          {editaMateriales && catalogo.length === 0 && (
             <p className="text-xs text-slate-500 bg-slate-800/50 rounded-lg px-3 py-2">
               Catálogo no disponible todavía — anotá los materiales en las notas del trabajo.
             </p>
           )}
 
-          {!completada && catalogo.length > 0 && (
+          {editaMateriales && catalogo.length > 0 && (
             <div className="rounded-xl bg-slate-800 border border-slate-700 p-3 space-y-2">
               <input type="search" value={busquedaMaterial} onChange={(e) => setBusquedaMaterial(e.target.value)}
                 placeholder="Buscar material…" aria-label="Buscar material en el catálogo"
@@ -462,7 +500,7 @@ export function OTCampoClient({
                       {m.costo_unitario !== null && ` — $${(m.cantidad * m.costo_unitario).toLocaleString("es-AR")}`}
                     </p>
                   </div>
-                  {!completada && (
+                  {editaMateriales && (
                     <button type="button" onClick={() => handleQuitarMaterial(m.id)}
                       disabled={materialPending === m.id}
                       aria-label={`Quitar ${m.nombre}`}

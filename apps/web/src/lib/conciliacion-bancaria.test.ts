@@ -2,7 +2,9 @@ import { describe, it, expect } from "vitest";
 import {
   parsearExtractoCSV,
   proponerMatches,
+  proponerMatchesCobros,
   calcularHashMovimiento,
+  type CobroConciliable,
   type PagoCandidato,
   type MovimientoConciliable,
 } from "./conciliacion-bancaria";
@@ -209,11 +211,146 @@ describe("proponerMatches", () => {
     expect(resultado.candidatos).toHaveLength(0);
   });
 
+  it("matchea por ref_externa guardada CON sufijo de acreditación (formato 'REF:xxxxxxxx')", () => {
+    const mov = movimiento({ descripcion: "Transferencia EI-ABCDEF123456 recibida" });
+    const p = pago({ id: "pago-sufijo", ref_externa: "EI-ABCDEF123456:ab12cd34" });
+
+    const [resultado] = proponerMatches([mov], [p]);
+    expect(resultado.clasificacion).toBe("confiable");
+    expect(resultado.motivo).toBe("ref_externa");
+    expect(resultado.pago_id).toBe("pago-sufijo");
+  });
+
+  it("matchea por ref_externa guardada SIN sufijo (formato viejo) exactamente igual que antes", () => {
+    const mov = movimiento({ descripcion: "Transferencia EI-ABCDEF123456 recibida" });
+    const p = pago({ id: "pago-viejo", ref_externa: "EI-ABCDEF123456" });
+
+    const [resultado] = proponerMatches([mov], [p]);
+    expect(resultado.clasificacion).toBe("confiable");
+    expect(resultado.motivo).toBe("ref_externa");
+    expect(resultado.pago_id).toBe("pago-viejo");
+  });
+
   it("descarta candidatos fuera de la ventana de ±2 días aunque el importe coincida", () => {
     const mov = movimiento();
     const pFueraDeVentana = pago({ id: "pago-lejos", updated_at: new Date(Date.UTC(2026, 5, 1)) }); // 30 días antes
 
     const [resultado] = proponerMatches([mov], [pFueraDeVentana]);
     expect(resultado.clasificacion).toBe("sin_match");
+  });
+});
+
+describe("proponerMatchesCobros — cuotas y ventas de la tienda juntas", () => {
+  const mov = (importe: number, descripcion: string, fecha = new Date("2026-07-02")): MovimientoConciliable => ({
+    id: "mov-1",
+    fecha,
+    importe,
+    descripcion,
+  });
+
+  const cuota = (id: string, importe: number, ref: string | null, fecha = new Date("2026-07-02")): CobroConciliable => ({
+    tipo: "CUOTA",
+    id,
+    importe,
+    ref_externa: ref,
+    fecha,
+  });
+
+  const pedido = (id: string, importe: number, ref: string | null, fecha = new Date("2026-07-02")): CobroConciliable => ({
+    tipo: "PEDIDO",
+    id,
+    importe,
+    ref_externa: ref,
+    fecha,
+  });
+
+  it("matchea un pedido por su código EI- igual que una cuota", () => {
+    const [r] = proponerMatchesCobros(
+      [mov(80000, "TRANSFERENCIA EI-ABCDEF123456 RECIBIDA")],
+      [pedido("ped-1", 80000, "EI-ABCDEF123456")],
+    );
+    expect(r.clasificacion).toBe("confiable");
+    expect(r.motivo).toBe("ref_externa");
+    expect(r.cobro).toEqual({ tipo: "PEDIDO", id: "ped-1", importe: 80000 });
+  });
+
+  it("el tipo viaja con el candidato: el que acredita sabe contra qué tabla escribir", () => {
+    const [r] = proponerMatchesCobros(
+      [mov(15000, "Transferencia sin referencia")],
+      [cuota("pago-1", 15000, null)],
+    );
+    expect(r.cobro?.tipo).toBe("CUOTA");
+  });
+
+  it("una cuota y un pedido del mismo importe en la ventana dan AMBIGUO, no un match a ciegas", () => {
+    // Es el caso peligroso: acreditar el pedido cuando era la cuota (o al revés)
+    // descontaría stock que nadie compró. Que decida el tesorero.
+    const [r] = proponerMatchesCobros(
+      [mov(15000, "Transferencia recibida")],
+      [cuota("pago-1", 15000, null), pedido("ped-1", 15000, null)],
+    );
+    expect(r.clasificacion).toBe("ambiguo");
+    expect(r.cobro).toBeNull();
+    expect(r.candidatos.map((c) => c.tipo).sort()).toEqual(["CUOTA", "PEDIDO"]);
+  });
+
+  it("la referencia gana sobre el importe: desempata el caso ambiguo", () => {
+    const [r] = proponerMatchesCobros(
+      [mov(15000, "TRANSF EI-111111111111")],
+      [cuota("pago-1", 15000, null), pedido("ped-1", 15000, "EI-111111111111")],
+    );
+    expect(r.clasificacion).toBe("confiable");
+    expect(r.cobro).toEqual({ tipo: "PEDIDO", id: "ped-1", importe: 15000 });
+  });
+
+  it("ref correcta con importe distinto queda ambiguo también para pedidos", () => {
+    const [r] = proponerMatchesCobros(
+      [mov(70000, "TRANSF EI-222222222222")],
+      [pedido("ped-1", 80000, "EI-222222222222")],
+    );
+    expect(r.clasificacion).toBe("ambiguo");
+    expect(r.motivo).toBe("ref_externa_importe_distinto");
+    expect(r.detalle).toContain("80000.00");
+  });
+
+  it("respeta la ventana de ±2 días también para los pedidos", () => {
+    const [r] = proponerMatchesCobros(
+      [mov(80000, "Transferencia recibida", new Date("2026-07-10"))],
+      [pedido("ped-1", 80000, null, new Date("2026-07-02"))],
+    );
+    expect(r.clasificacion).toBe("sin_match");
+    expect(r.candidatos).toHaveLength(0);
+  });
+});
+
+describe("proponerMatches — compatibilidad con el formato de sólo cuotas", () => {
+  it("sigue devolviendo candidatos con la forma { pago_id, importe }", () => {
+    const mov: MovimientoConciliable = {
+      id: "mov-1",
+      fecha: new Date("2026-07-02"),
+      importe: 12000,
+      descripcion: "TRANSF EI-ABCDEF123456",
+    };
+    const pago: PagoCandidato = {
+      id: "pago-ref",
+      importe: 12000,
+      ref_externa: "EI-ABCDEF123456",
+      updated_at: new Date("2026-07-02"),
+    };
+
+    const [r] = proponerMatches([mov], [pago]);
+    expect(r.pago_id).toBe("pago-ref");
+    expect(r.candidatos).toEqual([{ pago_id: "pago-ref", importe: 12000 }]);
+  });
+
+  it("no arrastra la propiedad `detalle` cuando no corresponde", () => {
+    const mov: MovimientoConciliable = {
+      id: "mov-1",
+      fecha: new Date("2026-07-02"),
+      importe: 999,
+      descripcion: "Sin candidatos",
+    };
+    const [r] = proponerMatches([mov], []);
+    expect(r).not.toHaveProperty("detalle");
   });
 });

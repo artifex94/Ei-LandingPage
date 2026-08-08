@@ -8,6 +8,7 @@
 
 import { siteConfig } from "@/config/site";
 import { resumenDeudaCuentas } from "./billing-deuda";
+import { esDeudaCobrable, periodoDe, type Periodo } from "./deuda-vencida";
 import { etiquetaCuenta } from "./whatsapp";
 import {
   ETIQUETA_MOTIVO,
@@ -78,14 +79,48 @@ export function agruparPagosPorCuenta(cuentas: CuentaParaAgrupar[]): PagosPorCue
 }
 
 /**
+ * ¿Este pago se le puede reclamar al cliente HOY?
+ *
+ * Es el criterio compartido de `deuda-vencida.ts` (período ya cerrado + monto > 0)
+ * más UNA extensión que solo vale para el canal MANUAL: la cuota del período en
+ * curso se vuelve reclamable recién cuando pasó el día de vencimiento de su
+ * factura (`siteConfig.fiscal.diaVtoPago`), que es la fecha que el propio
+ * sistema le imprime en la factura y le dice en el aviso de "vencimiento
+ * próximo". Sin esa extensión quedaba un hueco: del día 11 a fin de mes ningún
+ * canal ofrecía reclamar una cuota cuya factura ya había vencido.
+ *
+ * Antes del día 10 la cuota del mes NO es deuda: para eso está
+ * VENCIMIENTO_PROXIMO, que avisa sin acusar. Esto es lo que evita el falso
+ * positivo que tenían las fichas de cliente y de cuenta, que traían todos los
+ * PENDIENTE/VENCIDO sin mirar el período: el 2 de agosto, un titular con todo
+ * pagado hasta julio veía "Recordatorio de pago" —y con 3 cuentas, hasta el
+ * "Aviso de mora"— por la cuota que el cierre le había emitido el día anterior.
+ */
+function esDeudaReclamable(pago: PagoParaMotivos, ref: Periodo, ahora: Date): boolean {
+  if (esDeudaCobrable(pago, ref)) return true;
+  return (
+    pago.estado === "PENDIENTE" &&
+    pago.importe > 0 &&
+    pago.mes === ref.mes &&
+    pago.anio === ref.anio &&
+    ahora.getDate() > siteConfig.fiscal.diaVtoPago
+  );
+}
+
+/**
  * Motivos disponibles según los pagos del cliente:
- *   - RECORDATORIO_PAGO   si hay deuda (PENDIENTE/VENCIDO)
+ *   - RECORDATORIO_PAGO   si hay deuda reclamable (ver `esDeudaReclamable`)
+ *   - MORA_SUSPENSION     si además hay `umbralMora` PERÍODOS ya vencidos
  *   - VENCIMIENTO_PROXIMO si hay un PENDIENTE del período corriente Y todavía no venció
  *   - CONFIRMACION_PAGO   si está al día y hay un pago acreditado en los últimos días
  *   - LIBRE               siempre (el operador redacta)
  *
  * IMPORTANTE: pasá los pagos COMPLETOS (toda la deuda impaga + pagos recientes), no un
- * subconjunto paginado, o el monto/los meses del recordatorio saldrán mal.
+ * subconjunto paginado, o el monto/los meses del recordatorio saldrán mal. El filtro de
+ * período/monto se aplica ACÁ, así que los callers pueden traer los pagos crudos: los
+ * hubs (mensajería, morosidad, tesorería) ya los filtran en la base y este filtro es
+ * idempotente sobre ellos; las fichas de cliente y de cuenta necesitan la cuota del mes
+ * en curso para poder ofrecer VENCIMIENTO_PROXIMO.
  *
  * `pagosPorCuenta` es opcional (ver `agruparPagosPorCuenta`): cuando viene, acá se arma el
  * desglose (`resumenDeudaCuentas` por grupo) que viaja a
@@ -105,14 +140,18 @@ export function motivosDeCobranza(
   umbralMora: number = UMBRAL_MORA,
 ): MotivoOpcion[] {
   const opciones: MotivoOpcion[] = [];
+  const ahora = new Date();
+  const ref = periodoDe(ahora);
+  const reclamables = (ps: PagoParaMotivos[]) => ps.filter((p) => esDeudaReclamable(p, ref, ahora));
+
   const resumen = pagosPorCuenta
-    ? resumenDeudaCuentas(pagosPorCuenta.flatMap((g) => g.pagos))
-    : resumenDeudaCuentas(pagos);
+    ? resumenDeudaCuentas(reclamables(pagosPorCuenta.flatMap((g) => g.pagos)))
+    : resumenDeudaCuentas(reclamables(pagos));
   // Solo cuentas CON deuda: en la ficha de cliente los grupos traen también pagos
   // acreditados recientes, y una cuenta al día no debe aparecer como "· *Local*: $0".
   const desglose: DeudaPorCuenta[] | undefined = pagosPorCuenta
     ?.map((g) => {
-      const r = resumenDeudaCuentas(g.pagos);
+      const r = resumenDeudaCuentas(reclamables(g.pagos));
       return { etiqueta: g.etiqueta, monto: r.deudaTotal, meses: r.mesesAdeudados };
     })
     .filter((d) => d.monto > 0);
@@ -131,7 +170,16 @@ export function motivosDeCobranza(
 
     // Mora acumulada: además del recordatorio, ofrecé el aviso de tono más firme.
     // Es una opción adicional (no reemplaza al recordatorio): el operador elige el tono.
-    if (resumen.mesesAdeudados.length >= umbralMora) {
+    //
+    // El umbral cuenta PERÍODOS YA CERRADOS, no la cuota del mes en curso: el
+    // aviso habla de "no interrumpir el servicio de monitoreo" y una cuota que
+    // venció hace días no justifica esa amenaza. `mesesAdeudados` ya viene
+    // deduplicado por período (ver `resumenDeudaCuentas`), así que tres cuentas
+    // que deben el MISMO mes cuentan como un mes, no como tres.
+    const periodosVencidos = resumen.mesesAdeudados.filter(
+      (m) => !(m.mes === ref.mes && m.anio === ref.anio),
+    ).length;
+    if (periodosVencidos >= umbralMora) {
       opciones.push({
         motivo: "MORA_SUSPENSION",
         label: ETIQUETA_MOTIVO.MORA_SUSPENSION,
@@ -146,10 +194,10 @@ export function motivosDeCobranza(
   }
 
   // Vencimiento próximo: solo mientras el período corriente NO haya vencido todavía
-  // (pasado el día de vto, ese período ya cae en RECORDATORIO_PAGO).
-  const ahora = new Date();
+  // (pasado el día de vto, ese período ya cae en RECORDATORIO_PAGO). Una cuota
+  // bonificada de $0 no se avisa: no hay nada que vencer.
   const corriente = pagos.find(
-    (p) => p.estado === "PENDIENTE" && p.mes === ahora.getMonth() + 1 && p.anio === ahora.getFullYear(),
+    (p) => p.estado === "PENDIENTE" && p.importe > 0 && p.mes === ref.mes && p.anio === ref.anio,
   );
   if (corriente && ahora.getDate() <= siteConfig.fiscal.diaVtoPago) {
     opciones.push({

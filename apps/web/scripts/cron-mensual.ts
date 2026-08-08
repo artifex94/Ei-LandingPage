@@ -24,15 +24,20 @@ async function main() {
   console.log(`   Overrides limpiados:  ${r.overridesLimpiados}`);
   console.log(`   Pagos creados:        ${r.pagosCreados}`);
   console.log(`   Pagos vencidos:       ${r.marcadosVencidos}`);
+  console.log(`   Con deuda vencida:    ${r.candidatosNotificacion}`);
   console.log(`   Notificados:          ${r.notificados}`);
   console.log(`   Ya avisados (skip):   ${r.yaAvisados}`);
   console.log(`   Sin teléfono:         ${r.sinTelefono}`);
+  console.log(`   Sin deuda vencida:    ${r.sinDeudaVencida}`);
   console.log(`   Errores de envío:     ${r.erroresEnvio}`);
+  console.log(`   Envíos sin confirmar: ${r.enviosSinConfirmar}`);
   console.log(
     `   Cola suspensión:      ${r.candidatosSuspensionCreados} nuevos, ` +
       `${r.candidatosSuspensionActualizados} actualizados, ${r.candidatosSuspensionCerradosPago} cerrados por pago`,
   );
-  console.log(`   Borradores factura:   ${r.facturasBorradores} (omitidos ${r.facturasOmitidas})`);
+  console.log(
+    `   Borradores factura:   ${r.facturasBorradores} (omitidos ${r.facturasOmitidas}, con error ${r.facturasErrores})`,
+  );
   console.log(`${"─".repeat(50)}\n`);
 
   await prisma.$disconnect();
