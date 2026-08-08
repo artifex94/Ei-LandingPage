@@ -27,6 +27,7 @@ import { accionAdmin } from "@/lib/auth/guard";
 import { registrarAuditLoteTx, registrarAuditTx, type AuditParams } from "@/lib/audit";
 import { UUID_RE } from "@/lib/constants/validation";
 import { cuentasNoImportadas, proponerCuentasFaltantes } from "@/lib/padron/faltantes";
+import { normalizarNombre } from "@/lib/padron/normalizar";
 import { cargarContextoPadron, cargarPerfilesDelPadron, PLATAFORMA } from "@/lib/padron/repositorio";
 import { cargarSaneamientoCostos } from "@/lib/padron/saneamiento";
 import { validarPlanilla } from "@/lib/padron/subida";
@@ -282,6 +283,15 @@ export const alinearCostoMensual = accionAdmin(
  *
  * Es de a UNO y opt-in a propósito: renombrar un cliente cambia cómo aparece en
  * su portal, en sus facturas y en cada pantalla del sistema. No es un lote.
+ *
+ * NO DEJA DOS CLIENTES CON EL MISMO NOMBRE, y es la mitad que sostiene todo lo
+ * anterior. `Perfil.nombre` no es único en la base, así que nada impide
+ * escribirlo — pero el matcheo indexa a los titulares por `normalizarNombre`, y
+ * con dos en la misma clave la señal `nombre_exacto` DEJA de resolver
+ * (`matcheo.ts`: `exactos.length > 1` baja a MEDIA con `intencionado: null`).
+ * Renombrar hacia una colisión conseguiría exactamente lo contrario de lo que
+ * promete: en vez de un contacto que se cierra solo, dos que piden decisión a
+ * mano todos los meses.
  */
 export const renombrarTitular = accionAdmin(
   async (ctx, _prev: EstadoAccionPadron | null, formData: FormData): Promise<EstadoAccionPadron> => {
@@ -304,6 +314,29 @@ export const renombrarTitular = accionAdmin(
     // de Treinta a alguien que no es cliente.
     if (perfil.rol !== "CLIENTE") return { error: `«${perfil.nombre}» no es un cliente: no se renombra desde acá.` };
     if (perfil.nombre === nombre) return { error: "El titular ya se llama así." };
+
+    // La colisión se busca por nombre NORMALIZADO y no por igualdad de cadena:
+    // el matcheo indexa por `normalizarNombre`, así que "Andres Lozano" y
+    // "Lozano Andres" caen en la misma clave y se estorban igual que dos copias
+    // literales. Se leen todos los clientes porque son ~100 filas de dos
+    // columnas y el índice de la base no sabe normalizar.
+    const normalizado = normalizarNombre(nombre);
+    if (normalizado) {
+      const clientes = await prisma.perfil.findMany({
+        where: { rol: "CLIENTE", id: { not: perfilId } },
+        select: { nombre: true },
+      });
+      const choca = clientes.find((c) => normalizarNombre(c.nombre) === normalizado);
+      if (choca) {
+        return {
+          error:
+            `«${choca.nombre}» ya es otro cliente del portal y «${nombre}» significa lo mismo. ` +
+            "Con dos titulares que se llaman igual, el mes que viene el matcheo no puede distinguirlos " +
+            "y los DOS vuelven a pedir decisión a mano — justo lo contrario de lo que este renombre busca. " +
+            "Si son el mismo cliente, pasá las cuentas de uno al otro; si no, ponele un nombre que los distinga.",
+        };
+      }
+    }
 
     await prisma.$transaction(async (tx) => {
       await tx.perfil.update({ where: { id: perfilId }, data: { nombre } });
