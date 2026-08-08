@@ -6,7 +6,15 @@
  *   - fetchModulosDesktop → módulos del Desktop con disponibilidad (DesktopModules)
  */
 
-import { readConfig, getSessionCookie, withTimeout, restGet, s, num } from "./core";
+import {
+  readConfig,
+  getSessionCookie,
+  withTimeout,
+  restGetTodo,
+  s,
+  num,
+  type RespuestaSoftguard,
+} from "./core";
 
 interface RawDesktopModule {
   udm_idKey: number | string; udm_modulo: string;
@@ -35,14 +43,23 @@ export async function pingWebApi(): Promise<{ ok: boolean; status: number }> {
   } finally { done(); }
 }
 
-/** Módulos del Desktop de la suite web y su disponibilidad para el usuario actual. */
-export async function fetchModulosDesktop(): Promise<ModuloSuite[]> {
+/**
+ * Módulos del Desktop de la suite web y su disponibilidad para el usuario actual.
+ *
+ * Esta lista es un chequeo de permisos: un módulo que falta se lee como "el
+ * usuario web no lo tiene". Si la lista viene cortada, esa lectura es falsa,
+ * así que `completo` viaja hasta el panel de diagnóstico.
+ */
+export async function fetchModulosDesktop(tamanioPagina = 100): Promise<RespuestaSoftguard<ModuloSuite[]>> {
   const c = readConfig();
-  const res = await restGet<RawDesktopModule>(c, "/Rest/Search/DesktopModules", { page: 1, start: 0, limit: 100 });
-  return res.rows.map((r) => ({
+  const lista = await restGetTodo<RawDesktopModule>(
+    c, "/Rest/Search/DesktopModules", {}, { tamanioPagina },
+  );
+  const datos = lista.rows.map((r) => ({
     id:         num(r.udm_idKey) ?? 0,
     nombre:     s(r.udm_modulo),
     disponible: s(r.udm_disponible) === "1",
     key:        s(r.udm_key_reference),
   }));
+  return { datos, total: lista.total, completo: lista.completo };
 }

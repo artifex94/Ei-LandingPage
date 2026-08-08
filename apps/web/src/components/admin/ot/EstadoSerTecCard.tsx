@@ -21,10 +21,12 @@ export async function EstadoSerTecCard({ numero }: { numero: number }) {
 
   let orden: WebOrdenServicio | null = null;
   let sinConexion = false;
+  let listaIncompleta = false;
   let vencida = false;
   try {
-    const ordenes = await fetchOrdenesServicio({ limit: 1000 });
-    orden = ordenes.find((o) => o.numero === numero) ?? null;
+    const lista = await fetchOrdenesServicio({ tamanioPagina: 1000 });
+    orden = lista.datos.find((o) => o.numero === numero) ?? null;
+    listaIncompleta = !lista.completo;
     const ahora = new Date();
     vencida = Boolean(orden?.activa && orden.vencimiento && orden.vencimiento < ahora);
   } catch {
@@ -43,7 +45,17 @@ export async function EstadoSerTecCard({ numero }: { numero: number }) {
         </p>
       )}
 
-      {!sinConexion && !orden && (
+      {/* "No aparece" solo se puede afirmar sobre una lista ENTERA: si la
+          central entregó menos órdenes de las que declara, la #N pudo quedar
+          afuera del corte y decir que no existe sería inventar. */}
+      {!sinConexion && !orden && listaIncompleta && (
+        <p className="text-sm text-amber-400/90">
+          La central devolvió su listado de órdenes incompleto — no se puede confirmar el estado
+          de la orden #{numero}. Consultala en el módulo Servicio Técnico de la suite.
+        </p>
+      )}
+
+      {!sinConexion && !orden && !listaIncompleta && (
         <p className="text-sm text-slate-500">
           La orden #{numero} no aparece entre las visibles de la central.
         </p>

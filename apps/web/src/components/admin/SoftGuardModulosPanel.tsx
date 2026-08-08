@@ -78,11 +78,20 @@ export function SoftGuardModulosPanel() {
                 className="flex items-center gap-3 rounded-md border border-slate-700/60 bg-slate-900/50 px-3 py-2 text-xs"
               >
                 <span
-                  className={`w-2 h-2 rounded-full shrink-0 ${s.ok ? "bg-emerald-400" : "bg-red-500 animate-led-crit"}`}
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    !s.ok ? "bg-red-500 animate-led-crit" : s.incompleta ? "bg-amber-400" : "bg-emerald-400"
+                  }`}
                   aria-hidden="true"
                 />
                 <span className="text-slate-300 font-medium flex-1 min-w-0 truncate">{s.nombre}</span>
-                <span className={`truncate max-w-[45%] ${s.ok ? "text-slate-500" : "text-red-400"}`}>
+                {/* Una lista cortada no es un fallo de conexión, pero tampoco
+                    una respuesta sana: ámbar, con el detalle a la vista. */}
+                <span
+                  className={`truncate max-w-[45%] ${
+                    !s.ok ? "text-red-400" : s.incompleta ? "text-amber-400" : "text-slate-500"
+                  }`}
+                  title={s.ok ? s.detalle : s.error}
+                >
                   {s.ok ? s.detalle : s.error}
                 </span>
                 <span className="font-mono text-slate-600 tabular-nums shrink-0">{s.ms} ms</span>

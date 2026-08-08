@@ -29,7 +29,7 @@ describe("adaptador monitoreo", () => {
   it("fetchCodigosAlarma arma el catálogo con códigos recortados y prioridad numérica", async () => {
     mockSoftguardFetch({ "/rest/search/codigosalarmas": () => restList(FILAS_CODIGOS) });
 
-    const cat = await fetchCodigosAlarma();
+    const { datos: cat } = await fetchCodigosAlarma();
 
     // "COF " viene con padding del lado de SoftGuard → la clave queda limpia
     expect(cat.get("COF")).toEqual({ descripcion: "CORTE 220V", prioridad: 1, tipo: 2 });
@@ -39,7 +39,7 @@ describe("adaptador monitoreo", () => {
   it("fetchEventosHistoricoMM normaliza la fila real del ReporteHistoricoMM", async () => {
     mockSoftguardFetch({ "/Rest/Search/ReporteHistoricoMM": () => restList([FILA_HISTORICO_MM]) });
 
-    const [ev] = await fetchEventosHistoricoMM(10);
+    const { datos: [ev] } = await fetchEventosHistoricoMM(10);
 
     expect(ev.id_evento).toBe("481223");
     expect(ev.iid_cuenta).toBe(175);
@@ -64,7 +64,7 @@ describe("adaptador monitoreo", () => {
         restList([{ ...FILA_HISTORICO_MM, zon_cdescripcion: "", rec_czona: "303" }]),
     });
 
-    const [ev] = await fetchEventosHistoricoMM(10);
+    const { datos: [ev] } = await fetchEventosHistoricoMM(10);
     expect(ev.zona).toBe("303");
   });
 
@@ -72,7 +72,7 @@ describe("adaptador monitoreo", () => {
     mockSoftguardFetch({ "/Rest/search/EventosPendientes": () => restList([FILA_EVENTO_PENDIENTE]) });
     const catalogo = new Map([["COF", { descripcion: "CORTE 220V", prioridad: 1, tipo: 2 }]]);
 
-    const [ev] = await fetchEventosPendientes(catalogo, 200);
+    const { datos: [ev] } = await fetchEventosPendientes(catalogo, 200);
 
     expect(ev.softguard_ref).toBe("ESI-0175");
     expect(ev.codigo).toBe("COF");
@@ -89,8 +89,75 @@ describe("adaptador monitoreo", () => {
   it("fetchEventosPendientes sin catálogo cae al código como descripción", async () => {
     mockSoftguardFetch({ "/Rest/search/EventosPendientes": () => restList([FILA_EVENTO_PENDIENTE]) });
 
-    const [ev] = await fetchEventosPendientes();
+    const { datos: [ev] } = await fetchEventosPendientes();
 
     expect(ev.descripcion).toBe("COF");
+  });
+
+  it("fetchEventosPendientes DRENA la cola entera: pagina hasta juntar el total", async () => {
+    const cola = Array.from({ length: 5 }, (_, i) => ({
+      ...FILA_EVENTO_PENDIENTE,
+      rec_iid: String(900 + i),
+    }));
+    mockSoftguardFetch({
+      "/Rest/search/EventosPendientes": (url) => {
+        const start = Number(url.searchParams.get("start"));
+        const limit = Number(url.searchParams.get("limit"));
+        return restList(cola.slice(start, start + limit), cola.length);
+      },
+    });
+
+    const res = await fetchEventosPendientes(undefined, 2);
+
+    expect(res.completo).toBe(true);
+    expect(res.datos.map((e) => e.id_evento)).toEqual(["900", "901", "902", "903", "904"]);
+  });
+
+  it("fetchEventosPendientes marca la cola INCOMPLETA cuando la central entrega menos alarmas de las que declara", async () => {
+    // El caso más grave del ACL: alarmas sin atender que el portal no vio.
+    // Tiene que salir con completo:false, nunca como una cola vacía y sana.
+    mockSoftguardFetch({
+      "/Rest/search/EventosPendientes": () => restList([FILA_EVENTO_PENDIENTE], 37),
+    });
+
+    const res = await fetchEventosPendientes();
+
+    expect(res.completo).toBe(false);
+    expect(res.total).toBe(37);
+    expect(res.datos).toHaveLength(1);
+  });
+
+  it("fetchEventosHistoricoMM es 'los últimos N': un histórico enorme NO lo vuelve incompleto", async () => {
+    // `total` acá es el tamaño del histórico entero de la central. Que sea
+    // mayor que el limit pedido es lo normal, no una lista cortada.
+    mockSoftguardFetch({
+      "/Rest/Search/ReporteHistoricoMM": () => restList([FILA_HISTORICO_MM], 48_000),
+    });
+
+    const res = await fetchEventosHistoricoMM(1);
+
+    expect(res.datos).toHaveLength(1);
+    expect(res.completo).toBe(true);
+    expect(res.total).toBe(48_000);
+  });
+
+  it("fetchEventosHistoricoMM marca incompleto si la central entrega menos de las N pedidas", async () => {
+    mockSoftguardFetch({
+      "/Rest/Search/ReporteHistoricoMM": () => restList([FILA_HISTORICO_MM], 48_000),
+    });
+
+    const res = await fetchEventosHistoricoMM(10);
+
+    expect(res.datos).toHaveLength(1);
+    expect(res.completo).toBe(false);
+  });
+
+  it("fetchCodigosAlarma propaga un catálogo cortado (códigos sin descripción legible)", async () => {
+    mockSoftguardFetch({ "/rest/search/codigosalarmas": () => restList(FILAS_CODIGOS, 400) });
+
+    const res = await fetchCodigosAlarma();
+
+    expect(res.completo).toBe(false);
+    expect(res.datos.size).toBe(2);
   });
 });

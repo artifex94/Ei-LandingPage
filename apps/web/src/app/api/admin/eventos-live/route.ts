@@ -59,6 +59,15 @@ export interface EventosLiveResponse {
   fuente: "live" | "db";
   /** true cuando la API web está configurada pero la conexión falló (sesión caída/red). */
   degradado: boolean;
+  /**
+   * La cola de pendientes de la central vino CORTADA.
+   *
+   * `procesado` se deriva por diferencia: un evento que no está en la cola de
+   * pendientes se muestra como atendido. Con la cola incompleta esa resta
+   * miente hacia el lado peligroso — una alarma SIN ATENDER se pinta como
+   * atendida. El board tiene que avisarlo, no disimularlo.
+   */
+  pendientesIncompletos: boolean;
   at: string;
   eventos: EventoLive[];
 }
@@ -164,10 +173,19 @@ export async function GET(req: NextRequest) {
     // ?relogin=1 → reconexión manual: descartar la sesión cacheada y entrar de cero.
     if (req.nextUrl.searchParams.get("relogin") === "1") invalidateWebApiSession();
     try {
-      const [recientes, pendientes] = await Promise.all([
+      const [historico, colaPendientes] = await Promise.all([
         fetchEventosHistoricoMM(limit),
-        fetchEventosPendientes(undefined, 200),
+        fetchEventosPendientes(),
       ]);
+      const recientes  = historico.datos;
+      const pendientes = colaPendientes.datos;
+      const pendientesIncompletos = !colaPendientes.completo;
+      if (pendientesIncompletos) {
+        console.error(
+          `[eventos-live] cola de pendientes incompleta (${pendientes.length} de ${colaPendientes.total}): ` +
+          `hay eventos sin atender que se van a mostrar como atendidos.`,
+        );
+      }
       const sinAtender = new Set(pendientes.map((e) => e.id_evento));
       // El histórico (ReporteHistoricoMM) solo trae el NÚMERO de zona; la cola de
       // pendientes trae el NOMBRE (zon_cdescripcion). Para los eventos sin atender —
@@ -203,7 +221,9 @@ export async function GET(req: NextRequest) {
             titularMultiCuenta: info?.multiCuenta ?? false,
           };
         });
-      return NextResponse.json({ fuente: "live", degradado: false, at, eventos } satisfies EventosLiveResponse);
+      return NextResponse.json(
+        { fuente: "live", degradado: false, pendientesIncompletos, at, eventos } satisfies EventosLiveResponse,
+      );
     } catch (err) {
       console.error("[eventos-live] API web falló, fallback a DB:", err);
     }
@@ -211,7 +231,15 @@ export async function GET(req: NextRequest) {
 
   const eventos = await eventosDesdeDb(limit);
   // degradado=true solo si la API está configurada y aun así caímos al fallback.
+  // En el fallback DB el estado sale de EventoAlarma, no de restar la cola:
+  // no hay lista de pendientes que pueda venir cortada.
   return NextResponse.json(
-    { fuente: "db", degradado: softguardWebApiConfigured(), at, eventos } satisfies EventosLiveResponse,
+    {
+      fuente: "db",
+      degradado: softguardWebApiConfigured(),
+      pendientesIncompletos: false,
+      at,
+      eventos,
+    } satisfies EventosLiveResponse,
   );
 }

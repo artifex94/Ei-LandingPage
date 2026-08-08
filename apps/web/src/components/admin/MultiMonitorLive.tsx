@@ -70,6 +70,15 @@ export function MultiMonitorLive({ limit = 15 }: { limit?: number }) {
         </p>
       )}
 
+      {/* Cola de pendientes cortada: el estado atendido/pendiente sale de
+          restar esa cola, así que puede haber alarmas sin atender pintadas
+          como atendidas. */}
+      {data?.pendientesIncompletos && (
+        <p role="alert" className="text-[11px] text-amber-400 pt-2 pb-1">
+          Cola de pendientes incompleta — puede haber eventos sin atender mostrados como atendidos.
+        </p>
+      )}
+
       {data && data.eventos.length === 0 && estado !== "caido" && (
         <p className="text-xs text-slate-600 py-4">
           {estado === "vivo" ? "Sin eventos recientes en la central." : "Sin eventos sincronizados."}

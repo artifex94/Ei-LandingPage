@@ -7,6 +7,7 @@
  * del Desktop de la suite):
  *
  *   core.ts      → transporte: config, login OAuth_Token, restGet con retry,
+ *                  restGetTodo (paginación real de las grillas ExtJS) y
  *                  normalización (s/num/fecha/refCuenta). NO importarlo fuera
  *                  del ACL: los consumidores usan los adaptadores.
  *   monitoreo.ts → MultiMonitor Web / Monitoreo Web Remoto (eventos, códigos)
@@ -18,20 +19,26 @@
  *   1. Capturar su tráfico real:  node --env-file=.env.local scripts/sg-capture.mjs "<Módulo>"
  *   2. Sondar el shape con datos: scripts/sg-probe-eventos.mjs como plantilla
  *   3. Crear `api/<modulo>.ts`: tipos Raw* (campos reales) + salida normalizada
- *      + fetchers que usan restGet de core
+ *      + fetchers que usan restGetTodo de core y devuelven `RespuestaSoftguard`
+ *      (los datos + `completo`: una lista cortada NUNCA se devuelve como entera)
  *   4. Exportarlo acá; consumirlo desde endpoints /api/admin/* (autorización)
  *   5. SOLO LECTURA contra SoftGuard hasta decisión explícita del producto
  *
  * Inventario de módulos: ver docs/integracion-softguard.md §"Módulos de la suite".
  */
 
-export { softguardWebApiConfigured, invalidateWebApiSession } from "./core";
+export {
+  softguardWebApiConfigured,
+  invalidateWebApiSession,
+  type RespuestaSoftguard,
+} from "./core";
 export { pingWebApi, fetchModulosDesktop, type ModuloSuite } from "./sistema";
 export {
   fetchCodigosAlarma,
   fetchEventosHistoricoMM,
   fetchEventosPendientes,
   type WebEvento,
+  type CatalogoCodigos,
 } from "./monitoreo";
 export {
   fetchCuentasCount,
@@ -39,7 +46,6 @@ export {
   fetchContactosCuenta,
   type WebCuenta,
   type WebContactoCuenta,
-  type RespuestaCuentasDealer,
 } from "./crm";
 export {
   fetchOrdenesServicio,

@@ -14,11 +14,28 @@ import { UUID_RE } from "@/lib/constants/validation";
 import { softguardWebApiConfigured, fetchContactosCuenta } from "@/lib/softguard/api";
 import { CAMPO_ORDEN_AVISOS } from "@/lib/solicitudes-cambio";
 
-/** Contactos de aviso de la cuenta (de la central). `null` = aún no disponible (sin iid o sin respuesta). */
+/**
+ * Contactos de aviso de la cuenta (de la central).
+ * `null` = aún no disponible (sin iid, sin respuesta o respuesta CORTADA).
+ *
+ * Una lista incompleta se trata como "todavía no disponible" a propósito: esta
+ * pantalla no solo muestra a quién se avisa, deja al cliente REORDENAR esa
+ * lista y pedirnos el cambio. Sobre media lista el cliente propondría un orden
+ * al que le faltan personas, y ese pedido llega al admin como si fuera el
+ * orden completo. Mejor "volvé en un rato" que un pedido mutilado.
+ */
 async function getContactosAviso(iid: number | null) {
   if (!iid || !softguardWebApiConfigured()) return null;
   try {
-    return await fetchContactosCuenta(iid);
+    const lista = await fetchContactosCuenta(iid);
+    if (!lista.completo) {
+      console.warn(
+        `[portal/cuenta] lista de llamados incompleta para iid=${iid} ` +
+        `(${lista.datos.length} de ${lista.total}) — no se muestra para no habilitar un reorden parcial.`,
+      );
+      return null;
+    }
+    return lista.datos;
   } catch {
     return null;
   }

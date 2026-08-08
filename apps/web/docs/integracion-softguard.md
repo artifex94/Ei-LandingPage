@@ -40,7 +40,7 @@ Desktop de la suite); los consumidores importan SIEMPRE de `@/lib/softguard/api`
 
 | Archivo | Módulo de la suite | Expone |
 |---|---|---|
-| `api/core.ts` | — (transporte) | config, login `OAuth_Token`, `restGet` con retry de sesión, normalización (`s`/`num`/`fecha`/`refCuenta`) |
+| `api/core.ts` | — (transporte) | config, login `OAuth_Token`, `restGet` con retry de sesión, `restGetTodo` (paginación real de las grillas ExtJS), normalización (`s`/`num`/`fecha`/`refCuenta`) |
 | `api/monitoreo.ts` | MultiMonitor Web / Monitoreo Web Remoto | `fetchEventosHistoricoMM`, `fetchEventosPendientes`, `fetchCodigosAlarma` |
 | `api/crm.ts` | CRM (SgWebCrm) | `fetchCuentasDealer` (cuentas + estado del panel), `fetchCuentasCount` |
 | `api/sertec.ts` | Servicio Técnico | `fetchOrdenesServicio` (cabecera st + criterio de cierre), `fetchOrdenesServicioCount` |
@@ -60,6 +60,36 @@ SOFTGUARD_API_CLIENT_ID=<GUID del campo oculto ClientId del login>
 esa cookie + header `X-Requested-With: XMLHttpRequest`. La cookie se cachea ~25 min en el
 proceso; ante HTTP de error o respuesta no-JSON, `restGet` invalida y reintenta UNA vez con
 login fresco (auto-recuperación de mantenimientos/microcortes de la central).
+
+**Paginación (`restGetTodo`) y el contrato `completo`:** las grillas responden
+`{success, total, rows}`, donde `total` es cuántas filas HAY y `rows` la página pedida. Una
+lista cortada llega con **HTTP 200 y JSON válido**, así que el retry de `restGet` no la ve.
+`restGetTodo` pide páginas sucesivas (`page`/`start`/`limit`) hasta juntar `total`, con tres
+guardas: tope de **20 páginas** (un `total` corrupto o un endpoint que ignore `start` no puede
+volverse un loop contra la central), corte por **falta de progreso** (página vacía, o página
+que repite filas ya vistas = el endpoint ignora la paginación) y manejo explícito de un
+`total` ausente, negativo o menor que las filas ya traídas (se descarta como objetivo y el
+`total` devuelto se corrige a las filas reales).
+
+Todos los fetchers de lista devuelven `RespuestaSoftguard<T> = { datos, total, completo }`.
+**`completo: false` significa que la lista vino incompleta** y cada llamador tiene que
+decidir qué hacer con eso — nunca tratarla como entera:
+
+| Llamador | Qué hace con `completo: false` |
+|---|---|
+| `syncCuentasWebApi` | no infiere bajas (guarda (a) de `ausencias.ts`) y lo reporta en `listaIncompleta` |
+| `syncEventosWebApi` | `console.error` (alarmas sin importar) + `listaIncompleta` en el resumen del cron |
+| `syncEstadoOTWebApi` | no cierra OTs que no vio; lo reporta en `listaIncompleta` |
+| `/api/admin/eventos-live` | `pendientesIncompletos: true` → el multimonitor avisa que puede haber eventos sin atender pintados como atendidos |
+| `/api/admin/softguard-status` | la sonda queda en ámbar con "LISTA INCOMPLETA" |
+| `/api/admin/contactos-cuenta` | responde `degradado: true` (faltan contactos a quien avisar) |
+| Portal → contactos de aviso | no muestra la lista (evita un reorden parcial pedido por el cliente) |
+| `EstadoSerTecCard` | no afirma "la orden no existe en la central" |
+| Dashboard (KPI urgencias) | usa el `total` que informa la central, no las filas traídas |
+
+Los `*Count` (`fetchCuentasCount`, `fetchOrdenesServicioCount`) siguen con `restGet` y
+`limit: 1` a propósito: solo leen el `total` del encabezado, traer la grilla entera para
+contarla sería martillar la central de gusto.
 
 **Requisitos del usuario web** (si algo devuelve 0 filas, revisar acá): línea de receptora
 asignada, rango de cuentas y los módulos habilitados ("Monitoreo Web Remoto" destrabó la
@@ -110,7 +140,8 @@ Los 26 módulos del Desktop reportan `disponible=1`. Estado de integración en e
 
 1. Capturar su tráfico real: `node --env-file=.env.local scripts/sg-capture.mjs "<Módulo>"`
 2. Sondar el shape con datos reales (`scripts/sg-probe-eventos.mjs` como plantilla)
-3. Crear `api/<modulo>.ts`: tipos `Raw*` (campos reales) + salida normalizada + fetchers via `restGet`
+3. Crear `api/<modulo>.ts`: tipos `Raw*` (campos reales) + salida normalizada + fetchers via `restGetTodo`,
+   que devuelven `RespuestaSoftguard<T>` (`{ datos, total, completo }`)
 4. Exportar en `api/index.ts`; consumir desde endpoints `/api/admin/*` (autorización ADMIN)
 5. **SOLO LECTURA** contra SoftGuard hasta decisión explícita del producto
 
@@ -230,10 +261,10 @@ cuenta reaparece.
 
 La decisión vive pura en `src/lib/softguard/ausencias.ts`, con estas guardas:
 
-1. **Respuesta truncada** → no marca nada y devuelve el motivo. `fetchCuentasDealer` pide una
-   sola página y **no pagina**: si la grilla informa más filas de las que devolvió
-   (`total > rows.length`), la lista vino cortada con HTTP 200 y JSON válido. Es un hecho,
-   no una sospecha, así que aborta sin discusión (`RespuestaCuentasDealer.truncada`).
+1. **Respuesta truncada** → no marca nada y devuelve el motivo. `fetchCuentasDealer` pagina
+   (`restGetTodo`), pero si aun así no pudo juntar lo que la grilla declara (`total`), la
+   lista vino cortada con HTTP 200 y JSON válido. Es un hecho, no una sospecha, así que
+   aborta sin discusión (`completo: false` → `respuestaTruncada`).
 2. **Respuesta sospechosamente chica** → no marca nada y devuelve el motivo. Se exige que la
    central liste al menos el 90 % de las cuentas que **listaba en la corrida anterior**
    (`sg_synced_at` == el máximo del padrón). El denominador es un DELTA entre corridas a

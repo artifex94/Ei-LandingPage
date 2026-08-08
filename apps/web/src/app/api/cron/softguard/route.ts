@@ -57,6 +57,16 @@ export async function POST(req: NextRequest) {
 
   const duracion_ms = Date.now() - t0;
 
+  // Las listas incompletas se loguean aparte y SIEMPRE que aparezcan: son
+  // datos que la central declara tener y el portal no pudo traer (cuentas sin
+  // proyectar, alarmas sin importar, OTs sin cerrar). Van también en el JSON
+  // de la respuesta, que `conRegistroCronRun` guarda en `CronRun.resumen`.
+  const incompletas = [
+    cuentas.listaIncompleta ? "cuentas" : null,
+    eventos.listaIncompleta ? "eventos-pendientes" : null,
+    ots.listaIncompleta ? "ordenes-servicio" : null,
+  ].filter(Boolean);
+
   console.log(
     `[cron/softguard] fuente=webapi ` +
     `cuentas.actualizadas=${cuentas.actualizadas} cuentas.sinMatch=${cuentas.sinMatch} ` +
@@ -65,6 +75,7 @@ export async function POST(req: NextRequest) {
     (cuentas.motivoAbortoAusencias ? `cuentas.ausenciasOmitidas="${cuentas.motivoAbortoAusencias}" ` : "") +
     `eventos.synced=${eventos.synced} eventos.nuevos=${eventos.nuevos} ` +
     `ots.revisadas=${ots.revisadas} ots.completadas=${ots.completadas} ` +
+    (incompletas.length > 0 ? `listasIncompletas="${incompletas.join(",")}" ` : "") +
     `duracion=${duracion_ms}ms`
   );
 

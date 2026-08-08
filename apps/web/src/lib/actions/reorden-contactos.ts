@@ -65,11 +65,17 @@ export async function crearSolicitudReordenContactos(
   if (pendiente) return { error: "Ya tenés un pedido de reordenamiento pendiente para esta cuenta." };
 
   // Orden vigente (autoritativo desde la central) para que el admin compare.
+  // Solo si la lista vino ENTERA: un "orden actual" al que le faltan contactos
+  // no es el orden actual, y el admin lo leería como tal — además de romper la
+  // comparación de más abajo (un pedido idéntico al vigente pasaría por nuevo,
+  // o uno distinto se rechazaría por igual).
   let valorActual: string | null = null;
   if (cuenta.iid_softguard && softguardWebApiConfigured()) {
     try {
       const actuales = await fetchContactosCuenta(cuenta.iid_softguard);
-      if (actuales.length) valorActual = formatOrdenLegible(actuales);
+      if (actuales.completo && actuales.datos.length) {
+        valorActual = formatOrdenLegible(actuales.datos);
+      }
     } catch {
       // best-effort: si la central no responde, el admin igual ve el orden propuesto
     }

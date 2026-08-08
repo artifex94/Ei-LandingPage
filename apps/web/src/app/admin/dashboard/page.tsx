@@ -104,10 +104,22 @@ async function contarEventosUrgentes(): Promise<number> {
   if (softguardWebApiConfigured()) {
     try {
       const pendientes = await Promise.race([
-        fetchEventosPendientes(undefined, 200).catch(() => null),
+        fetchEventosPendientes().catch(() => null),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 4_000)),
       ]);
-      if (pendientes !== null) return pendientes.length;
+      if (pendientes !== null) {
+        // Esto es un CONTADOR, no una lista: si la central entregó menos filas
+        // de las que declara, el número honesto es el que ella informa
+        // (`total`), no las que alcanzamos a traer. Subcontar alarmas sin
+        // atender en la tarjeta de urgencias es peor que sobrar por una.
+        if (!pendientes.completo) {
+          console.warn(
+            `[dashboard] cola de pendientes incompleta (${pendientes.datos.length} de ${pendientes.total}): ` +
+            `se usa el total que informa la central para el KPI de urgencias.`,
+          );
+        }
+        return Math.max(pendientes.datos.length, pendientes.total);
+      }
     } catch {
       // fallback silencioso al conteo local
     }

@@ -28,11 +28,14 @@ const PREFIJO_PADRON = "ESI-";
 /**
  * Cobertura mínima de la respuesta para creerle a una ausencia.
  *
- * `fetchCuentasDealer` hace UN request (`page=1&start=0&limit=1000`) y NO
- * pagina: se queda con `rows`. Si la central corta la lista (paginación,
- * timeout parcial, permisos que se caen a mitad de sesión), la respuesta llega
- * igual con HTTP 200 y JSON válido: un recorrido inverso ingenuo leería eso
- * como "se dieron de baja 80 cuentas de golpe" y ensuciaría el padrón entero.
+ * `fetchCuentasDealer` pagina y avisa cuando no pudo juntar todo lo que la
+ * central declara (`respuestaTruncada`, la guarda (a) de acá abajo). Pero eso
+ * cubre solo lo que la grilla SE DECLARA a sí misma: una respuesta corta con
+ * un `total` que coincide (timeout parcial que devuelve menos y lo informa
+ * como si fuera todo, permisos que se caen a mitad de sesión y recortan la
+ * visibilidad) llega igual con HTTP 200 y JSON válido. Un recorrido inverso
+ * ingenuo leería eso como "se dieron de baja 80 cuentas de golpe" y ensuciaría
+ * el padrón entero. Por eso además de creerle al flag se mide la cobertura.
  *
  * ── Qué mide el denominador (y por qué NO son "todas las vivas") ─────────────
  * Se mide contra las cuentas que la central listó en la ÚLTIMA corrida
@@ -190,9 +193,10 @@ export function decidirAusencias(args: {
   cuentasDelPortal: CuentaParaAusencia[];
   ahora: Date;
   /**
-   * La central informó más filas de las que devolvió (`total > rows.length`).
-   * Es la evidencia DIRECTA de que la respuesta vino cortada — no una
-   * heurística — así que aborta sin discusión.
+   * La central entregó menos cuentas de las que declara tener (lo que el ACL
+   * expone como `completo: false`: la grilla corta, ignora la paginación o la
+   * lista se agota en el tope de páginas). Es la evidencia DIRECTA de que la
+   * respuesta vino cortada — no una heurística — así que aborta sin discusión.
    */
   respuestaTruncada?: boolean;
 }): DecisionAusencias {
@@ -216,8 +220,8 @@ export function decidirAusencias(args: {
       marcar: [],
       limpiar,
       motivoAborto:
-        "respuesta truncada: la central informó más cuentas de las que devolvió — " +
-        "subir el límite o paginar antes de inferir bajas",
+        "respuesta truncada: la central entregó menos cuentas de las que informa tener — " +
+        "no se infieren bajas hasta tener el padrón completo",
     };
   }
 
