@@ -41,9 +41,24 @@ export function esTitularDelPadron(titular: TitularBase): boolean {
   return titular.refs.some(esCuentaDelPadron);
 }
 
-/** ¿La propuesta quedó cerrada por el matcheo (ALTA o MEDIA_CONFIRMADA con elegido)? */
+/**
+ * ¿La propuesta quedó cerrada — hay un titular y no hace falta preguntar nada?
+ *
+ * DECIDIDA entra por la misma puerta que ALTA: si un humano ya dijo que este
+ * contacto ES este titular, el vínculo es MÁS firme que cualquier señal del
+ * matcher, y dejarlo afuera haría que su titular siguiera apareciendo en la
+ * lista de "candidatos a baja" corrida tras corrida.
+ *
+ * Sin decisiones guardadas ninguna propuesta llega en DECIDIDA, así que el
+ * informe da exactamente lo mismo que antes de la Fase 1.
+ */
 export function esVinculoFirme(propuesta: PropuestaVinculo): boolean {
-  return propuesta.elegido !== null && (propuesta.confianza === "ALTA" || propuesta.confianza === "MEDIA_CONFIRMADA");
+  if (propuesta.elegido === null) return false;
+  return (
+    propuesta.confianza === "DECIDIDA" ||
+    propuesta.confianza === "ALTA" ||
+    propuesta.confianza === "MEDIA_CONFIRMADA"
+  );
 }
 
 /** Un titular del portal que ningún vínculo firme reclamó. */

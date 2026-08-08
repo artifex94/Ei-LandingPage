@@ -85,15 +85,25 @@ const LARGO_MINIMO_PREFIJO = 5;
 /** Un acrónimo de 2 letras matchea cualquier cosa; se exige 3. */
 const LARGO_MINIMO_ACRONIMO = 3;
 
-/** Score fijo por señal. `tokens` usa el containment calculado. */
-const SCORE_POR_SENAL: Record<Exclude<SenalMatch, "tokens">, number> = {
+/**
+ * Score fijo por señal. `tokens` usa el containment calculado y
+ * `decision_previa` no la produce este módulo (la agrega `aplicarDecisiones`).
+ */
+const SCORE_POR_SENAL: Record<Exclude<SenalMatch, "tokens" | "decision_previa">, number> = {
   codigo_abonado: 1,
   nombre_exacto: 1,
   acronimo: 0.9,
 };
 
-/** Desempate estable cuando dos señales dan el mismo score. */
+/**
+ * Desempate estable cuando dos señales dan el mismo score.
+ *
+ * `decision_previa` va en -1 —por encima de todo— porque es lo único que ya
+ * miró un humano. Este módulo nunca la genera, pero la lista de candidatos se
+ * vuelve a ordenar con este criterio río abajo.
+ */
 const PRIORIDAD_SENAL: Record<SenalMatch, number> = {
+  decision_previa: -1,
   codigo_abonado: 0,
   nombre_exacto: 1,
   acronimo: 2,
