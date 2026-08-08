@@ -9,17 +9,37 @@
  * SIN `import "server-only"`: lo importa `scripts/auditar-padron.ts` bajo tsx.
  */
 
-/** Por qué se propuso un titular. Ordenadas de más a menos confiable. */
-export type SenalMatch = "codigo_abonado" | "nombre_exacto" | "acronimo" | "tokens";
+/**
+ * Por qué se propuso un titular. Ordenadas de más a menos confiable.
+ *
+ * `decision_previa` NO la produce el matcher: la agrega `aplicarDecisiones`
+ * cuando un contacto nuevo normaliza igual que otro que un humano YA vinculó
+ * ("Perez Juan" después de haber decidido "Juan Perez"). Es una sugerencia para
+ * el humano, no una señal de parecido de nombre contra el padrón.
+ */
+export type SenalMatch = "codigo_abonado" | "nombre_exacto" | "acronimo" | "tokens" | "decision_previa";
 
 /**
  * Qué tan seguro es el vínculo propuesto.
+ * - DECIDIDA: lo resolvió un humano y quedó guardado; gana sobre toda señal.
  * - ALTA: se puede aplicar sin preguntar (código de abonado o nombre idéntico).
  * - MEDIA_CONFIRMADA: parecido fuerte Y la cantidad de cuentas coincide.
  * - MEDIA / BAJA: hay candidatos, decide un humano.
  * - SIN_CANDIDATO: no se parece a nadie del padrón del portal.
  */
-export type ConfianzaMatch = "ALTA" | "MEDIA_CONFIRMADA" | "MEDIA" | "BAJA" | "SIN_CANDIDATO";
+export type ConfianzaMatch = "DECIDIDA" | "ALTA" | "MEDIA_CONFIRMADA" | "MEDIA" | "BAJA" | "SIN_CANDIDATO";
+
+/**
+ * En qué quedó la revisión humana de un contacto externo.
+ *
+ * Es un espejo LITERAL del enum `EstadoVinculoExterno` de Prisma, escrito a
+ * mano para que `src/lib/padron/` no dependa del cliente generado: estos
+ * módulos los carga `scripts/auditar-padron.ts` bajo tsx y tienen que poder
+ * testearse sin base. La sincronización no queda librada a la disciplina: el
+ * script asigna el enum de Prisma a este tipo al leer las filas, así que un
+ * estado nuevo en la base rompe el typecheck hasta que se agregue acá.
+ */
+export type EstadoDecision = "PENDIENTE" | "VINCULADO" | "DESCARTADO" | "SIN_CLIENTE" | "IGNORADO";
 
 /** Un contacto tal como lo factura Treinta, ya agrupado por período. */
 export interface ContactoExterno {
@@ -56,6 +76,34 @@ export interface CandidatoTitular {
    * 1.00 contra cualquier contacto que traiga una palabra parecida.
    */
   evidencia_fragil: boolean;
+}
+
+/**
+ * Lo que una decisión humana YA se llevó, para que el matcher no lo reparta de
+ * nuevo en esta corrida.
+ *
+ * Existe porque el matcher corre ANTES que las decisiones y su asignación
+ * estable (un titular no se ofrece a dos contactos) se calculaba a ciegas: si un
+ * humano descartaba el contacto que había ganado un titular, el titular quedaba
+ * igual de bloqueado para el contacto que sí correspondía, corrida tras corrida.
+ * Con estas dos listas el matcher reparte sabiendo qué está tomado y qué se
+ * liberó, sin que el módulo de matcheo tenga que saber qué es una decisión.
+ */
+export interface ReservasPrevias {
+  /**
+   * `perfil_id` que una decisión VINCULADO ya reclamó. Frena la CONFIRMACIÓN
+   * AUTOMÁTICA de otro contacto sobre ese titular (MEDIA_CONFIRMADA), que se
+   * apoya justamente en que "nadie más lo reclama" — y una decisión humana es
+   * el reclamo más fuerte que hay. No frena las señales duras: un código de
+   * abonado o un nombre idéntico son evidencia sobre ESE contacto y no dejan de
+   * serlo porque otro contacto haya sido decidido.
+   */
+  titulares: ReadonlySet<string>;
+  /**
+   * `ContactoExterno.contacto` con decisión firme: no compite por ningún
+   * titular. Su vínculo lo pone la decisión, no el parecido de nombre.
+   */
+  contactos: ReadonlySet<string>;
 }
 
 /** La propuesta completa para un contacto de Treinta. */
