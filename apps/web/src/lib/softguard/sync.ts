@@ -96,13 +96,14 @@ export async function syncCuentasWebApi(): Promise<ResultadoSyncCuentas> {
     return { ...vacio, errors: 0, configured: false };
   }
 
-  let cuentas;
+  let respuesta;
   try {
-    cuentas = await fetchCuentasDealer();
+    respuesta = await fetchCuentasDealer();
   } catch (err) {
     console.error("[syncCuentasWebApi] Error API web:", err);
     return { ...vacio, errors: 1, configured: true };
   }
+  const cuentas = respuesta.cuentas;
 
   // Estado previo del portal: para derivar el inicio del fallo de AC (la
   // central solo da el booleano actual), para tener el id de cada cuenta y
@@ -187,6 +188,12 @@ export async function syncCuentasWebApi(): Promise<ResultadoSyncCuentas> {
   // NO cambia `Cuenta.estado`: esto es una SEÑAL, no una decisión. Dar de baja
   // es siempre decisión humana; un timeout de la API no puede suspender a nadie.
   //
+  // Tampoco marca por un solo hueco: `decidirAusencias` exige que la cuenta
+  // haya faltado también en la corrida anterior y hace más de
+  // HORAS_CORROBORACION. La corroboración sale de `sg_synced_at` (la última
+  // corrida en la que la central sí la listó), que es lo que el loop de arriba
+  // acaba de estampar — por eso `previas` se lee ANTES de tocar nada.
+  //
   // Nunca aborta el sync: si algo falla acá, la proyección sg_* ya quedó
   // guardada y esto se reintenta en la próxima corrida.
   let ausentesNuevas = 0;
@@ -196,6 +203,9 @@ export async function syncCuentasWebApi(): Promise<ResultadoSyncCuentas> {
   try {
     const decision = decidirAusencias({
       refsEnRespuesta: new Set(cuentas.map((c) => c.softguard_ref)),
+      // Hecho duro: la grilla informó más filas de las que devolvió. Con la
+      // lista cortada, el silencio de una cuenta no significa nada.
+      respuestaTruncada: respuesta.truncada,
       // Una cuenta ya dada de baja no necesita que le avisen que no está.
       cuentasDelPortal: previas
         .filter((c) => c.estado !== "BAJA_DEFINITIVA")
@@ -219,30 +229,40 @@ export async function syncCuentasWebApi(): Promise<ResultadoSyncCuentas> {
     for (const ref of decision.marcar) {
       const prev = prevPorRef.get(ref);
       if (!prev) continue;
-      await prisma.cuenta.update({
-        where: { id: prev.id },
-        data:  { sg_ausente_desde: ahora },
-      });
-      ausentesNuevas++;
 
+      // Marca + auditoría ATÓMICAS (mismo criterio que cierre-mensual.ts):
+      // nunca queda la cuenta marcada sin su registro de auditoría. Si se
+      // rompieran en dos, un fallo entre ambas dejaría `sg_ausente_desde`
+      // puesto y sin AuditLog, y ese log ya no se escribe nunca — la cuenta no
+      // vuelve a entrar en `marcar` porque exige `sg_ausente_desde === null`.
+      // Se perdería el rastro justo en la cuenta donde algo salió mal.
+      //
       // Rastreable a propósito: esta marca es el insumo de una eventual baja,
       // y quien la revise tiene que poder ver de qué corrida salió. Sin
       // `state_transition`: el estado de la cuenta no cambió.
-      await prisma.auditLog.create({
-        data: {
-          admin_id:     "system",
-          admin_nombre: "Cron sync SoftGuard",
-          accion:       "SG_CUENTA_AUSENTE_EN_CENTRAL",
-          entidad:      "cuenta",
-          entidad_id:   prev.id,
-          detalle: JSON.stringify({
-            softguard_ref:      ref,
-            descripcion:        prev.descripcion,
-            ultimo_sync:        prev.sg_synced_at,
-            cuentas_en_respuesta: cuentas.length,
-          }),
-        },
+      await prisma.$transaction(async (tx) => {
+        await tx.cuenta.update({
+          where: { id: prev.id },
+          data:  { sg_ausente_desde: ahora },
+        });
+
+        await tx.auditLog.create({
+          data: {
+            admin_id:     "system",
+            admin_nombre: "Cron sync SoftGuard",
+            accion:       "SG_CUENTA_AUSENTE_EN_CENTRAL",
+            entidad:      "cuenta",
+            entidad_id:   prev.id,
+            detalle: JSON.stringify({
+              softguard_ref:      ref,
+              descripcion:        prev.descripcion,
+              ultimo_sync:        prev.sg_synced_at,
+              cuentas_en_respuesta: cuentas.length,
+            }),
+          },
+        });
       });
+      ausentesNuevas++;
     }
 
     if (motivoAbortoAusencias) {

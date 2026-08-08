@@ -228,20 +228,39 @@ SoftGuard ya no liste una cuenta es la señal más fuerte de que está de baja. 
 no booleano porque lo que importa es la antigüedad ("hace 47 días"), y se limpia apenas la
 cuenta reaparece.
 
-La decisión vive pura en `src/lib/softguard/ausencias.ts`, con tres guardas:
+La decisión vive pura en `src/lib/softguard/ausencias.ts`, con estas guardas:
 
-1. **Respuesta sospechosamente chica** → no marca nada y devuelve el motivo. `fetchCuentasDealer`
-   pide una sola página y **no pagina**: una lista recortada llega con HTTP 200 y se leería
-   como una tanda de bajas. Se exige que la central liste al menos el 90 % de las cuentas
-   que el portal cree vivas (las ya marcadas ausentes no cuentan en el denominador).
-2. **Solo refs del padrón** (`ESI-*`) **y ya sincronizadas alguna vez**. Una cuenta `MAN-*`,
+1. **Respuesta truncada** → no marca nada y devuelve el motivo. `fetchCuentasDealer` pide una
+   sola página y **no pagina**: si la grilla informa más filas de las que devolvió
+   (`total > rows.length`), la lista vino cortada con HTTP 200 y JSON válido. Es un hecho,
+   no una sospecha, así que aborta sin discusión (`RespuestaCuentasDealer.truncada`).
+2. **Respuesta sospechosamente chica** → no marca nada y devuelve el motivo. Se exige que la
+   central liste al menos el 90 % de las cuentas que **listaba en la corrida anterior**
+   (`sg_synced_at` == el máximo del padrón). El denominador es un DELTA entre corridas a
+   propósito: medirlo contra "todas las cuentas vivas" se autobloquea para siempre apenas el
+   backlog inicial supera el 10 % (nunca marca → el denominador nunca baja → mismo
+   porcentaje en la corrida siguiente).
+3. **Ausencia corroborada** (histéresis). No alcanza con faltar una vez: la cuenta tiene que
+   haber faltado también en la corrida anterior **y** hace más de `HORAS_CORROBORACION`
+   (24 h). Un hueco transitorio de la central (timeout parcial, la cuenta editándose en el
+   CRM) no llega a escribir marca ni auditoría.
+4. **Comparación tolerante de refs.** Una fila con `cue_clinea` en blanco produce `"0175"` en
+   vez de `"ESI-0175"`, y un número sin padding produce `"ESI-175"`: se cuentan como
+   presentes igual (misma línea sin ceros a la izquierda, o fila sin línea con ese número).
+   Otras líneas de la central (`_SG-0175`) **no** tapan una ausencia real.
+5. **Solo refs del padrón** (`ESI-*`) **y ya sincronizadas alguna vez**. Una cuenta `MAN-*`,
    `TST-*`, `DEMO-*` o `SG-*` nunca estuvo en SoftGuard: no puede "desaparecer".
-3. **Nunca cambia `Cuenta.estado`.** Es una señal para que un humano decida, no una baja.
+6. **Nunca cambia `Cuenta.estado`.** Es una señal para que un humano decida, no una baja.
 
-Marcar una cuenta como ausente deja `AuditLog` (`SG_CUENTA_AUSENTE_EN_CENTRAL`,
-`admin_id: "system"`). Los contadores `ausentesNuevas` / `reaparecidas` y el motivo de
-aborto salen en el log del cron y en el resumen de `CronRun`; el listado se ve en
-`/admin/sync-softguard`.
+Marcar una cuenta como ausente escribe la marca y su `AuditLog`
+(`SG_CUENTA_AUSENTE_EN_CENTRAL`, `admin_id: "system"`) en una misma `$transaction`: la
+cuenta nunca queda marcada sin el registro que explica de qué corrida salió.
+
+Los contadores `ausentesNuevas` / `reaparecidas` y el motivo de aborto salen en el log del
+cron y en el resumen de `CronRun`. En `/admin/sync-softguard` la sección "Cuentas que la
+central dejó de listar" se renderiza **siempre**: si la última corrida abortó, muestra el
+motivo (leído del resumen con `motivoAbortoAusenciasDeResumen`) para que "apagado" y
+"funcionando sin ausencias" no se vean igual.
 
 ---
 

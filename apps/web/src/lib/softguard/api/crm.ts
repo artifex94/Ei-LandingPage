@@ -53,6 +53,18 @@ export async function fetchCuentasCount(): Promise<number> {
   return res.total;
 }
 
+export interface RespuestaCuentasDealer {
+  cuentas: WebCuenta[];
+  /**
+   * La grilla informó más filas de las que devolvió: la lista vino CORTADA.
+   * Es el único dato duro sobre la integridad de la respuesta, por eso viaja
+   * en el resultado en vez de morir en un console.warn.
+   */
+  truncada: boolean;
+  /** Total que informa la grilla ExtJS (lo que la central dice tener). */
+  total: number;
+}
+
 /**
  * Cuentas visibles con su estado de comunicación (grilla principal del CRM).
  * Fuente: GET /Rest/Search/CuentaByDealer — reemplaza al syncCuentas por SQL
@@ -60,20 +72,25 @@ export async function fetchCuentasCount(): Promise<number> {
  *
  * ⚠ NO PAGINA: pide una sola página de `limit` filas. Si la central tiene más,
  * la respuesta llega TRUNCADA con HTTP 200 y JSON válido — o sea, parcial sin
- * error. Por eso el recorrido inverso del sync (src/lib/softguard/ausencias.ts)
- * no le cree a una respuesta corta: una lista recortada se leería como una
- * tanda de bajas. Acá solo dejamos el rastro en el log.
+ * error. `truncada` propaga ese hecho al llamador: el recorrido inverso del
+ * sync (src/lib/softguard/ausencias.ts) NO puede inferir bajas del silencio de
+ * una lista que ya se sabe incompleta, y su guarda de porcentaje es una
+ * heurística indirecta que puede no llegar a saltar (una página que corta 15
+ * cuentas de 184 pasa por encima del umbral). El flag es el hecho; la guarda,
+ * la sospecha.
  */
-export async function fetchCuentasDealer(limit = 1000): Promise<WebCuenta[]> {
+export async function fetchCuentasDealer(limit = 1000): Promise<RespuestaCuentasDealer> {
   const c = readConfig();
   const res = await restGet<RawCuentaDealer>(c, "/Rest/Search/CuentaByDealer", { page: 1, start: 0, limit });
-  if (res.total > res.rows.length) {
+  const total = Number(res.total ?? 0);
+  const truncada = total > res.rows.length;
+  if (truncada) {
     console.warn(
-      `[fetchCuentasDealer] respuesta truncada: la central informa ${res.total} cuentas ` +
+      `[fetchCuentasDealer] respuesta truncada: la central informa ${total} cuentas ` +
       `y devolvió ${res.rows.length} (limit=${limit}) — subir el límite o paginar.`,
     );
   }
-  return res.rows.map((r) => ({
+  const cuentas = res.rows.map((r) => ({
     softguard_ref:   refCuenta(r.cue_clinea, r.cue_ncuenta),
     titular:         s(r.cue_cnombre),
     situacion:       s(r.Situacion) || null,
@@ -89,6 +106,7 @@ export async function fetchCuentasDealer(limit = 1000): Promise<WebCuenta[]> {
     ultimo_evento:   [s(r.sta_cultimaalarma), s(r.cod_cdescripcion)].filter(Boolean).join(" — ") || null,
     ultimo_evento_at: fecha(r.sta_dfechautimaalarma),
   }));
+  return { cuentas, truncada, total };
 }
 
 // ── Contactos de una cuenta = lista de teléfonos/llamados de la central ───────────

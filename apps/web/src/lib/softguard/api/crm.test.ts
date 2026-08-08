@@ -24,7 +24,7 @@ describe("adaptador crm", () => {
   it("fetchCuentasDealer proyecta la fila real del CRM a WebCuenta", async () => {
     mockSoftguardFetch({ "/Rest/Search/CuentaByDealer": () => restList([FILA_CUENTA_DEALER]) });
 
-    const [cta] = await fetchCuentasDealer();
+    const { cuentas: [cta] } = await fetchCuentasDealer();
 
     expect(cta.softguard_ref).toBe("ESI-0175");
     expect(cta.titular).toBe("CLIENTE DEMO SRL");
@@ -58,7 +58,7 @@ describe("adaptador crm", () => {
         restList([{ cue_ncuenta: "0042", cue_cnombre: "OTRO CLIENTE" }]),
     });
 
-    const [cta] = await fetchCuentasDealer();
+    const { cuentas: [cta] } = await fetchCuentasDealer();
 
     expect(cta.softguard_ref).toBe("0042"); // sin línea → sin guión
     expect(cta.situacion).toBeNull();
@@ -67,6 +67,33 @@ describe("adaptador crm", () => {
     expect(cta.en_fallo_ac).toBe(false);
     expect(cta.ultimo_evento).toBeNull();
     expect(cta.ultimo_tst).toBeNull();
+  });
+
+  it("marca la respuesta como truncada cuando la grilla informa más filas de las que devuelve", async () => {
+    // La grilla capea server-side el limit pedido: 2 filas de 250. La lista
+    // vino cortada, y ese hecho tiene que viajar al recorrido inverso — si no,
+    // las 248 que faltan se leen como bajas.
+    mockSoftguardFetch({
+      "/Rest/Search/CuentaByDealer": () =>
+        restList([{ cue_clinea: "ESI", cue_ncuenta: "0001" }, { cue_clinea: "ESI", cue_ncuenta: "0002" }], 250),
+    });
+
+    const res = await fetchCuentasDealer();
+
+    expect(res.truncada).toBe(true);
+    expect(res.total).toBe(250);
+    expect(res.cuentas).toHaveLength(2);
+  });
+
+  it("no marca truncada cuando la grilla devuelve todo lo que informa", async () => {
+    mockSoftguardFetch({
+      "/Rest/Search/CuentaByDealer": () => restList([{ cue_clinea: "ESI", cue_ncuenta: "0001" }]),
+    });
+
+    const res = await fetchCuentasDealer();
+
+    expect(res.truncada).toBe(false);
+    expect(res.total).toBe(1);
   });
 
   it("fetchCuentasCount devuelve el total que reporta la grilla (chequeo de permisos)", async () => {
