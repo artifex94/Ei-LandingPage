@@ -6,6 +6,7 @@ import {
   refCuenta,
   readConfig,
   restGet,
+  restGetTodo,
   invalidateWebApiSession,
   softguardWebApiConfigured,
 } from "./core";
@@ -211,5 +212,197 @@ describe("restGet — sesión y auto-recuperación", () => {
     await expect(restGet(readConfig(), "/Rest/Search/Cosa")).rejects.toThrow(
       /login sin redirect/,
     );
+  });
+});
+
+// ── restGetTodo: paginación real de las grillas ExtJS ─────────────────────────
+
+describe("restGetTodo — paginación y guardas", () => {
+  beforeEach(() => {
+    stubSoftguardEnv();
+    invalidateWebApiSession();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    invalidateWebApiSession();
+  });
+
+  /** Filas sintéticas distinguibles entre sí ({id:0}, {id:1}, …). */
+  const filas = (n: number, desde = 0) =>
+    Array.from({ length: n }, (_, i) => ({ id: desde + i }));
+
+  /** Grilla que se porta bien: respeta `start`/`limit` y declara el total real. */
+  const grillaBienPortada = (todas: { id: number }[]) => (url: URL) => {
+    const start = Number(url.searchParams.get("start"));
+    const limit = Number(url.searchParams.get("limit"));
+    return restList(todas.slice(start, start + limit), todas.length);
+  };
+
+  const urlsDeDatos = (fetchMock: { mock: { calls: unknown[][] } }) =>
+    fetchMock.mock.calls
+      .map(([u]) => new URL(String(u)))
+      .filter((u) => u.pathname.includes("/Rest/Search/Cosa"));
+
+  it("una sola página: un request y la lista se declara completa", async () => {
+    const { fetchMock } = mockSoftguardFetch({
+      "/Rest/Search/Cosa": grillaBienPortada(filas(3)),
+    });
+
+    const res = await restGetTodo<{ id: number }>(readConfig(), "/Rest/Search/Cosa");
+
+    expect(res.rows).toHaveLength(3);
+    expect(res.total).toBe(3);
+    expect(res.completo).toBe(true);
+    expect(res.paginas).toBe(1);
+    expect(urlsDeDatos(fetchMock)).toHaveLength(1);
+  });
+
+  it("manda page/start/limit como los espera ExtJS y conserva los params del llamador", async () => {
+    const { fetchMock } = mockSoftguardFetch({
+      "/Rest/Search/Cosa": grillaBienPortada(filas(7)),
+    });
+
+    await restGetTodo(readConfig(), "/Rest/Search/Cosa", { sort: "fecha" }, { tamanioPagina: 3 });
+
+    const urls = urlsDeDatos(fetchMock);
+    expect(urls.map((u) => u.searchParams.get("page"))).toEqual(["1", "2", "3"]);
+    expect(urls.map((u) => u.searchParams.get("start"))).toEqual(["0", "3", "6"]);
+    expect(urls.every((u) => u.searchParams.get("limit") === "3")).toBe(true);
+    // los params del adaptador (filtros, orden) viajan en TODAS las páginas
+    expect(urls.every((u) => u.searchParams.get("sort") === "fecha")).toBe(true);
+  });
+
+  it("tres páginas exactas: junta todas las filas en orden y corta al llegar al total", async () => {
+    const { fetchMock } = mockSoftguardFetch({
+      "/Rest/Search/Cosa": grillaBienPortada(filas(9)),
+    });
+
+    const res = await restGetTodo<{ id: number }>(readConfig(), "/Rest/Search/Cosa", {}, {
+      tamanioPagina: 3,
+    });
+
+    expect(res.rows.map((r) => r.id)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(res.total).toBe(9);
+    expect(res.completo).toBe(true);
+    // 3 páginas y NI UNA más: al juntar `total` filas no pide la cuarta vacía.
+    expect(res.paginas).toBe(3);
+    expect(urlsDeDatos(fetchMock)).toHaveLength(3);
+  });
+
+  it("el total supera lo que el endpoint entrega: corta y declara la lista INCOMPLETA", async () => {
+    // La grilla informa 250 filas pero capea server-side en 2 y no avanza con
+    // `start`: es exactamente la respuesta parcial que llega con HTTP 200.
+    mockSoftguardFetch({
+      "/Rest/Search/Cosa": () => restList(filas(2), 250),
+    });
+
+    const res = await restGetTodo<{ id: number }>(readConfig(), "/Rest/Search/Cosa");
+
+    expect(res.rows).toHaveLength(2);
+    expect(res.total).toBe(250);
+    expect(res.completo).toBe(false);
+  });
+
+  it("endpoint que ignora `start` y repite la primera página: se detecta y corta sin duplicar", async () => {
+    const { fetchMock } = mockSoftguardFetch({
+      // Siempre las MISMAS 3 filas, diga lo que diga `start`. Sin detección,
+      // con total=1000 esto pediría páginas hasta agotar el tope.
+      "/Rest/Search/Cosa": () => restList(filas(3), 1000),
+    });
+
+    const res = await restGetTodo<{ id: number }>(readConfig(), "/Rest/Search/Cosa", {}, {
+      tamanioPagina: 3,
+      maxPaginas: 20,
+    });
+
+    // Se corta en la segunda página (la primera sin filas nuevas), sin
+    // acumular duplicados y sin mentir sobre la integridad.
+    expect(res.paginas).toBe(2);
+    expect(urlsDeDatos(fetchMock)).toHaveLength(2);
+    expect(res.rows.map((r) => r.id)).toEqual([0, 1, 2]);
+    expect(res.completo).toBe(false);
+    expect(res.total).toBe(1000);
+  });
+
+  it("total en 0 con filas: se ignora como objetivo y se pagina hasta el fin real de los datos", async () => {
+    // total=0 contradice las filas que la propia respuesta trae: no sirve de
+    // objetivo. El corte lo da la página vacía, y el total se corrige a lo traído.
+    mockSoftguardFetch({
+      "/Rest/Search/Cosa": (url) => {
+        const start = Number(url.searchParams.get("start"));
+        return restList(filas(3).slice(start, start + 3), 0);
+      },
+    });
+
+    const res = await restGetTodo<{ id: number }>(readConfig(), "/Rest/Search/Cosa", {}, {
+      tamanioPagina: 3,
+    });
+
+    expect(res.rows.map((r) => r.id)).toEqual([0, 1, 2]);
+    expect(res.total).toBe(3);
+    expect(res.completo).toBe(true);
+    expect(res.paginas).toBe(2); // la segunda página vacía es la que confirma el final
+  });
+
+  it("total negativo o ausente tampoco se toma por objetivo", async () => {
+    mockSoftguardFetch({
+      "/Rest/Search/Cosa": (url) => {
+        const start = Number(url.searchParams.get("start"));
+        return { success: true, total: -1, rows: filas(2).slice(start, start + 2) };
+      },
+    });
+
+    const res = await restGetTodo<{ id: number }>(readConfig(), "/Rest/Search/Cosa", {}, {
+      tamanioPagina: 2,
+    });
+
+    expect(res.rows).toHaveLength(2);
+    expect(res.total).toBe(2); // corregido a las filas en mano
+    expect(res.completo).toBe(true);
+  });
+
+  it("tope de páginas alcanzado: devuelve lo juntado con completo:false", async () => {
+    const { fetchMock } = mockSoftguardFetch({
+      "/Rest/Search/Cosa": grillaBienPortada(filas(100)),
+    });
+
+    const res = await restGetTodo<{ id: number }>(readConfig(), "/Rest/Search/Cosa", {}, {
+      tamanioPagina: 10,
+      maxPaginas: 3,
+    });
+
+    expect(res.rows).toHaveLength(30);
+    expect(res.total).toBe(100);
+    expect(res.completo).toBe(false);
+    expect(res.paginas).toBe(3);
+    expect(urlsDeDatos(fetchMock)).toHaveLength(3); // el tope se respeta
+  });
+
+  it("una grilla vacía es una lista completa, no un error", async () => {
+    const { fetchMock } = mockSoftguardFetch({
+      "/Rest/Search/Cosa": () => restList([], 0),
+    });
+
+    const res = await restGetTodo(readConfig(), "/Rest/Search/Cosa");
+
+    expect(res.rows).toEqual([]);
+    expect(res.total).toBe(0);
+    expect(res.completo).toBe(true);
+    expect(urlsDeDatos(fetchMock)).toHaveLength(1);
+  });
+
+  it("un fallo que sobrevive al reintento de restGet propaga (no devuelve media lista)", async () => {
+    mockSoftguardFetch({
+      "/Rest/Search/Cosa": (url) => {
+        const start = Number(url.searchParams.get("start"));
+        return start === 0 ? restList(filas(2), 10) : fakeRes({ status: 503 });
+      },
+    });
+
+    await expect(
+      restGetTodo(readConfig(), "/Rest/Search/Cosa", {}, { tamanioPagina: 2 }),
+    ).rejects.toThrow(/HTTP 503/);
   });
 });
