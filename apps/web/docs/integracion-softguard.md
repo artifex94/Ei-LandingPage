@@ -41,7 +41,7 @@ Desktop de la suite); los consumidores importan SIEMPRE de `@/lib/softguard/api`
 | Archivo | Módulo de la suite | Expone |
 |---|---|---|
 | `api/core.ts` | — (transporte) | config, login `OAuth_Token`, `restGet` con retry de sesión, `restGetTodo` (paginación real de las grillas ExtJS), normalización (`s`/`num`/`fecha`/`refCuenta`) |
-| `api/monitoreo.ts` | MultiMonitor Web / Monitoreo Web Remoto | `fetchEventosHistoricoMM`, `fetchEventosPendientes`, `fetchCodigosAlarma` |
+| `api/monitoreo.ts` | MultiMonitor Web / Monitoreo Web Remoto | `fetchEventosHistoricoMM`, `fetchEventosPendientes`, `fetchEventosPendientesCount`, `fetchCodigosAlarma` |
 | `api/crm.ts` | CRM (SgWebCrm) | `fetchCuentasDealer` (cuentas + estado del panel), `fetchCuentasCount` |
 | `api/sertec.ts` | Servicio Técnico | `fetchOrdenesServicio` (cabecera st + criterio de cierre), `fetchOrdenesServicioCount` |
 | `api/sistema.ts` | Desktop | `pingWebApi`, `fetchModulosDesktop` |
@@ -85,11 +85,11 @@ decidir qué hacer con eso — nunca tratarla como entera:
 | `/api/admin/contactos-cuenta` | responde `degradado: true` (faltan contactos a quien avisar) |
 | Portal → contactos de aviso | no muestra la lista (evita un reorden parcial pedido por el cliente) |
 | `EstadoSerTecCard` | no afirma "la orden no existe en la central" |
-| Dashboard (KPI urgencias) | usa el `total` que informa la central, no las filas traídas |
+| Dashboard (KPI urgencias) | no drena la cola: usa `fetchEventosPendientesCount()` (el `total` del encabezado) |
 
-Los `*Count` (`fetchCuentasCount`, `fetchOrdenesServicioCount`) siguen con `restGet` y
-`limit: 1` a propósito: solo leen el `total` del encabezado, traer la grilla entera para
-contarla sería martillar la central de gusto.
+Los `*Count` (`fetchCuentasCount`, `fetchOrdenesServicioCount`, `fetchEventosPendientesCount`)
+siguen con `restGet` y `limit: 1` a propósito: solo leen el `total` del encabezado, y traer
+la grilla entera para contarla sería martillar la central de gusto.
 
 **Requisitos del usuario web** (si algo devuelve 0 filas, revisar acá): línea de receptora
 asignada, rango de cuentas y los módulos habilitados ("Monitoreo Web Remoto" destrabó la

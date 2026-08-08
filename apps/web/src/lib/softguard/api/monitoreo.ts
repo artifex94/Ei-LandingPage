@@ -13,6 +13,7 @@
 
 import {
   readConfig,
+  restGet,
   restGetTodo,
   s,
   num,
@@ -153,6 +154,20 @@ export async function fetchEventosHistoricoMM(limit = 50): Promise<RespuestaSoft
     total: lista.total,
     completo: datos.length >= Math.min(pedidas, lista.total),
   };
+}
+
+/**
+ * Cuántas alarmas hay SIN ATENDER en la central, sin traerse la cola.
+ *
+ * Mismo criterio que `fetchCuentasCount`: `restGet` con `limit: 1` porque el
+ * dato sale del encabezado `total`. Para un KPI ("¿hay algo urgente?") drenar
+ * la cola entera serían hasta 20 requests contra la central para devolver un
+ * número que ya viene en la primera respuesta.
+ */
+export async function fetchEventosPendientesCount(): Promise<number> {
+  const c = readConfig();
+  const res = await restGet<unknown>(c, "/Rest/search/EventosPendientes", { page: 1, start: 0, limit: 1 });
+  return res.total;
 }
 
 /**

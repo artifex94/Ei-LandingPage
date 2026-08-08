@@ -37,6 +37,7 @@ export {
   fetchCodigosAlarma,
   fetchEventosHistoricoMM,
   fetchEventosPendientes,
+  fetchEventosPendientesCount,
   type WebEvento,
   type CatalogoCodigos,
 } from "./monitoreo";

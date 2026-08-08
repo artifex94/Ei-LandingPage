@@ -4,6 +4,7 @@ import {
   fetchCodigosAlarma,
   fetchEventosHistoricoMM,
   fetchEventosPendientes,
+  fetchEventosPendientesCount,
 } from "./monitoreo";
 import {
   restList,
@@ -150,6 +151,18 @@ describe("adaptador monitoreo", () => {
 
     expect(res.datos).toHaveLength(1);
     expect(res.completo).toBe(false);
+  });
+
+  it("fetchEventosPendientesCount cuenta sin drenar la cola: un request de una fila", async () => {
+    const { fetchMock } = mockSoftguardFetch({
+      "/Rest/search/EventosPendientes": () => restList([FILA_EVENTO_PENDIENTE], 37),
+    });
+
+    expect(await fetchEventosPendientesCount()).toBe(37);
+
+    const llamadas = fetchMock.mock.calls.filter(([u]) => String(u).includes("EventosPendientes"));
+    expect(llamadas).toHaveLength(1);
+    expect(new URL(String(llamadas[0][0])).searchParams.get("limit")).toBe("1");
   });
 
   it("fetchCodigosAlarma propaga un catálogo cortado (códigos sin descripción legible)", async () => {

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { prisma } from "@/lib/prisma/client";
 import { TutorialContextual } from "@/components/admin/TutorialContextual";
 import { MultiMonitorLive } from "@/components/admin/MultiMonitorLive";
-import { softguardWebApiConfigured, fetchEventosPendientes } from "@/lib/softguard/api";
+import { softguardWebApiConfigured, fetchEventosPendientesCount } from "@/lib/softguard/api";
 import { hayCronConProblema } from "@/lib/cron-salud";
 
 export const metadata: Metadata = { title: "Dashboard" };
@@ -103,23 +103,15 @@ function queryEventosHoy(inicioDia: Date, finDia: Date) {
 async function contarEventosUrgentes(): Promise<number> {
   if (softguardWebApiConfigured()) {
     try {
+      // Esto es un CONTADOR, no una lista: pide el `total` del encabezado en
+      // un solo request en vez de drenar la cola entera para medir su largo
+      // (y así el número nunca queda subcontado por una respuesta cortada —
+      // mostrar de menos en la tarjeta de urgencias es lo peor que puede pasar).
       const pendientes = await Promise.race([
-        fetchEventosPendientes().catch(() => null),
+        fetchEventosPendientesCount().catch(() => null),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 4_000)),
       ]);
-      if (pendientes !== null) {
-        // Esto es un CONTADOR, no una lista: si la central entregó menos filas
-        // de las que declara, el número honesto es el que ella informa
-        // (`total`), no las que alcanzamos a traer. Subcontar alarmas sin
-        // atender en la tarjeta de urgencias es peor que sobrar por una.
-        if (!pendientes.completo) {
-          console.warn(
-            `[dashboard] cola de pendientes incompleta (${pendientes.datos.length} de ${pendientes.total}): ` +
-            `se usa el total que informa la central para el KPI de urgencias.`,
-          );
-        }
-        return Math.max(pendientes.datos.length, pendientes.total);
-      }
+      if (pendientes !== null) return pendientes;
     } catch {
       // fallback silencioso al conteo local
     }
