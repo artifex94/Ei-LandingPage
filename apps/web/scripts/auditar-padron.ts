@@ -89,11 +89,11 @@ import {
   type InformeBrecha,
 } from "@/lib/padron/brecha";
 import {
-  antiguedadPago,
   detalleGrupoBrecha,
   distintivoFuerza,
   NOMBRE_SENAL,
   tituloGrupoBrecha,
+  veredictoSubfacturacion,
 } from "@/lib/padron/presentacion";
 import {
   decididosSinTitular,
@@ -512,9 +512,17 @@ const GLIFO_FUERZA: Record<string, string> = {
   "evidencia-debil": "#  ",
 };
 
-/** "Sí" / "No" / "s/d": el mismo triple canal que la pantalla, en tres caracteres. */
-function marcaSenal(activa: boolean, vale: boolean): string {
-  if (!vale) return "s/d";
+/**
+ * "Sí" / "No" / "s/d": el mismo triple canal que la pantalla, en tres caracteres.
+ *
+ * Las dos condiciones son las mismas que en `estadoDeSenal` de `SeccionBrecha`:
+ * `vale` es del conjunto (la señal aporta algo en esta corrida) y `hayDato` es de
+ * ESTA fila. Sin la segunda, una cuenta de la que la central no dice nada se
+ * imprime "no " —o sea, "está viva y reportando"— apenas otra fila tenga la
+ * proyección fresca.
+ */
+function marcaSenal(activa: boolean, vale: boolean, hayDato = true): string {
+  if (!vale || !hayDato) return "s/d";
   return activa ? "SÍ " : "no ";
 }
 
@@ -535,7 +543,11 @@ function seccionBrechaDetallada(informe: InformeBrecha, periodo: PeriodoAuditori
   console.log("  NO prueba que no se le facture: lo más probable es que haya pagado. Todo lo que sigue");
   console.log("  es el TECHO de la brecha, nunca plata comprobadamente mal cobrada.\n");
 
-  console.log(`  Las ${informe.cuentasPortal} cuentas que cobra el portal, en tres grupos:\n`);
+  // El encabezado y la fila TOTAL salen del MISMO número (`cuentasCobradas`).
+  // Con `cuentasPortal` arriba, la tabla imprimía un header de 184 sobre un
+  // total de 183 en cuanto hubiera una cuenta suspendida de un cliente real: dos
+  // cifras contradictorias a cuatro líneas de distancia.
+  console.log(`  Las ${informe.cuentasCobradas} cuentas que cobra el portal, en tres grupos:\n`);
   console.log(`  ${"GRUPO".padEnd(42)} ${"CLIENTES".padStart(9)} ${"CUENTAS".padStart(8)} ${"POR MES".padStart(14)}`);
   console.log(`  ${linea("─", 78)}`);
   for (const grupo of informe.grupos) {
@@ -547,9 +559,15 @@ function seccionBrechaDetallada(informe: InformeBrecha, periodo: PeriodoAuditori
   console.log(`  ${linea("─", 78)}`);
   console.log(
     `  ${"TOTAL".padEnd(42)} ${"".padStart(9)} ` +
-      `${String(informe.grupos.reduce((a, g) => a + g.cuentas, 0)).padStart(8)} ` +
+      `${String(informe.cuentasCobradas).padStart(8)} ` +
       `${pesos(informe.importeCobrado).padStart(14)}`,
   );
+  if (informe.cuentasPortal !== informe.cuentasCobradas) {
+    console.log(
+      `  (el portal tiene ${informe.cuentasPortal} cuentas vivas: las otras ` +
+        `${informe.cuentasPortal - informe.cuentasCobradas} no están ACTIVA y van en la sección 3-C)`,
+    );
+  }
 
   console.log("");
   for (const grupo of informe.grupos) {
@@ -602,8 +620,8 @@ function seccionBrechaDetallada(informe: InformeBrecha, periodo: PeriodoAuditori
     `  ${c.softguard_ref.padEnd(10)} ${recortar(c.titular, 30)} ${pesos(c.importeMensual).padStart(11)}  ` +
     `${GLIFO_FUERZA[distintivoFuerza(c.fuerza).icono].padEnd(4)} ` +
     `${marcaSenal(c.senales.ausenteEnTreinta, true).padEnd(4)}` +
-    `${marcaSenal(c.senales.softguardInactiva, informe.senalSoftguard.vale).padEnd(4)}` +
-    `${marcaSenal(c.senales.sinPagosRecientes, informe.senalPagos.vale).padEnd(4)}` +
+    `${marcaSenal(c.senales.softguardInactiva, informe.senalSoftguard.vale, c.datos.softguard).padEnd(4)}` +
+    `${marcaSenal(c.senales.sinPagosRecientes, informe.senalPagos.vale, c.datos.pagos).padEnd(4)}` +
     `${distintivoFuerza(c.fuerza).etiqueta}`;
 
   // El detalle por fila sólo se imprime si alguna de las dos señales
@@ -614,9 +632,18 @@ function seccionBrechaDetallada(informe: InformeBrecha, periodo: PeriodoAuditori
 
   for (const candidata of informe.candidatas) {
     console.log(linaCandidata(candidata));
-    console.log(`${" ".repeat(13)}${candidata.descripcion}`);
-    if (hayEvidenciaVariable) {
-      console.log(`${" ".repeat(13)}${candidata.detalleSoftguard} ${antiguedadPago(candidata.mesesSinPagar)}.`);
+    console.log(
+      `${" ".repeat(13)}${candidata.descripcion}` +
+        `${candidata.telefono ? `  ☎ ${candidata.telefono}` : "  (sin teléfono cargado)"}` +
+        `${candidata.cuentasDelTitular > 1 ? `  [${candidata.cuentasDelTitular} cuentas de este cliente]` : ""}`,
+    );
+    // Que la central haya dejado de listar la cuenta se dice SIEMPRE, valga o no
+    // la señal: es el dato que más se parece a una baja y el único que el portal
+    // no puede resolver solo.
+    if (candidata.sgDejoDeListarla) {
+      console.log(`${" ".repeat(13)}${candidata.detalleSoftguard}`);
+    } else if (hayEvidenciaVariable) {
+      console.log(`${" ".repeat(13)}${candidata.detalleSoftguard} ${candidata.detallePagos}`);
     }
   }
 
@@ -626,7 +653,7 @@ function seccionBrechaDetallada(informe: InformeBrecha, periodo: PeriodoAuditori
   );
   console.log(
     `  Techo de la brecha: ${pesos(informe.techoMensual)} por mes en ${informe.candidatas.length} cuenta(s) de ` +
-      `${new Set(informe.candidatas.map((c) => c.perfil_id)).size} cliente(s).`,
+      `${informe.clientesCandidatos} cliente(s).`,
   );
   console.log(
     `  HASTA: cada una de estas puede ser, simplemente, un cliente que pagó ${etiquetaPeriodo(periodo)}.`,
@@ -655,6 +682,10 @@ function seccionSubfacturacion(informe: InformeBrecha) {
       `${pesos(subfacturacion.importeMensual - subfacturacion.importeDelPadron)} (no es plata)`,
   );
   console.log(`  Con el titular facturado en Treinta: ${subfacturacion.conTitularEnTreinta}`);
+  console.log(
+    `  Con Treinta facturando de MÁS      : ${subfacturacion.conTreintaDeMas}   ` +
+      "(las únicas donde hay plata en juego)",
+  );
 
   if (subfacturacion.cuentas.length === 0) {
     console.log("\n  (ninguna: todas las cuentas vivas están ACTIVA y el cierre les emite su cuota)");
@@ -670,7 +701,7 @@ function seccionSubfacturacion(informe: InformeBrecha) {
     console.log(
       `  ${cuenta.softguard_ref.padEnd(10)} ${recortar(cuenta.titular, 30)} ${cuenta.estado.padEnd(18)} ` +
         `${pesos(cuenta.importeMensual).padStart(11)}  ${(cuenta.delPadron ? "real" : "prueba").padEnd(8)} ` +
-        `${cuenta.titularFacturadoEnTreinta ? "le factura → se pierde seguro" : "no figura (el export es de deuda)"}`,
+        `${recortar(veredictoSubfacturacion(cuenta).titulo, 60)}`,
     );
   }
 
@@ -1050,14 +1081,21 @@ function preguntasParaRami(datos: {
         `cierre no les emite cuota (${pesos(subfacturacion.importeDelPadron)} por mes). ¿Siguen sin cobrarse a propósito?`,
     );
   }
-  if (subfacturacion.conTitularEnTreinta > 0) {
+  // La pregunta se dispara con `conTreintaDeMas` y NO con `conTitularEnTreinta`,
+  // y la diferencia es cara: que el titular figure en Treinta prueba que Treinta
+  // le factura AL CLIENTE, nunca que le facture ESA cuenta —la planilla dice
+  // cuántas, jamás cuáles—. Con el contador viejo, un cliente de 9 cuentas al que
+  // Treinta le factura 7 generaba una acción para re-emitirle la cuota de una
+  // cuenta suspendida por deuda sobre una pérdida que no existe.
+  if (subfacturacion.conTreintaDeMas > 0) {
     const refs = subfacturacion.cuentas
-      .filter((c) => c.titularFacturadoEnTreinta)
-      .map((c) => c.softguard_ref)
+      .filter((c) => c.treintaFacturaDeMas > 0)
+      .map((c) => `${c.softguard_ref} (+${c.treintaFacturaDeMas})`)
       .join(", ");
     preguntas.push(
-      `Hay ${subfacturacion.conTitularEnTreinta} cuenta(s) sin cobrar (${refs}) cuyo titular SÍ figura en Treinta: ` +
-        "o se les vuelve a emitir la cuota, o se deja de facturarlas en Treinta.",
+      `Hay ${subfacturacion.conTreintaDeMas} cuenta(s) sin cobrar (${refs}) cuyo titular tiene en Treinta MÁS ` +
+        "cuentas facturadas que las que el portal le cobra: o se les vuelve a emitir la cuota, o se deja de " +
+        "facturar esa cantidad en Treinta.",
     );
   }
 

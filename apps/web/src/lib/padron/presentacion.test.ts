@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  antiguedadPago,
   conSigno,
   cuentas,
   detalleGrupoBrecha,
@@ -19,6 +18,7 @@ import {
   motivoFaltanteDudoso,
   pesos,
   tituloGrupoBrecha,
+  veredictoSubfacturacion,
 } from "./presentacion";
 import type { ClaseBrecha, FuerzaEvidencia } from "./brecha";
 import type { ConfianzaFaltante, MotivoDudoso } from "./faltantes";
@@ -273,11 +273,43 @@ describe("la brecha, dicha en pantalla", () => {
     expect(detalleGrupoBrecha("SIN_RASTRO")).toContain("pagado");
   });
 
-  it("la antigüedad del pago distingue «nunca pagó» de «pagó recién»", () => {
-    expect(antiguedadPago(null)).toContain("Nunca");
-    expect(antiguedadPago(0)).toBe("Pagó este mes");
-    expect(antiguedadPago(1)).toBe("Último pago: el mes pasado");
-    expect(antiguedadPago(4)).toBe("Último pago: hace 4 meses");
+});
+
+describe("veredictoSubfacturacion", () => {
+  it("no afirma que se pierda plata si Treinta no factura más de lo que el portal cobra", () => {
+    // El cliente de 9 cuentas al que Treinta le factura 7 y el portal le cobra
+    // 8: suspender otra no deja ninguna cuota de Treinta sin cobrar.
+    const veredicto = veredictoSubfacturacion({
+      cuentasEnTreinta: 7,
+      cuentasCobradasDelTitular: 8,
+      treintaFacturaDeMas: 0,
+    });
+
+    expect(veredicto.alerta).toBe(false);
+    expect(`${veredicto.titulo} ${veredicto.detalle}`).not.toContain("seguro");
+    expect(veredicto.detalle).toContain("nunca cuáles");
+  });
+
+  it("sólo alerta cuando Treinta factura MÁS cuentas de las que el portal cobra", () => {
+    const veredicto = veredictoSubfacturacion({
+      cuentasEnTreinta: 3,
+      cuentasCobradasDelTitular: 1,
+      treintaFacturaDeMas: 2,
+    });
+
+    expect(veredicto.alerta).toBe(true);
+    expect(veredicto.titulo).toContain("2 cuentas");
+  });
+
+  it("el titular ausente sigue diciendo que la planilla es de deudas", () => {
+    const veredicto = veredictoSubfacturacion({
+      cuentasEnTreinta: 0,
+      cuentasCobradasDelTitular: 1,
+      treintaFacturaDeMas: 0,
+    });
+
+    expect(veredicto.alerta).toBe(false);
+    expect(veredicto.detalle).toContain("deudas");
   });
 });
 

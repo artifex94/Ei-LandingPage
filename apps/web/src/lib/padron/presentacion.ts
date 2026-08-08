@@ -360,13 +360,68 @@ export function detalleGrupoBrecha(clase: ClaseBrecha): string {
   return GRUPO_BRECHA[clase].detalle;
 }
 
-/** "hace 4 meses" / "el mes pasado" / "nunca registró un pago". */
-export function antiguedadPago(meses: number | null): string {
-  if (meses === null) return "Nunca registró un pago en el portal";
-  if (meses <= 0) return "Pagó este mes";
-  if (meses === 1) return "Último pago: el mes pasado";
-  return `Último pago: hace ${meses} meses`;
+/**
+ * Qué se puede afirmar de una cuenta que el portal NO cobra, dado lo que Treinta
+ * le factura a su titular.
+ *
+ * ACÁ NO SE DICE "SE PIERDE SEGURO" SIN CONTAR LAS CUENTAS, y es la corrección
+ * más importante de esta pantalla. Que el titular figure en Treinta prueba que
+ * Treinta le factura AL CLIENTE, nunca que le facture ESA cuenta: la planilla
+ * dice cuántas cuentas tiene, jamás cuáles (ver `armarBrecha`). Un cliente con 9
+ * cuentas al que Treinta le factura 7 puede tener una suspendida y seguir
+ * emitiendo 8 cuotas — no se pierde un peso, y la versión anterior de este texto
+ * empujaba a re-emitirle la cuota a un cliente suspendido por deuda o a sacarle
+ * una factura legítima de Treinta.
+ *
+ * Lo único que prueba una pérdida es la CANTIDAD: cuántas cuentas le factura
+ * Treinta por encima de las que el portal le cobra.
+ */
+export function veredictoSubfacturacion(cuenta: {
+  cuentasEnTreinta: number;
+  cuentasCobradasDelTitular: number;
+  treintaFacturaDeMas: number;
+}): { titulo: string; detalle: string; alerta: boolean } {
+  if (cuenta.treintaFacturaDeMas > 0) {
+    return {
+      alerta: true,
+      titulo: `Treinta le factura ${cuentas(cuenta.treintaFacturaDeMas)} más de las que el portal le cobra`,
+      detalle:
+        `Le factura ${cuentas(cuenta.cuentasEnTreinta)} y el portal le cobra ${cuenta.cuentasCobradasDelTitular}. ` +
+        "Ahí sí hay plata en juego: o se vuelve a cobrar, o se deja de facturar esa cantidad en Treinta.",
+    };
+  }
+
+  if (cuenta.cuentasEnTreinta > 0) {
+    return {
+      alerta: false,
+      titulo: "Treinta le factura al cliente, pero no necesariamente esta cuenta",
+      detalle:
+        `Le factura ${cuentas(cuenta.cuentasEnTreinta)} y el portal ya le cobra ${cuenta.cuentasCobradasDelTitular}: ` +
+        "alcanza para cubrirlas. La planilla dice cuántas cuentas, nunca cuáles, así que de acá no sale que se " +
+        "pierda plata. Confirmalo con el listado de contactos de Treinta.",
+    };
+  }
+
+  return {
+    alerta: false,
+    titulo: "No figura en esta planilla",
+    detalle:
+      "Pero la planilla es de deudas: puede estar facturándose igual. Confirmalo con el listado de contactos " +
+      "de Treinta.",
+  };
 }
+
+/**
+ * La antigüedad del pago NO se rotula acá: la escribe `detalleDePagos`
+ * (`brecha.ts`).
+ *
+ * Es la misma razón por la que `detalleDeSoftguard` tampoco vive en este módulo:
+ * la frase honesta interpola el período de la primera cuota emitida, que es un
+ * dato de esa evaluación y no un rótulo fijo que se pueda tabular. La versión
+ * tabulable que hubo acá —"Nunca registró un pago en el portal"— era cierta y a
+ * la vez engañosa: repetida en 52 filas se lee como 52 clientes que dejaron de
+ * pagar, cuando lo que pasa es que el portal recién empezó a emitir cuotas.
+ */
 
 /** Por qué el sistema propuso a este titular, sin nombres de variable. */
 const SENAL: Record<SenalMatch, string> = {

@@ -7,7 +7,10 @@
  *                         se traen de una vez, igual que en el cierre mensual.
  *   · SoftGuard         — viaja en la misma consulta del padrón
  *                         (`cargarPerfilesDelPadron`), en los campos `sg_*`.
- *   · pagos             — una consulta con `distinct` por cuenta.
+ *   · pagos             — dos consultas con `distinct` por cuenta: el último
+ *                         pago acreditado y la primera cuota emitida. La segunda
+ *                         es la que le pone escala a "nunca pagó" (ver
+ *                         `primerosPeriodosFacturados`).
  *
  * EL IMPORTE POR CUENTA SE CALCULA CON `conceptosDeCuenta`, NO CON
  * `costo_mensual`. Ese campo quedó como override legacy y hoy dice $15.000 en
@@ -95,6 +98,37 @@ export async function ultimosPagosPorCuenta(
   return ultimos;
 }
 
+/**
+ * El período de la PRIMERA cuota que el portal le emitió a cada cuenta, en
+ * cualquier estado.
+ *
+ * Es la escala que le falta a "nunca pagó". `ejecutarCierreMensual` crea un
+ * `Pago` por cuenta ACTIVA y por mes, así que la cuota más vieja de una cuenta
+ * dice desde cuándo el portal le viene cobrando: sin ese dato, el cliente que se
+ * fue hace dos años y el que se dio de alta el mes pasado son la misma fila —
+ * los dos tienen cero pagos acreditados— y la señal 3 los acusa a los dos.
+ *
+ * Sin filtro de estado A PROPÓSITO: la pregunta es desde cuándo se le EMITE, no
+ * desde cuándo paga. Mismo `distinct` que la consulta de arriba, en el orden
+ * inverso, así que tampoco crece con los meses de historial.
+ */
+export async function primerosPeriodosFacturados(
+  cuentaIds: string[],
+): Promise<Map<string, PeriodoAuditoria>> {
+  const primeros = new Map<string, PeriodoAuditoria>();
+  if (cuentaIds.length === 0) return primeros;
+
+  const filas = await prisma.pago.findMany({
+    where: { cuenta_id: { in: cuentaIds } },
+    select: { cuenta_id: true, mes: true, anio: true },
+    orderBy: [{ cuenta_id: "asc" }, { anio: "asc" }, { mes: "asc" }],
+    distinct: ["cuenta_id"],
+  });
+
+  for (const fila of filas) primeros.set(fila.cuenta_id, { mes: fila.mes, anio: fila.anio });
+  return primeros;
+}
+
 export interface EntradaInformeBrecha {
   /** Padrón vivo completo, tal como lo devuelve `cargarPerfilesDelPadron`. */
   perfiles: PerfilDelPadron[];
@@ -115,9 +149,10 @@ export async function cargarInformeBrecha(entrada: EntradaInformeBrecha): Promis
   const { perfiles, titulares, propuestas, al, ahora } = entrada;
 
   const idsCuenta = perfiles.flatMap((p) => p.cuentas.map((c) => c.id));
-  const [importes, ultimosPagos] = await Promise.all([
+  const [importes, ultimosPagos, primerosPagos] = await Promise.all([
     entrada.importes ? Promise.resolve(entrada.importes) : importesPorCuenta(perfiles, al),
     ultimosPagosPorCuenta(idsCuenta),
+    primerosPeriodosFacturados(idsCuenta),
   ]);
 
   const cuentas: CuentaDelPadron[] = perfiles.flatMap((perfil) =>
@@ -126,6 +161,7 @@ export async function cargarInformeBrecha(entrada: EntradaInformeBrecha): Promis
       softguard_ref: cuenta.softguard_ref,
       perfil_id: perfil.id,
       titular: perfil.nombre,
+      telefono: perfil.telefono,
       descripcion: cuenta.descripcion,
       estado: cuenta.estado,
       importeMensual: importes.get(cuenta.id) ?? 0,
@@ -134,6 +170,7 @@ export async function cargarInformeBrecha(entrada: EntradaInformeBrecha): Promis
       sgFalloTstDesde: cuenta.sg_fallo_tst_desde,
       sgSyncedAt: cuenta.sg_synced_at,
       ultimoPagoPeriodo: ultimosPagos.get(cuenta.id) ?? null,
+      primerPeriodoFacturado: primerosPagos.get(cuenta.id) ?? null,
     })),
   );
 

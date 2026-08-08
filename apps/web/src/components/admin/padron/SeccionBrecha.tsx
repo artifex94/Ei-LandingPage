@@ -1,12 +1,12 @@
 "use client";
 
+import Link from "next/link";
 import { Check, CircleDashed, Minus, PhoneCall, TrendingDown } from "lucide-react";
 import Card from "@/components/ui/Card";
 import { DataTable, type Column } from "@/components/ui/DataTable";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { cn } from "@/lib/ui/cn";
 import {
-  antiguedadPago,
   conSigno,
   cuentas as plural,
   detalleGrupoBrecha,
@@ -15,6 +15,7 @@ import {
   NOMBRE_SENAL,
   pesos,
   tituloGrupoBrecha,
+  veredictoSubfacturacion,
 } from "@/lib/padron/presentacion";
 import type { CandidataBrecha, CuentaNoCobrada, InformeBrecha } from "@/lib/padron/brecha";
 import { Distintivo } from "./Distintivo";
@@ -58,15 +59,83 @@ function Senal({ estado, nombre }: { estado: EstadoSenal; nombre: string }) {
   );
 }
 
-function Senales({ candidata, valeSoftguard, valePagos }: { candidata: CandidataBrecha; valeSoftguard: boolean; valePagos: boolean }) {
-  const estado = (activa: boolean, vale: boolean): EstadoSenal => (!vale ? "SIN_DATO" : activa ? "SI" : "NO");
+/**
+ * El tri-estado de una señal en UNA fila.
+ *
+ * Hacen falta las dos condiciones y por motivos distintos: `vale` dice si la
+ * señal aporta algo en esta corrida (si no, no se muestra prendida para nadie) y
+ * `hayDato` dice si de ESTA cuenta se sabe algo. Con sólo el flag global, una
+ * cuenta cuya proyección está vencida se pintaba "No · Caída en la central"
+ * —que se lee como "la central confirma que está viva y reportando"— apenas otra
+ * cuenta de la lista tuviera la proyección fresca.
+ */
+function estadoDeSenal(activa: boolean, vale: boolean, hayDato: boolean): EstadoSenal {
+  if (!vale || !hayDato) return "SIN_DATO";
+  return activa ? "SI" : "NO";
+}
 
+function Senales({ candidata, valeSoftguard, valePagos }: { candidata: CandidataBrecha; valeSoftguard: boolean; valePagos: boolean }) {
   return (
     <ul className="space-y-1">
       <Senal estado={candidata.senales.ausenteEnTreinta ? "SI" : "NO"} nombre={NOMBRE_SENAL.ausenteEnTreinta} />
-      <Senal estado={estado(candidata.senales.softguardInactiva, valeSoftguard)} nombre={NOMBRE_SENAL.softguardInactiva} />
-      <Senal estado={estado(candidata.senales.sinPagosRecientes, valePagos)} nombre={NOMBRE_SENAL.sinPagosRecientes} />
+      <Senal
+        estado={estadoDeSenal(candidata.senales.softguardInactiva, valeSoftguard, candidata.datos.softguard)}
+        nombre={NOMBRE_SENAL.softguardInactiva}
+      />
+      <Senal
+        estado={estadoDeSenal(candidata.senales.sinPagosRecientes, valePagos, candidata.datos.pagos)}
+        nombre={NOMBRE_SENAL.sinPagosRecientes}
+      />
     </ul>
+  );
+}
+
+/**
+ * El teléfono del titular, listo para marcar.
+ *
+ * La sección se presenta como "una lista para bajar al teléfono y llamar cliente
+ * por cliente" y la única acción que pide es la única que hay que habilitar. El
+ * `tel:` va con el número limpio de separadores, igual que en la otra
+ * lista-para-llamar del proyecto (`MorosidadVista`).
+ */
+function Telefono({ candidata }: { candidata: CandidataBrecha }) {
+  if (!candidata.telefono) {
+    return (
+      <Link href={`/admin/clientes/${candidata.perfil_id}`} className="text-xs text-slate-400 underline hover:text-white">
+        Sin teléfono cargado — abrir la ficha
+      </Link>
+    );
+  }
+
+  return (
+    <div className="min-w-0 space-y-0.5">
+      <a href={`tel:${candidata.telefono.replace(/\D/g, "")}`} className="text-sm font-medium text-white hover:underline">
+        {candidata.telefono}
+      </a>
+      <Link href={`/admin/clientes/${candidata.perfil_id}`} className="block text-xs text-slate-400 underline hover:text-white">
+        Ver ficha
+      </Link>
+    </div>
+  );
+}
+
+/** "Otras 6 cuentas de este mismo cliente": una llamada, no siete. */
+function MismoCliente({ cuantas }: { cuantas: number }) {
+  if (cuantas <= 1) return null;
+  return (
+    <p className="mt-1 text-xs text-amber-200/90">
+      Este cliente tiene {plural(cuantas)} en esta lista: es UNA llamada.
+    </p>
+  );
+}
+
+/** Un término de la reconciliación: el signo es parte del dato, no decoración. */
+function TerminoBrecha({ valor, detalle }: { valor: number; detalle: string }) {
+  return (
+    <li className="flex gap-3">
+      <span className="w-12 shrink-0 text-right font-semibold tabular-nums text-slate-200">{conSigno(valor)}</span>
+      <span className="min-w-0 text-slate-400">{detalle}</span>
+    </li>
   );
 }
 
@@ -104,7 +173,8 @@ function Grupo({
 }
 
 export function SeccionBrecha({ informe, periodoLargo }: { informe: InformeBrecha; periodoLargo: string }) {
-  const { senalSoftguard, senalPagos } = informe;
+  const { senalSoftguard, senalPagos, reconciliacion } = informe;
+  const hayCandidatas = informe.candidatas.length > 0;
 
   const columnas: Column<CandidataBrecha>[] = [
     {
@@ -115,8 +185,15 @@ export function SeccionBrecha({ informe, periodoLargo }: { informe: InformeBrech
           <p className="font-medium text-white">{c.titular}</p>
           <p className="mt-0.5 font-mono text-xs text-slate-400">{c.softguard_ref}</p>
           <p className="mt-0.5 text-xs text-slate-400">{c.descripcion}</p>
+          <MismoCliente cuantas={c.cuentasDelTitular} />
         </div>
       ),
+    },
+    {
+      id: "telefono",
+      header: "Para llamarlo",
+      className: "min-w-[10rem]",
+      cell: (c) => <Telefono candidata={c} />,
     },
     {
       id: "importe",
@@ -138,7 +215,7 @@ export function SeccionBrecha({ informe, periodoLargo }: { informe: InformeBrech
         <div className="min-w-0 space-y-1.5">
           <Distintivo datos={distintivoFuerza(c.fuerza)} />
           <p className="text-xs text-slate-400">{c.detalleSoftguard}</p>
-          <p className="text-xs text-slate-400">{antiguedadPago(c.mesesSinPagar)}.</p>
+          <p className="text-xs text-slate-400">{c.detallePagos}</p>
         </div>
       ),
     },
@@ -151,14 +228,51 @@ export function SeccionBrecha({ informe, periodoLargo }: { informe: InformeBrech
           De dónde sale la diferencia
         </h2>
         <p className="mt-1 text-sm text-slate-400">
-          El portal cobra{" "}
-          <strong className="text-slate-200 tabular-nums">{plural(informe.cuentasPortal)}</strong> (
-          <span className="tabular-nums">{pesos(informe.importeCobrado)}</span> por mes) y en la planilla de{" "}
+          El portal tiene{" "}
+          <strong className="text-slate-200 tabular-nums">{plural(informe.cuentasPortal)}</strong> vivas —cobra{" "}
+          <span className="tabular-nums">{plural(informe.cuentasCobradas)}</span> por{" "}
+          <span className="tabular-nums">{pesos(informe.importeCobrado)}</span> al mes— y en la planilla de{" "}
           {periodoLargo} figuran{" "}
           <strong className="text-slate-200 tabular-nums">{plural(informe.cuentasTreinta)}</strong>. La diferencia
           es de <strong className="text-tactical-400 tabular-nums">{conSigno(informe.diferencia)} cuentas</strong>.
         </p>
       </div>
+
+      {/*
+        La descomposición del delta. La sección se llama "de dónde sale la
+        diferencia" y los tres grupos de abajo NO la contestan: parten el lado
+        del portal, no el delta. Sin estos cuatro términos, el +37 del tablero no
+        se puede rearmar con nada de lo que la pantalla imprime, y quien lee no
+        tiene con qué decidir si la lista de abajo sobre-cuenta o si el tablero
+        sub-reporta.
+      */}
+      <Card muted className="p-4">
+        <p className="text-xs font-semibold uppercase tracking-wide text-slate-400">
+          Cómo se rearma esa diferencia de {conSigno(informe.diferencia)}
+        </p>
+        <ul className="mt-2 space-y-1 text-sm text-slate-300">
+          <TerminoBrecha
+            valor={reconciliacion.ajusteFirmes}
+            detalle={`cuentas de más en el portal dentro de los ${reconciliacion.titularesVinculados} clientes ya vinculados`}
+          />
+          <TerminoBrecha
+            valor={reconciliacion.cuentasPortalSueltas}
+            detalle={`cuentas de ${reconciliacion.titularesSueltos} clientes del portal sin vínculo firme`}
+          />
+          <TerminoBrecha
+            valor={-reconciliacion.cuentasTreintaAResolver}
+            detalle={`cuentas de ${reconciliacion.contactosAResolver} contactos de Treinta que faltan resolver en la cola`}
+          />
+          <TerminoBrecha
+            valor={-reconciliacion.cuentasTreintaDecididas}
+            detalle={`cuentas de ${reconciliacion.contactosDecididos} contactos ya cerrados sin cliente`}
+          />
+          <li className="flex gap-3 border-t border-slate-700/60 pt-1 font-semibold text-white">
+            <span className="w-12 shrink-0 text-right tabular-nums">{conSigno(informe.diferencia)}</span>
+            <span className="min-w-0">la diferencia publicada arriba</span>
+          </li>
+        </ul>
+      </Card>
 
       {/*
         El encuadre va ARRIBA de cualquier número accionable. Abajo de la tabla
@@ -177,8 +291,16 @@ export function SeccionBrecha({ informe, periodoLargo }: { informe: InformeBrech
       </Card>
 
       <div>
+        {/*
+          El total del encabezado sale de los MISMOS grupos que hay debajo
+          (`cuentasCobradas`), no de `cuentasPortal`. Son dos poblaciones: el
+          portal cuenta todas las cuentas vivas —también las suspendidas— y los
+          grupos reparten sólo las que el cierre mensual cobra. Hoy coinciden por
+          casualidad; con una sola suspensión el encabezado afirmaría un total
+          que las tres tarjetas no suman.
+        */}
         <h3 className="text-sm font-semibold uppercase tracking-wide text-slate-400">
-          Las {informe.cuentasPortal} cuentas que se cobran, en tres grupos
+          Las {informe.cuentasCobradas} cuentas que se cobran, en tres grupos
         </h3>
         <ul className="mt-2 grid gap-3 lg:grid-cols-3">
           {informe.grupos.map((grupo) => (
@@ -189,7 +311,11 @@ export function SeccionBrecha({ informe, periodoLargo }: { informe: InformeBrech
                 titulares={grupo.titulares}
                 cuentas={grupo.cuentas}
                 importe={grupo.importeMensual}
-                destacado={grupo.clase === "SIN_RASTRO"}
+                // El ámbar se condiciona al conteo, igual que `TableroPadron`:
+                // el día que no quede ninguna cuenta sin rastro —el estado
+                // objetivo de toda la pantalla— la buena noticia no se puede
+                // ver como una alarma.
+                destacado={grupo.clase === "SIN_RASTRO" && grupo.cuentas > 0}
               />
             </li>
           ))}
@@ -211,12 +337,24 @@ export function SeccionBrecha({ informe, periodoLargo }: { informe: InformeBrech
               {informe.candidatas.length}
             </span>
           </h3>
-          <p className="mt-1 text-sm text-slate-400">
-            Son el tercer grupo, cuenta por cuenta y ordenadas por plata: hasta{" "}
-            <strong className="text-amber-200 tabular-nums">{pesos(informe.techoMensual)} por mes</strong> que el
-            portal cobra sin que Treinta lo facture. <strong className="text-slate-300">Hasta</strong>: cada una
-            de estas puede ser simplemente un cliente que pagó.
-          </p>
+          {/*
+            El conteo va en cuentas y el trabajo en clientes: hay titulares con
+            siete cuentas seguidas en esta lista y son UNA llamada. Sin la
+            segunda cifra, el día se planifica con el número equivocado.
+          */}
+          {hayCandidatas && (
+            <p className="mt-1 text-sm text-slate-400">
+              Son{" "}
+              <strong className="text-slate-200 tabular-nums">
+                {informe.clientesCandidatos} {informe.clientesCandidatos === 1 ? "cliente" : "clientes"}
+              </strong>{" "}
+              distintos: {plural(informe.candidatas.length)} repartidas entre ellos, ordenadas por plata. El techo
+              es de <strong className="text-amber-200 tabular-nums">{pesos(informe.techoMensual)} por mes</strong>{" "}
+              que el portal cobra sin que Treinta lo facture.{" "}
+              <strong className="text-slate-300">Techo</strong>: cada una de estas puede ser simplemente un cliente
+              que pagó.
+            </p>
+          )}
           <p className="mt-1 text-sm text-slate-400">
             <strong className="text-slate-300">Acá no hay ningún botón, a propósito.</strong> No se da de baja a
             nadie desde esta pantalla: es una lista para bajar al teléfono y llamar cliente por cliente. La baja,
@@ -228,21 +366,26 @@ export function SeccionBrecha({ informe, periodoLargo }: { informe: InformeBrech
           El diagnóstico de las señales va PEGADO a la tabla. Una señal que da
           positiva para todas las filas no es evidencia, es un sesgo: si no se
           dice que hoy no cuenta, las 50 filas se leen como 50 confirmaciones.
+          Con la lista vacía no hay nada que diagnosticar y la tarjeta se va
+          entera: "la cumplen las 0 de la tabla" es copy rota arriba de un cartel
+          que dice que no hay nada que llamar.
         */}
-        <Card muted className="space-y-1.5 p-4">
-          <p className="text-xs font-semibold uppercase tracking-wide text-slate-400">Qué señales sirven hoy</p>
-          <p className="text-xs text-slate-300">
-            <span className="font-semibold text-slate-200">{NOMBRE_SENAL.ausenteEnTreinta}:</span> la cumplen las{" "}
-            {informe.candidatas.length} de la tabla — es lo que las trajo acá. Sola no alcanza: la planilla es de
-            deudas.
-          </p>
-          <p className={cn("text-xs", senalSoftguard.vale ? "text-slate-300" : "text-amber-200")}>
-            <span className="font-semibold">{NOMBRE_SENAL.softguardInactiva}:</span> {senalSoftguard.motivo}
-          </p>
-          <p className={cn("text-xs", senalPagos.vale ? "text-slate-300" : "text-amber-200")}>
-            <span className="font-semibold">{NOMBRE_SENAL.sinPagosRecientes}:</span> {senalPagos.motivo}
-          </p>
-        </Card>
+        {hayCandidatas && (
+          <Card muted className="space-y-1.5 p-4">
+            <p className="text-xs font-semibold uppercase tracking-wide text-slate-400">Qué señales sirven hoy</p>
+            <p className="text-xs text-slate-300">
+              <span className="font-semibold text-slate-200">{NOMBRE_SENAL.ausenteEnTreinta}:</span> la cumplen las{" "}
+              {informe.candidatas.length} de la tabla — es lo que las trajo acá. Sola no alcanza: la planilla es de
+              deudas.
+            </p>
+            <p className={cn("text-xs", senalSoftguard.vale ? "text-slate-300" : "text-amber-200")}>
+              <span className="font-semibold">{NOMBRE_SENAL.softguardInactiva}:</span> {senalSoftguard.motivo}
+            </p>
+            <p className={cn("text-xs", senalPagos.vale ? "text-slate-300" : "text-amber-200")}>
+              <span className="font-semibold">{NOMBRE_SENAL.sinPagosRecientes}:</span> {senalPagos.motivo}
+            </p>
+          </Card>
+        )}
 
         <DataTable
           columns={columnas}
@@ -265,13 +408,15 @@ export function SeccionBrecha({ informe, periodoLargo }: { informe: InformeBrech
                   <p className="font-medium text-white">{c.titular}</p>
                   <p className="mt-0.5 font-mono text-xs text-slate-400">{c.softguard_ref}</p>
                   <p className="mt-0.5 text-xs text-slate-400">{c.descripcion}</p>
+                  <MismoCliente cuantas={c.cuentasDelTitular} />
                 </div>
                 <span className="shrink-0 font-semibold tabular-nums text-white">{pesos(c.importeMensual)}</span>
               </div>
+              <Telefono candidata={c} />
               <Distintivo datos={distintivoFuerza(c.fuerza)} />
               <Senales candidata={c} valeSoftguard={senalSoftguard.vale} valePagos={senalPagos.vale} />
               <p className="text-xs text-slate-400">{c.detalleSoftguard}</p>
-              <p className="text-xs text-slate-400">{antiguedadPago(c.mesesSinPagar)}.</p>
+              <p className="text-xs text-slate-400">{c.detallePagos}</p>
             </Card>
           )}
         />
@@ -290,8 +435,41 @@ export function SeccionBrecha({ informe, periodoLargo }: { informe: InformeBrech
  * esta pantalla. Va en su propia sección porque la pregunta también es otra: no
  * es "¿este cliente sigue?", es "¿esta cuenta tiene que seguir sin cobrarse?".
  */
+/**
+ * Lo que se deja de cobrar por esta cuenta — apagado si no es plata.
+ *
+ * Una cuenta de prueba impresa en `text-white font-semibold`, exactamente igual
+ * que una real, es el número más escaneable de la sección: tres semillas suman
+ * $54.200 de pérdida que no existe. `brecha.ts` separa `importeDelPadron` del
+ * total justo para no cometer ese error, y la tabla tiene que hacer lo mismo.
+ */
+/** Qué se puede afirmar de esta cuenta sin cobrar. Un solo texto para las dos vistas. */
+function VeredictoTreinta({ cuenta }: { cuenta: CuentaNoCobrada }) {
+  const veredicto = veredictoSubfacturacion(cuenta);
+  return (
+    <div className="min-w-0 space-y-0.5">
+      <p className={cn("text-xs font-semibold", veredicto.alerta ? "text-amber-200" : "text-slate-300")}>
+        {veredicto.titulo}
+      </p>
+      <p className="text-xs text-slate-400">{veredicto.detalle}</p>
+    </div>
+  );
+}
+
+function ImporteNoCobrado({ cuenta }: { cuenta: CuentaNoCobrada }) {
+  if (!cuenta.delPadron) {
+    return (
+      <span className="tabular-nums text-slate-500 line-through decoration-slate-600">
+        {pesos(cuenta.importeMensual)}
+      </span>
+    );
+  }
+  return <span className="font-semibold tabular-nums text-white">{pesos(cuenta.importeMensual)}</span>;
+}
+
 export function SeccionSubfacturacion({ informe }: { informe: InformeBrecha }) {
   const { subfacturacion } = informe;
+  const dePrueba = subfacturacion.cuentas.length - subfacturacion.cuentasDelPadron;
 
   const columnas: Column<CuentaNoCobrada>[] = [
     {
@@ -302,6 +480,15 @@ export function SeccionSubfacturacion({ informe }: { informe: InformeBrecha }) {
           <p className="font-medium text-white">{c.titular}</p>
           <p className="mt-0.5 font-mono text-xs text-slate-400">{c.softguard_ref}</p>
           <p className="mt-0.5 text-xs text-slate-400">{c.descripcion}</p>
+          {/*
+            El aviso de "no es plata" va en la PRIMERA columna y no en la última.
+            Como última de cinco era lo primero que se comía el scroll horizontal
+            del DataTable, y lo que quedaba a la vista eran tres importes en
+            blanco bajo "Se dejan de cobrar" que suman una pérdida inexistente.
+          */}
+          {!c.delPadron && (
+            <p className="mt-1 text-xs font-semibold text-slate-500">Cuenta de prueba: no es plata</p>
+          )}
         </div>
       ),
     },
@@ -319,66 +506,47 @@ export function SeccionSubfacturacion({ informe }: { informe: InformeBrecha }) {
       id: "importe",
       header: "Se dejan de cobrar",
       align: "right",
-      cell: (c) => (
-        <span className="font-semibold tabular-nums text-white">{pesos(c.importeMensual)}</span>
-      ),
+      cell: (c) => <ImporteNoCobrado cuenta={c} />,
     },
     {
       id: "treinta",
       header: "¿Treinta le factura?",
       className: "min-w-[16rem]",
-      cell: (c) =>
-        c.titularFacturadoEnTreinta ? (
-          <p className="text-xs text-amber-200">
-            Sí: el cliente está identificado en Treinta. Acá la plata se pierde seguro — o se cobra la cuenta, o
-            se deja de facturar.
-          </p>
-        ) : (
-          <p className="text-xs text-slate-400">
-            No figura en esta planilla, pero es de deudas: puede estar facturándose igual. Confirmalo con el
-            listado de contactos de Treinta.
-          </p>
-        ),
-    },
-    {
-      id: "padron",
-      header: "Padrón",
-      cell: (c) =>
-        c.delPadron ? (
-          <span className="text-xs text-slate-300">Cliente real</span>
-        ) : (
-          <span className="text-xs text-slate-400">Cuenta de prueba: no es plata</span>
-        ),
+      cell: (c) => <VeredictoTreinta cuenta={c} />,
     },
   ];
 
   return (
     <section aria-labelledby="subfacturacion" className="space-y-3">
       <div className="max-w-3xl">
+        {/*
+          El contador del encabezado cuenta CLIENTES REALES, no filas. Con el
+          total, "El reverso: cuentas que existen y no se cobran · 3" arriba de
+          tres importes en blanco es una pérdida de $54.200 que no existe: las
+          tres son semillas de prueba. Las de prueba se siguen listando —hay que
+          poder verlas— pero fuera del número que se escanea.
+        */}
         <h2 id="subfacturacion" className="text-lg font-bold text-white">
           El reverso: cuentas que existen y no se cobran
           <span className="ml-2 rounded-md bg-slate-800 px-2 py-0.5 text-sm font-bold tabular-nums text-slate-300">
-            {subfacturacion.cuentas.length}
+            {subfacturacion.cuentasDelPadron}
           </span>
         </h2>
         <p className="mt-1 text-sm text-slate-400">
           El cierre mensual emite cuota sólo para las cuentas <strong className="text-slate-300">activas</strong>
           . Una cuenta suspendida por deuda o parada por mantenimiento sigue en el padrón, se sigue monitoreando
-          y no genera un peso. Si Treinta igual le factura al cliente, la plata se está perdiendo al revés.
+          y no genera un peso. Si Treinta le factura al cliente MÁS cuentas de las que el portal le cobra, la
+          plata se está perdiendo al revés.
         </p>
         <p className="mt-1 text-sm text-slate-400">
           Hoy son <strong className="text-slate-200 tabular-nums">{plural(subfacturacion.cuentasDelPadron)}</strong>{" "}
           de clientes reales (<span className="tabular-nums">{pesos(subfacturacion.importeDelPadron)}</span> por
           mes sin emitir)
-          {subfacturacion.cuentas.length > subfacturacion.cuentasDelPadron && (
-            <>
-              {" "}
-              más {plural(subfacturacion.cuentas.length - subfacturacion.cuentasDelPadron)} de prueba, que no son
-              plata
-            </>
-          )}
-          . Igual que la sección de arriba, acá no hay ningún botón: reactivar el cobro de una cuenta se hace en
-          su ficha.
+          {dePrueba > 0 && <> más {plural(dePrueba)} de prueba, que no son plata</>}. De esas,{" "}
+          <strong className="text-slate-200 tabular-nums">{subfacturacion.conTreintaDeMas}</strong> están en un
+          cliente al que Treinta le factura más cuentas de las que el portal le cobra: son las únicas donde hay
+          plata en juego. Igual que la sección de arriba, acá no hay ningún botón: reactivar el cobro de una
+          cuenta se hace en su ficha.
         </p>
       </div>
 
@@ -403,16 +571,14 @@ export function SeccionSubfacturacion({ informe }: { informe: InformeBrecha }) {
                 <p className="font-medium text-white">{c.titular}</p>
                 <p className="mt-0.5 font-mono text-xs text-slate-400">{c.softguard_ref}</p>
               </div>
-              <span className="shrink-0 font-semibold tabular-nums text-white">{pesos(c.importeMensual)}</span>
+              <span className="shrink-0">
+                <ImporteNoCobrado cuenta={c} />
+              </span>
             </div>
             <Distintivo datos={distintivoEstadoCuenta(c.estado)} />
             <p className="text-xs text-slate-400">{c.descripcion}</p>
-            <p className={cn("text-xs", c.titularFacturadoEnTreinta ? "text-amber-200" : "text-slate-400")}>
-              {c.titularFacturadoEnTreinta
-                ? "Treinta le factura al cliente: acá la plata se pierde seguro."
-                : "No figura en esta planilla, pero es de deudas: puede estar facturándose igual."}
-            </p>
-            {!c.delPadron && <p className="text-xs text-slate-400">Cuenta de prueba: no es plata.</p>}
+            <VeredictoTreinta cuenta={c} />
+            {!c.delPadron && <p className="text-xs text-slate-500">Cuenta de prueba: no es plata.</p>}
           </Card>
         )}
       />
