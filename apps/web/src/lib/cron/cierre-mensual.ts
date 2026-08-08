@@ -3,6 +3,8 @@ import { enviarWhatsApp, enviarWhatsAppTemplate } from "@/lib/twilio";
 import { prepararBorradoresFactura } from "@/lib/facturacion/preparar-borradores";
 import { DIAS_SUSPENSION } from "@/lib/constants/billing";
 import { calcDPD } from "@/lib/billing-state";
+import { filtroPagoVencido, type Periodo } from "@/lib/deuda-vencida";
+import { prepararAvisoMorosidad } from "@/lib/aviso-morosidad";
 import {
   conceptosDeCuenta,
   importeMensual,
@@ -26,7 +28,8 @@ import { revertirOverridesSuspensionExpirados } from "./revertir-overrides";
  *   1. Crea pagos PENDIENTE del mes para cada cuenta ACTIVA, con su desglose
  *      de conceptos (`PagoItem`) — idempotente.
  *   2. Marca VENCIDO los PENDIENTE de meses anteriores.
- *   3. Notifica por WhatsApp a morosos (idempotente: no re-avisa este mes).
+ *   3. Notifica por WhatsApp SOLO a quien tiene deuda realmente vencida
+ *      (idempotente: no re-avisa este mes).
  *   4. Genera/actualiza la cola "A suspender hoy" (CandidatoSuspension); la
  *      suspensión real la decide siempre un humano desde /cobros.
  *   5. Prepara borradores de factura del período.
@@ -51,9 +54,19 @@ export interface ResumenCierreMensual {
   /** Ítems de detalle creados para los pagos del período (ver `crearItemsDePagosDelPeriodo`). */
   pagoItemsCreados: number;
   marcadosVencidos: number;
+  /**
+   * Contadores del paso 3. Están todos para que la corrida sea auditable sin
+   * adivinar: `candidatosNotificacion` es el universo de titulares con deuda
+   * VENCIDA que trajo la base, y los cinco de abajo son una partición de ese
+   * universo (notificados + descartados). Si alguna vez `notificados` sube de
+   * golpe, estos números dicen por qué.
+   */
+  candidatosNotificacion: number;
   notificados: number;
   yaAvisados: number;
   sinTelefono: number;
+  /** Descartados en memoria por no tener deuda vencida con monto > 0 (ver `prepararAvisoMorosidad`). */
+  sinDeudaVencida: number;
   erroresEnvio: number;
   candidatosSuspensionCreados: number;
   candidatosSuspensionActualizados: number;
@@ -77,6 +90,11 @@ export async function ejecutarCierreMensual(
   const ahora = new Date();
   const mes = ahora.getMonth() + 1;
   const anio = ahora.getFullYear();
+
+  // Período de referencia del criterio de deuda vencida (paso 3). Es el MISMO
+  // con el que el paso 1 emite las cuotas: así, corra el día 1 o el día 5, lo
+  // que esta corrida acaba de facturar nunca cuenta como mora.
+  const periodo: Periodo = { mes, anio };
 
   // Fecha de resolución del período. TODO lo que decide plata (vigencias de
   // contrataciones, escalones de precio, tarifa estándar) se resuelve al PRIMER
@@ -162,7 +180,14 @@ export async function ejecutarCierreMensual(
   });
   log(`⏰ Pagos marcados VENCIDO: ${marcadosVencidos}`);
 
-  // ── 3. Notificar por WhatsApp (idempotente) ───────────────────────────────
+  // ── 3. Notificar por WhatsApp a los MOROSOS (idempotente) ─────────────────
+  // Criterio de deuda: el compartido de `deuda-vencida.ts`, el mismo que las
+  // vistas de tesorería/morosidad y el hub de mensajería. NO es un detalle:
+  // antes acá se pedían todos los PENDIENTE/VENCIDO sin filtrar el período, así
+  // que el aviso de morosidad incluía la cuota que el paso 1 había creado
+  // segundos antes y le llegaba a titulares que no debían nada.
+  const filtroVencido = filtroPagoVencido(periodo);
+
   const perfilesConDeuda = await prisma.perfil.findMany({
     where: {
       activo: true,
@@ -170,7 +195,7 @@ export async function ejecutarCierreMensual(
       cuentas: {
         some: {
           estado: { not: "BAJA_DEFINITIVA" },
-          pagos: { some: { estado: { in: ["PENDIENTE", "VENCIDO"] } } },
+          pagos: { some: filtroVencido },
         },
       },
     },
@@ -183,7 +208,7 @@ export async function ejecutarCierreMensual(
         select: {
           descripcion: true,
           pagos: {
-            where: { estado: { in: ["PENDIENTE", "VENCIDO"] } },
+            where: filtroVencido,
             select: { mes: true, anio: true, estado: true, importe: true },
             orderBy: [{ anio: "asc" }, { mes: "asc" }],
           },
@@ -208,39 +233,50 @@ export async function ejecutarCierreMensual(
   let notificados = 0;
   let yaAvisados = 0;
   let sinTelefono = 0;
+  let sinDeudaVencida = 0;
   let erroresEnvio = 0;
 
   const morosidadTemplateSid = process.env.TWILIO_TEMPLATE_MOROSIDAD;
 
   for (const perfil of perfilesConDeuda) {
     if (!perfil.telefono) { sinTelefono++; continue; }
-    if (yaNotificados.has(perfil.id)) { yaAvisados++; continue; }
 
-    const todosPagos = perfil.cuentas.flatMap((c) => c.pagos);
-    if (todosPagos.length === 0) continue;
+    // Segunda pasada del MISMO criterio, ahora en memoria. Es redundante con el
+    // `where` de arriba a propósito: es lo último que se interpone entre un
+    // titular al día y un WhatsApp que lo trata de moroso. Si el aviso queda
+    // vacío no se envía nada NI se registra `NotificacionCliente` — un envío
+    // fantasma en el historial bloquearía por idempotencia el aviso real del
+    // mes que viene.
+    const aviso = prepararAvisoMorosidad(
+      perfil.cuentas.map((cuenta) => ({
+        descripcion: cuenta.descripcion,
+        pagos: cuenta.pagos.map((pago) => ({
+          mes: pago.mes,
+          anio: pago.anio,
+          estado: pago.estado,
+          importe: Number(pago.importe),
+        })),
+      })),
+      periodo,
+    );
+    if (!aviso) { sinDeudaVencida++; continue; }
+
+    if (yaNotificados.has(perfil.id)) { yaAvisados++; continue; }
 
     const nombre = perfil.nombre.split(" ")[0];
     let ok: boolean;
 
     if (morosidadTemplateSid) {
-      const totalImporte = todosPagos.reduce((sum, p) => sum + Number(p.importe ?? 0), 0);
-      const meses = [...new Set(todosPagos.map((p) => `${MESES_ES[p.mes - 1]} ${p.anio}`))].join(", ");
       ok = await enviarWhatsAppTemplate(perfil.telefono, morosidadTemplateSid, {
         "1": nombre,
-        "2": new Intl.NumberFormat("es-AR").format(totalImporte),
-        "3": meses,
+        "2": new Intl.NumberFormat("es-AR").format(aviso.totalImporte),
+        "3": aviso.mesesTexto,
       });
     } else {
-      const lineas = perfil.cuentas.flatMap((cuenta) =>
-        cuenta.pagos.map(
-          (pago) =>
-            `• ${cuenta.descripcion}: ${MESES_ES[pago.mes - 1]} ${pago.anio}${pago.estado === "VENCIDO" ? " (VENCIDO)" : ""}`,
-        ),
-      );
       ok = await enviarWhatsApp(
         perfil.telefono,
-        `Hola ${nombre}! Te recordamos que tenés pagos pendientes en Escobar Instalaciones:\n\n` +
-          lineas.join("\n") +
+        `Hola ${nombre}! Te recordamos que tenés pagos vencidos en Escobar Instalaciones:\n\n` +
+          aviso.lineas.join("\n") +
           `\n\nPodés abonar desde tu portal o al WhatsApp si necesitás ayuda.`,
       );
     }
@@ -255,7 +291,7 @@ export async function ejecutarCierreMensual(
         canal: "whatsapp",
         destino: perfil.telefono,
         asunto: "Recordatorio de pago",
-        cuerpo_resumen: `Aviso de morosidad: ${todosPagos.length} pago(s) pendiente(s)`,
+        cuerpo_resumen: aviso.resumen,
         estado: ok ? "ENVIADA" : "FALLIDA",
         fecha_envio: new Date(),
         ref_externa: `cobranza-${perfil.id}-${anio}-${mes}`,
@@ -264,7 +300,10 @@ export async function ejecutarCierreMensual(
 
     log(ok ? `   ✓ ${perfil.nombre}` : `   ✗ ${perfil.nombre} — fallo de envío`);
   }
-  log(`💬 Notificados: ${notificados} | ya avisados: ${yaAvisados} | sin tel: ${sinTelefono} | errores: ${erroresEnvio}`);
+  log(
+    `💬 Avisos de morosidad: ${notificados} enviados de ${perfilesConDeuda.length} titulares con deuda vencida ` +
+      `(ya avisados ${yaAvisados} | sin tel ${sinTelefono} | sin deuda vencida ${sinDeudaVencida} | errores ${erroresEnvio})`,
+  );
 
   // ── 4. Cola "A suspender hoy" (CandidatoSuspension) ────────────────────────
   // Recorre cuentas ACTIVA con pagos impagos (o que ya tenían un candidato
@@ -363,9 +402,11 @@ export async function ejecutarCierreMensual(
     pagosCreados,
     pagoItemsCreados,
     marcadosVencidos,
+    candidatosNotificacion: perfilesConDeuda.length,
     notificados,
     yaAvisados,
     sinTelefono,
+    sinDeudaVencida,
     erroresEnvio,
     candidatosSuspensionCreados,
     candidatosSuspensionActualizados,

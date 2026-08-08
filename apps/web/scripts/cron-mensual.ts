@@ -24,9 +24,11 @@ async function main() {
   console.log(`   Overrides limpiados:  ${r.overridesLimpiados}`);
   console.log(`   Pagos creados:        ${r.pagosCreados}`);
   console.log(`   Pagos vencidos:       ${r.marcadosVencidos}`);
+  console.log(`   Con deuda vencida:    ${r.candidatosNotificacion}`);
   console.log(`   Notificados:          ${r.notificados}`);
   console.log(`   Ya avisados (skip):   ${r.yaAvisados}`);
   console.log(`   Sin teléfono:         ${r.sinTelefono}`);
+  console.log(`   Sin deuda vencida:    ${r.sinDeudaVencida}`);
   console.log(`   Errores de envío:     ${r.erroresEnvio}`);
   console.log(
     `   Cola suspensión:      ${r.candidatosSuspensionCreados} nuevos, ` +
