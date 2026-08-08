@@ -74,20 +74,24 @@ import {
 import { proponerVinculos } from "@/lib/padron/matcheo";
 import {
   aplicarDecisiones,
+  decididosSinTitular,
   normalizarContacto,
+  reservasDeDecisiones,
   resumirDecisiones,
+  type ContactoDecidido,
   type DecisionPrevia,
   type ResumenDecisiones,
 } from "@/lib/padron/decisiones";
 import {
+  diferenciasPorTitular,
   distribuirPrecios,
   esTitularDelPadron,
-  esVinculoFirme,
   reconciliarBrecha,
   titularesSinVinculo,
   PREFIJO_PADRON,
   type BrechaConciliada,
   type CuentaConPrecio,
+  type DiferenciaTitular,
   type DistribucionPrecios,
   type TitularSinVinculo,
 } from "@/lib/padron/informe";
@@ -582,13 +586,19 @@ function seccionBrecha(padron: PadronPortal, brecha: BrechaConciliada, importeTr
 
   console.log(`\n  De dónde sale la diferencia de ${conSigno(brecha.diferencia)} cuenta(s):`);
   console.log(
-    `    ${conSigno(brecha.ajusteFirmes).padStart(6)}  cuentas de más en el portal dentro de los ${brecha.vinculosFirmes} vínculos firmes (sección 5)`,
+    `    ${conSigno(brecha.ajusteFirmes).padStart(6)}  cuentas de más en el portal dentro de los ${brecha.titularesVinculados} titulares vinculados (sección 5)`,
   );
   console.log(
     `    ${conSigno(brecha.cuentasPortalSueltas).padStart(6)}  cuentas de ${brecha.titularesSueltos} titulares sin vínculo firme (sección 8)`,
   );
   console.log(
-    `    ${conSigno(-brecha.cuentasTreintaSueltas).padStart(6)}  cuentas de ${brecha.contactosSueltos} contactos sin vínculo firme (secciones 6 y 7)`,
+    `    ${conSigno(-brecha.cuentasTreintaAResolver).padStart(6)}  cuentas de ${brecha.contactosAResolver} contactos a resolver (secciones 6 y 7-A)`,
+  );
+  // Los decididos sin titular van en su propia línea: siguen restando cuentas
+  // pero ya nadie tiene que mirarlos, y contarlos junto a los pendientes mandaba
+  // a Rami a buscar en la sección 6 contactos que ahí no están.
+  console.log(
+    `    ${conSigno(-brecha.cuentasTreintaDecididas).padStart(6)}  cuentas de ${brecha.contactosDecididos} contactos ya decididos sin titular (sección 7-B)`,
   );
   console.log(`    ${linea("─", 6)}`);
   console.log(`    ${conSigno(brecha.diferencia).padStart(6)}`);
@@ -681,30 +691,39 @@ function seccionMatcheo(propuestas: PropuestaVinculo[], guardadas: DecisionesGua
   }
 }
 
-function seccionDiferencias(propuestas: PropuestaVinculo[]) {
+function seccionDiferencias(diferencias: DiferenciaTitular[]) {
   titulo(5, "Diferencias de cantidad en los vínculos firmes");
-  const firmes = propuestas
-    .filter((p) => esVinculoFirme(p) && (p.discrepancia ?? 0) !== 0)
-    .sort((a, b) => Math.abs(b.discrepancia ?? 0) - Math.abs(a.discrepancia ?? 0));
+  const conDelta = diferencias.filter((d) => d.discrepancia !== 0);
 
-  if (firmes.length === 0) {
+  if (conDelta.length === 0) {
     console.log("  Ninguna: en todos los vínculos firmes coincide la cantidad de cuentas.");
     return;
   }
 
-  console.log(`  ${"CONTACTO (Treinta)".padEnd(34)} ${"TITULAR (portal)".padEnd(34)} ${"DEUDA".padStart(6)} ${"BASE".padStart(6)} ${"Δ".padStart(5)}`);
+  console.log(`  ${"CONTACTO(S) (Treinta)".padEnd(34)} ${"TITULAR (portal)".padEnd(34)} ${"DEUDA".padStart(6)} ${"BASE".padStart(6)} ${"Δ".padStart(5)}`);
   console.log(`  ${linea("─", 90)}`);
-  for (const p of firmes) {
+  for (const d of conDelta) {
+    // Un titular con dos contactos va en UNA fila con la suma: comparar cada
+    // ficha contra el total de cuentas del titular inventa cuentas que faltan.
     console.log(
-      `  ${recortar(p.contacto, 34)} ${recortar(p.elegido?.nombre ?? "", 34)} ` +
-        `${String(p.cuentas_en_excel).padStart(6)} ${String(p.elegido?.cuentas_en_base ?? 0).padStart(6)} ${conSigno(p.discrepancia ?? 0).padStart(5)}`,
+      `  ${recortar(d.contactos.join(" + "), 34)} ${recortar(d.titular, 34)} ` +
+        `${String(d.cuentas_en_excel).padStart(6)} ${String(d.cuentas_en_base).padStart(6)} ${conSigno(d.discrepancia).padStart(5)}`,
     );
   }
   console.log(
     `\n  Δ negativo = en Treinta figuran menos cuentas adeudadas de las que el portal tiene activas` +
       `\n  (puede ser una cuenta que Treinta no factura, o una que el cliente ya pagó).` +
-      `\n  Total de cuentas en juego: ${firmes.reduce((a, p) => a + Math.abs(p.discrepancia ?? 0), 0)}.`,
+      `\n  Total de cuentas en juego: ${conDelta.reduce((a, d) => a + Math.abs(d.discrepancia), 0)}.`,
   );
+
+  const compartidos = diferencias.filter((d) => d.contactos.length > 1);
+  if (compartidos.length > 0) {
+    console.log(`\n  ⚠ ${compartidos.length} titular(es) facturados por MÁS DE UN contacto de Treinta:`);
+    for (const d of compartidos) {
+      console.log(`    · ${recortar(d.titular, 36)} ← ${d.contactos.join(" · ")}`);
+    }
+    console.log("    Si son dos fichas del mismo cliente está bien; si no, una de las decisiones está mal.");
+  }
 }
 
 function seccionAmbiguos(propuestas: PropuestaVinculo[]) {
@@ -730,27 +749,66 @@ function seccionAmbiguos(propuestas: PropuestaVinculo[]) {
   }
 }
 
-function seccionSinCandidato(propuestas: PropuestaVinculo[], filasPorContacto: Map<string, number[]>) {
-  titulo(7, "Contactos de Treinta sin candidato en el portal");
+/** Glosa de cada estado sin titular, para que la sección 7-B se lea sola. */
+const GLOSA_ESTADO: Record<string, string> = {
+  SIN_CLIENTE: "ALTA PENDIENTE en el portal",
+  DESCARTADO: "ninguno de los candidatos era",
+  IGNORADO: "no es cliente de abono",
+};
+
+function seccionSinVinculo(
+  propuestas: PropuestaVinculo[],
+  filasPorContacto: Map<string, number[]>,
+  decididos: ContactoDecidido[],
+) {
+  titulo(7, "Contactos de Treinta sin vínculo con el portal");
   const huerfanos = propuestas.filter((p) => p.confianza === "SIN_CANDIDATO");
 
+  console.log(`  A) Sin ningún candidato en el portal: ${huerfanos.length}`);
   if (huerfanos.length === 0) {
     console.log("  Ninguno: todos los contactos tienen al menos un candidato.");
-    return;
-  }
-
-  console.log("  Candidatos a ALTA en el portal — confirmar con Rami antes de crear nada.\n");
-  console.log(`  ${"CONTACTO".padEnd(44)} ${"CUENTAS".padStart(8)} ${"IMPORTE".padStart(13)}  FILAS`);
-  console.log(`  ${linea("─", 90)}`);
-  for (const p of huerfanos) {
+  } else {
+    console.log("  Candidatos a ALTA en el portal — confirmar con Rami antes de crear nada.\n");
+    console.log(`  ${"CONTACTO".padEnd(44)} ${"CUENTAS".padStart(8)} ${"IMPORTE".padStart(13)}  FILAS`);
+    console.log(`  ${linea("─", 90)}`);
+    for (const p of huerfanos) {
+      console.log(
+        `  ${recortar(p.contacto, 44)} ${String(p.cuentas_en_excel).padStart(8)} ${pesos(p.importe_en_excel).padStart(13)}  ${(filasPorContacto.get(p.contacto) ?? []).join(", ")}`,
+      );
+    }
     console.log(
-      `  ${recortar(p.contacto, 44)} ${String(p.cuentas_en_excel).padStart(8)} ${pesos(p.importe_en_excel).padStart(13)}  ${(filasPorContacto.get(p.contacto) ?? []).join(", ")}`,
+      `\n  Subtotal A: ${huerfanos.reduce((a, p) => a + p.cuentas_en_excel, 0)} cuenta(s), ` +
+        `${pesos(huerfanos.reduce((a, p) => a + p.importe_en_excel, 0))} de deuda del período.`,
     );
   }
+
+  // Sin este bloque los decididos sin titular no aparecían en NINGUNA sección
+  // —ni en firmes, ni en ambiguos, ni en sin candidato— mientras sus cuentas
+  // seguían restando en la brecha. Y un SIN_CLIENTE, que significa "hay que
+  // darlo de alta", sólo se veía en la corrida ANTERIOR a decidirlo.
+  console.log(`\n  B) Ya decididos sin titular — no piden nada, pero sus cuentas siguen en la brecha: ${decididos.length}`);
+  if (decididos.length === 0) return;
+
+  console.log("");
+  console.log(`  ${"CONTACTO".padEnd(40)} ${"ESTADO".padEnd(12)} ${"CUENTAS".padStart(8)} ${"IMPORTE".padStart(13)}`);
+  console.log(`  ${linea("─", 90)}`);
+  for (const d of decididos) {
+    console.log(
+      `  ${recortar(d.contacto, 40)} ${d.estado.padEnd(12)} ${String(d.cuentas_en_excel).padStart(8)} ${pesos(d.importe_en_excel).padStart(13)}`,
+    );
+    console.log(`      ${GLOSA_ESTADO[d.estado] ?? d.estado}${d.notas ? ` — ${d.notas}` : ""}`);
+  }
+
+  const altas = decididos.filter((d) => d.estado === "SIN_CLIENTE");
   console.log(
-    `\n  Subtotal: ${huerfanos.reduce((a, p) => a + p.cuentas_en_excel, 0)} cuenta(s), ` +
-      `${pesos(huerfanos.reduce((a, p) => a + p.importe_en_excel, 0))} de deuda del período.`,
+    `\n  Subtotal B: ${decididos.reduce((a, d) => a + d.cuentas_en_excel, 0)} cuenta(s), ` +
+      `${pesos(decididos.reduce((a, d) => a + d.importe_en_excel, 0))} de deuda del período.`,
   );
+  if (altas.length > 0) {
+    console.log(
+      `  De esos, ${altas.length} están marcados SIN_CLIENTE: Treinta les factura y el portal no los tiene. Son altas pendientes.`,
+    );
+  }
 }
 
 /** Refs por línea en la columna REFS: el listado NO se recorta, es el dato accionable. */
@@ -819,10 +877,11 @@ function preguntasParaRami(datos: {
   abono: FilaTreinta[];
   sueltas: FilaTreinta[];
   padron: PadronPortal;
-  propuestas: PropuestaVinculo[];
+  diferencias: DiferenciaTitular[];
+  decididos: ContactoDecidido[];
   brecha: BrechaConciliada;
 }): string[] {
-  const { periodo, abono, sueltas, padron, propuestas, brecha } = datos;
+  const { periodo, abono, sueltas, padron, diferencias, decididos, brecha } = datos;
   const preguntas: string[] = [];
 
   preguntas.push("Exportar el listado de Contactos/Clientes de Treinta — sin eso no se da de baja nada.");
@@ -861,13 +920,21 @@ function preguntasParaRami(datos: {
     preguntas.push(`Ventas sueltas del período (${productos}) de ${contactos}: ¿ninguna es abono de monitoreo?`);
   }
 
-  const peor = propuestas
-    .filter((p) => esVinculoFirme(p) && (p.discrepancia ?? 0) < 0)
-    .sort((a, b) => (a.discrepancia ?? 0) - (b.discrepancia ?? 0))[0];
+  // Sobre el AGREGADO por titular: preguntar por ficha manda a buscar cuentas
+  // que la otra ficha del mismo cliente ya cubre.
+  const peor = diferencias.filter((d) => d.discrepancia < 0).sort((a, b) => a.discrepancia - b.discrepancia)[0];
   if (peor) {
     preguntas.push(
-      `${peor.contacto} → "${peor.elegido?.nombre}": el portal tiene ${peor.elegido?.cuentas_en_base} cuentas y ` +
+      `${peor.contactos.join(" + ")} → "${peor.titular}": el portal tiene ${peor.cuentas_en_base} cuentas y ` +
         `en Treinta figuran ${peor.cuentas_en_excel}. ¿Cuáles sobran o cuáles ya se pagaron?`,
+    );
+  }
+
+  const altasPendientes = decididos.filter((d) => d.estado === "SIN_CLIENTE");
+  if (altasPendientes.length > 0) {
+    preguntas.push(
+      `${altasPendientes.length} contacto(s) marcados SIN_CLIENTE siguen facturándose en Treinta sin existir en el portal ` +
+        `(${altasPendientes.map((d) => d.contacto).join(", ")}): ¿se dan de alta?`,
     );
   }
 
@@ -1152,16 +1219,27 @@ async function main() {
   const padron = await cargarPadron(tarifaEstandar, alPeriodo);
   const emitido = await cargarCuotasEmitidas(periodo);
 
+  // Las decisiones se leen ANTES de matchear. No es un detalle de orden: el
+  // matcher es quien reparte los titulares y necesita saber cuáles ya se llevó
+  // una decisión y cuáles quedaron libres porque el contacto que los tenía fue
+  // descartado. Aplicarlas sólo al final dejaba ese reparto congelado.
+  const guardadas = await cargarDecisiones(padron);
+
   // `propuestasCrudas` es lo que el matcher propone MIRANDO SÓLO LOS NOMBRES.
   // Es lo que se persiste, porque es la propuesta cuya trazabilidad interesa.
   // El informe, en cambio, se arma con las decisiones ya aplicadas encima.
-  const propuestasCrudas = proponerVinculos(contactos, padron.todos);
-  const guardadas = await cargarDecisiones(padron);
+  const propuestasCrudas = proponerVinculos(
+    contactos,
+    padron.todos,
+    reservasDeDecisiones(contactos, guardadas.decisiones),
+  );
   const propuestas = aplicarDecisiones(propuestasCrudas, guardadas.decisiones);
   const resumenDecisiones = resumirDecisiones(propuestas, guardadas.decisiones);
 
   const brecha = reconciliarBrecha(padron.titulares, propuestas);
   const sueltos = titularesSinVinculo(padron.titulares, propuestas);
+  const diferencias = diferenciasPorTitular(propuestas);
+  const decididos = decididosSinTitular(propuestas, guardadas.decisiones);
   const importeTreinta = contactos.reduce((a, c) => a + c.importe, 0);
 
   console.log(`\n${linea("═")}`);
@@ -1179,11 +1257,11 @@ async function main() {
   seccionBase(padron, tarifaEstandar, emitido);
   seccionBrecha(padron, brecha, importeTreinta);
   seccionMatcheo(propuestas, guardadas, resumenDecisiones);
-  seccionDiferencias(propuestas);
+  seccionDiferencias(diferencias);
   seccionAmbiguos(propuestas);
-  seccionSinCandidato(propuestas, new Map(contactos.map((c) => [c.contacto, c.filas])));
+  seccionSinVinculo(propuestas, new Map(contactos.map((c) => [c.contacto, c.filas])), decididos);
   seccionTitularesSinContacto(padron, sueltos);
-  seccionPreguntas(preguntasParaRami({ periodo, abono, sueltas, padron, propuestas, brecha }));
+  seccionPreguntas(preguntasParaRami({ periodo, abono, sueltas, padron, diferencias, decididos, brecha }));
 
   if (modoAplicar) {
     const resultado = await aplicar({

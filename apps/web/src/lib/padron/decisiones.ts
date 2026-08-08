@@ -12,6 +12,13 @@
  * matcher y las decisiones ya guardadas, y devuelve las propuestas corregidas.
  * Quien lee la base es el script; acá no hay Prisma ni I/O ni fecha actual.
  *
+ * SON DOS MOMENTOS, NO UNO. `reservasDeDecisiones` va ANTES del matcheo —le dice
+ * al matcher qué titulares están tomados y qué contactos no juegan— y
+ * `aplicarDecisiones` va DESPUÉS. Aplicar solo al final no alcanzaba: el reparto
+ * de titulares ya estaba hecho a ciegas y no se recalculaba, así que descartar
+ * un contacto dejaba su titular bloqueado para el contacto correcto y vincular
+ * uno a mano podía dejar dos vínculos firmes sobre el mismo titular.
+ *
  * SIN `import "server-only"`: lo importa `scripts/auditar-padron.ts` bajo tsx.
  *
  * REGLA CENTRAL: una decisión guardada GANA SOBRE CUALQUIER SEÑAL del matcher.
@@ -24,8 +31,10 @@ import { limpiarContacto } from "./parseo-treinta";
 import { normalizarNombre } from "./normalizar";
 import type {
   CandidatoTitular,
+  ContactoExterno,
   EstadoDecision,
   PropuestaVinculo,
+  ReservasPrevias,
   TitularBase,
 } from "./tipos";
 
@@ -164,6 +173,92 @@ function renombresDe(propuesta: PropuestaVinculo, indice: IndiceDecisiones): Dec
   return (indice.porNorm.get(norm) ?? []).filter(
     (decision) => normalizarContacto(decision.contacto_externo) !== crudo,
   );
+}
+
+/**
+ * Qué titulares y qué contactos ya están resueltos, para que el matcher reparta
+ * SABIÉNDOLO en vez de a ciegas.
+ *
+ * Va como tercer argumento de `proponerVinculos` y tiene que calcularse ANTES
+ * de matchear: el matcher es quien decide qué titular le toca a cada contacto y,
+ * una vez que eligió, `aplicarDecisiones` ya no puede rehacer el reparto sin
+ * volver a mirar el padrón entero.
+ *
+ * Sólo entran los contactos que están EN ESTE EXPORT. Una decisión cuyo contacto
+ * no vino este mes (pagó, y el export es de deuda) no le disputa el titular a
+ * nadie: reservárselo igual sacaría de la conciliación a un cliente que otro
+ * contacto sí está reclamando hoy.
+ */
+export function reservasDeDecisiones(
+  contactos: Pick<ContactoExterno, "contacto">[],
+  decisiones: DecisionPrevia[],
+): ReservasPrevias {
+  const indice = indexar(decisiones);
+  const titulares = new Set<string>();
+  const decididos = new Set<string>();
+
+  for (const { contacto } of contactos) {
+    const decision = indice.porCrudo.get(normalizarContacto(contacto));
+    if (!decision) continue;
+    decididos.add(contacto);
+    if (decision.titular) titulares.add(decision.titular.perfil_id);
+  }
+
+  return { titulares, contactos: decididos };
+}
+
+/**
+ * Un contacto que un humano cerró SIN titular: DESCARTADO, SIN_CLIENTE o
+ * IGNORADO. Sus cuentas siguen contando en la brecha, así que el informe tiene
+ * que poder listarlos.
+ */
+export interface ContactoDecidido {
+  contacto: string;
+  estado: EstadoDecision;
+  notas: string | null;
+  cuentas_en_excel: number;
+  importe_en_excel: number;
+}
+
+/** Los SIN_CLIENTE primero: son altas pendientes en el portal, no basura. */
+const ORDEN_ESTADO: Record<string, number> = { SIN_CLIENTE: 0, DESCARTADO: 1, IGNORADO: 2 };
+
+/**
+ * Contactos del export que quedaron DECIDIDOS sin titular.
+ *
+ * Sin esta lista desaparecían de TODAS las secciones del informe —la de vínculos
+ * firmes los excluye por no tener `elegido`, la de ambiguos por no ser
+ * MEDIA/BAJA y la de sin candidato por no ser SIN_CANDIDATO— mientras sus
+ * cuentas seguían restando en la brecha. El caso caro es SIN_CLIENTE, que
+ * significa "hay que darlo de alta en el portal": la única corrida en que se veía
+ * era la ANTERIOR a decidirlo, así que el alta pendiente se perdía de vista para
+ * siempre.
+ */
+export function decididosSinTitular(
+  propuestas: PropuestaVinculo[],
+  decisiones: DecisionPrevia[],
+): ContactoDecidido[] {
+  const indice = indexar(decisiones);
+
+  return propuestas
+    .filter((p) => p.confianza === "DECIDIDA" && p.elegido === null)
+    .flatMap((propuesta) => {
+      const decision = indice.porCrudo.get(normalizarContacto(propuesta.contacto));
+      if (!decision) return [];
+      return [
+        {
+          contacto: propuesta.contacto,
+          estado: decision.estado,
+          notas: decision.notas,
+          cuentas_en_excel: propuesta.cuentas_en_excel,
+          importe_en_excel: propuesta.importe_en_excel,
+        },
+      ];
+    })
+    .sort((a, b) => {
+      const porEstado = (ORDEN_ESTADO[a.estado] ?? 9) - (ORDEN_ESTADO[b.estado] ?? 9);
+      return porEstado !== 0 ? porEstado : a.contacto.localeCompare(b.contacto, "es");
+    });
 }
 
 /** Sugerencias de contacto renombrado sobre toda la corrida, en orden de entrada. */

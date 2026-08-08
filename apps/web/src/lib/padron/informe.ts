@@ -61,6 +61,15 @@ export function esVinculoFirme(propuesta: PropuestaVinculo): boolean {
   );
 }
 
+/**
+ * ¿El humano cerró este contacto SIN titular (DESCARTADO / SIN_CLIENTE /
+ * IGNORADO)? No es un vínculo firme, pero tampoco es algo pendiente de mirar:
+ * el informe tiene que contarlo aparte de lo que todavía pide decisión.
+ */
+export function esDecididaSinTitular(propuesta: PropuestaVinculo): boolean {
+  return propuesta.confianza === "DECIDIDA" && propuesta.elegido === null;
+}
+
 /** Un titular del portal que ningún vínculo firme reclamó. */
 export interface TitularSinVinculo {
   titular: TitularBase;
@@ -98,10 +107,11 @@ export function titularesSinVinculo(titulares: TitularBase[], propuestas: Propue
 }
 
 /**
- * La brecha de cuentas, descompuesta en los tres términos que la explican.
+ * La brecha de cuentas, descompuesta en los términos que la explican.
  *
  * La identidad SIEMPRE cierra:
  *   diferencia = ajuste_firmes + cuentas_portal_sueltas − cuentas_treinta_sueltas
+ *   cuentas_treinta_sueltas = cuentas_treinta_a_resolver + cuentas_treinta_decididas
  *
  * Sin esta descomposición el informe publica un "+47" que no se puede rearmar
  * con ninguna de las secciones que imprime, porque el término que falta —las
@@ -111,42 +121,126 @@ export interface BrechaConciliada {
   cuentasPortal: number;
   cuentasTreinta: number;
   diferencia: number;
-  /** Σ (cuentas en el portal − cuentas en Treinta) sobre los vínculos firmes. */
+  /** Σ cuentas del portal de los titulares vinculados − Σ cuentas en Treinta de sus contactos. */
   ajusteFirmes: number;
+  /** Cuántas PROPUESTAS quedaron firmes (puede haber dos por titular). */
   vinculosFirmes: number;
+  /** Cuántos TITULARES cubren esos vínculos. Es el que entra en `ajusteFirmes`. */
+  titularesVinculados: number;
   titularesSueltos: number;
   cuentasPortalSueltas: number;
+  /** Contactos sin vínculo firme: los que faltan resolver MÁS los ya decididos. */
   contactosSueltos: number;
   cuentasTreintaSueltas: number;
+  /** Subconjunto que todavía pide decisión humana (ambiguos y sin candidato). */
+  contactosAResolver: number;
+  cuentasTreintaAResolver: number;
+  /** Subconjunto ya cerrado sin titular (DESCARTADO / SIN_CLIENTE / IGNORADO). */
+  contactosDecididos: number;
+  cuentasTreintaDecididas: number;
 }
 
 /**
  * Reconcilia la brecha entre el padrón del portal y lo que trae el export.
  * `titulares` tiene que venir ya filtrado a los clientes reales: las cuentas de
  * prueba no son una brecha, son basura de la base.
+ *
+ * UN TITULAR SUMA UNA SOLA VEZ, lo reclamen uno o dos contactos. Dos fichas de
+ * Treinta del mismo cliente son un caso real —el matcher las llama
+ * "desplazados"— y con una decisión VINCULADO las dos pueden quedar firmes.
+ * Sumando `cuentas_en_base` por propuesta, las cuentas del titular entraban dos
+ * veces y la columna que el informe imprime como reconciliación auditable
+ * dejaba de sumar.
  */
 export function reconciliarBrecha(titulares: TitularBase[], propuestas: PropuestaVinculo[]): BrechaConciliada {
   const delPadron = new Set(titulares.map((t) => t.perfil_id));
   const firmes = propuestas.filter((p) => esVinculoFirme(p) && delPadron.has(p.elegido!.perfil_id));
-  const vinculados = new Set(firmes.map((p) => p.elegido!.perfil_id));
 
-  const sueltosPortal = titulares.filter((t) => !vinculados.has(t.perfil_id));
-  const sueltosTreinta = propuestas.filter((p) => !firmes.includes(p));
+  const cuentasPorTitular = new Map<string, number>();
+  for (const p of firmes) cuentasPorTitular.set(p.elegido!.perfil_id, p.elegido!.cuentas_en_base);
 
+  const sueltosPortal = titulares.filter((t) => !cuentasPorTitular.has(t.perfil_id));
+  const firmesSet = new Set(firmes);
+  const sueltosTreinta = propuestas.filter((p) => !firmesSet.has(p));
+  const decididos = sueltosTreinta.filter(esDecididaSinTitular);
+  const aResolver = sueltosTreinta.filter((p) => !esDecididaSinTitular(p));
+
+  const cuentas = (lista: PropuestaVinculo[]) => lista.reduce((a, p) => a + p.cuentas_en_excel, 0);
   const cuentasPortal = titulares.reduce((a, t) => a + t.cuentas, 0);
-  const cuentasTreinta = propuestas.reduce((a, p) => a + p.cuentas_en_excel, 0);
+  const cuentasTreinta = cuentas(propuestas);
+  const cuentasVinculadas = [...cuentasPorTitular.values()].reduce((a, n) => a + n, 0);
 
   return {
     cuentasPortal,
     cuentasTreinta,
     diferencia: cuentasPortal - cuentasTreinta,
-    ajusteFirmes: firmes.reduce((a, p) => a + (p.elegido!.cuentas_en_base - p.cuentas_en_excel), 0),
+    ajusteFirmes: cuentasVinculadas - cuentas(firmes),
     vinculosFirmes: firmes.length,
+    titularesVinculados: cuentasPorTitular.size,
     titularesSueltos: sueltosPortal.length,
     cuentasPortalSueltas: sueltosPortal.reduce((a, t) => a + t.cuentas, 0),
     contactosSueltos: sueltosTreinta.length,
-    cuentasTreintaSueltas: sueltosTreinta.reduce((a, p) => a + p.cuentas_en_excel, 0),
+    cuentasTreintaSueltas: cuentas(sueltosTreinta),
+    contactosAResolver: aResolver.length,
+    cuentasTreintaAResolver: cuentas(aResolver),
+    contactosDecididos: decididos.length,
+    cuentasTreintaDecididas: cuentas(decididos),
   };
+}
+
+/**
+ * Un titular del portal con TODOS los contactos de Treinta que lo tienen como
+ * vínculo firme, y la diferencia de cuentas agregada.
+ */
+export interface DiferenciaTitular {
+  perfil_id: string;
+  titular: string;
+  /** Contactos de Treinta que apuntan a este titular, en el orden del informe. */
+  contactos: string[];
+  /** Suma de las cuentas que Treinta le factura entre todos esos contactos. */
+  cuentas_en_excel: number;
+  cuentas_en_base: number;
+  /** `cuentas_en_excel − cuentas_en_base`. Negativo = el portal tiene de más. */
+  discrepancia: number;
+}
+
+/**
+ * Agrupa los vínculos firmes POR TITULAR, de mayor a menor diferencia.
+ *
+ * La discrepancia por propuesta miente cuando dos contactos son fichas del mismo
+ * cliente: cada uno se compara contra el total de cuentas del titular, así que
+ * un cliente de 3 cuentas facturado como 2 + 1 aparecía dos veces reclamando 1 y
+ * 2 cuentas fantasma. Agregado, la diferencia real es cero y no hay nada que
+ * preguntar.
+ */
+export function diferenciasPorTitular(propuestas: PropuestaVinculo[]): DiferenciaTitular[] {
+  const porTitular = new Map<string, DiferenciaTitular>();
+
+  for (const propuesta of propuestas) {
+    if (!esVinculoFirme(propuesta)) continue;
+    const elegido = propuesta.elegido!;
+    const previo = porTitular.get(elegido.perfil_id);
+
+    if (previo) {
+      previo.contactos.push(propuesta.contacto);
+      previo.cuentas_en_excel += propuesta.cuentas_en_excel;
+      previo.discrepancia = previo.cuentas_en_excel - previo.cuentas_en_base;
+      continue;
+    }
+
+    porTitular.set(elegido.perfil_id, {
+      perfil_id: elegido.perfil_id,
+      titular: elegido.nombre,
+      contactos: [propuesta.contacto],
+      cuentas_en_excel: propuesta.cuentas_en_excel,
+      cuentas_en_base: elegido.cuentas_en_base,
+      discrepancia: propuesta.cuentas_en_excel - elegido.cuentas_en_base,
+    });
+  }
+
+  return [...porTitular.values()].sort(
+    (a, b) => Math.abs(b.discrepancia) - Math.abs(a.discrepancia) || a.titular.localeCompare(b.titular, "es"),
+  );
 }
 
 /** Una cuenta del portal con su precio, para analizar la tabla de precios. */

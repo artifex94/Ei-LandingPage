@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  diferenciasPorTitular,
   distribuirPrecios,
   esTitularDelPadron,
   reconciliarBrecha,
@@ -89,6 +90,60 @@ describe("reconciliarBrecha", () => {
     expect(brecha.vinculosFirmes).toBe(0);
     expect(brecha.cuentasTreintaSueltas).toBe(1);
     expect(brecha.ajusteFirmes + brecha.cuentasPortalSueltas - brecha.cuentasTreintaSueltas).toBe(brecha.diferencia);
+  });
+});
+
+describe("un titular reclamado en firme por dos contactos", () => {
+  // Se arma a mano porque el matcher no lo produce solo: sale de una decisión
+  // humana VINCULADO sobre un contacto cuyo titular otro contacto ya matcheó.
+  const ZARAGOZA = titular("p-zar", "Zaragoza Hnos", ["ESI-0001", "ESI-0002", "ESI-0003"]);
+  const PADRON = [ZARAGOZA, titular("p-otro", "Fernandez Ruben", ["ESI-0004"])];
+
+  function firme(nombre: string, cuentas: number): PropuestaVinculo {
+    const elegido = {
+      perfil_id: ZARAGOZA.perfil_id,
+      nombre: ZARAGOZA.nombre,
+      cuentas_en_base: ZARAGOZA.cuentas,
+      score: 1,
+      senal: "decision_previa" as const,
+      detalle: "",
+      evidencia_fragil: false,
+    };
+    return {
+      contacto: nombre,
+      contacto_norm: nombre.toLowerCase(),
+      cuentas_en_excel: cuentas,
+      importe_en_excel: cuentas * 20000,
+      confianza: "DECIDIDA",
+      elegido,
+      candidatos: [elegido],
+      discrepancia: cuentas - ZARAGOZA.cuentas,
+      conflicto_titular: false,
+    };
+  }
+
+  const propuestas = [firme("Zaragoza Hnos", 2), firme("Panadería Zaragoza", 1)];
+
+  it("suma sus cuentas UNA sola vez: la identidad de la brecha no se rompe", () => {
+    const brecha = reconciliarBrecha(PADRON, propuestas);
+
+    expect(brecha.vinculosFirmes).toBe(2);
+    expect(brecha.titularesVinculados).toBe(1);
+    expect(brecha.ajusteFirmes).toBe(0);
+    expect(brecha.ajusteFirmes + brecha.cuentasPortalSueltas - brecha.cuentasTreintaSueltas).toBe(brecha.diferencia);
+  });
+
+  it("los agrupa en una fila y la diferencia real es cero", () => {
+    expect(diferenciasPorTitular(propuestas)).toEqual([
+      {
+        perfil_id: "p-zar",
+        titular: "Zaragoza Hnos",
+        contactos: ["Zaragoza Hnos", "Panadería Zaragoza"],
+        cuentas_en_excel: 3,
+        cuentas_en_base: 3,
+        discrepancia: 0,
+      },
+    ]);
   });
 });
 

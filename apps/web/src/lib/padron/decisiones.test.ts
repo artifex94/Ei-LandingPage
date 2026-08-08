@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   aplicarDecisiones,
+  decididosSinTitular,
   detectarRenombrados,
   normalizarContacto,
+  reservasDeDecisiones,
   resumirDecisiones,
   type DecisionPrevia,
 } from "./decisiones";
-import { reconciliarBrecha, titularesSinVinculo } from "./informe";
+import { diferenciasPorTitular, esVinculoFirme, reconciliarBrecha, titularesSinVinculo } from "./informe";
 import { proponerVinculos } from "./matcheo";
 import type { ContactoExterno, TitularBase } from "./tipos";
 
@@ -207,6 +209,176 @@ describe("aplicarDecisiones — contacto renombrado", () => {
     const decididas = aplicarDecisiones(propuestas, [decision("Perez Juan Carlos", "SIN_CLIENTE")]);
 
     expect(decididas).toEqual(propuestas);
+  });
+});
+
+describe("reservasDeDecisiones — el reparto de titulares deja de ser ciego", () => {
+  // El caso caro: dos contactos de Treinta traen el mismo código de abonado.
+  // El matcher le da ALTA a los dos, uno gana el titular por orden alfabético y
+  // el otro baja a MEDIA. Cuando el humano descarta al que ganó, el titular
+  // tiene que quedar libre para el que sí corresponde.
+  const PEREZ = titular("p-perez", "Perez", ["ESI-0147"]);
+  const contactos = [contacto("Familia Perez 0147"), contacto("Perez 0147")];
+
+  it("sin decisiones el reparto es el de siempre", () => {
+    const propuestas = proponerVinculos(contactos, [PEREZ]);
+    expect(propuestas.map((p) => [p.confianza, p.elegido?.perfil_id ?? null])).toEqual([
+      ["ALTA", "p-perez"],
+      ["MEDIA", null],
+    ]);
+  });
+
+  it("descartar al contacto que ganó el titular se lo entrega al que corresponde", () => {
+    const decisiones = [decision("Familia Perez 0147", "DESCARTADO", null, "es un flete")];
+    const propuestas = aplicarDecisiones(
+      proponerVinculos(contactos, [PEREZ], reservasDeDecisiones(contactos, decisiones)),
+      decisiones,
+    );
+
+    expect(propuestas.map((p) => [p.contacto, p.confianza, p.elegido?.perfil_id ?? null])).toEqual([
+      ["Familia Perez 0147", "DECIDIDA", null],
+      ["Perez 0147", "ALTA", "p-perez"],
+    ]);
+    // Y el titular deja de figurar como candidato a baja mes tras mes.
+    expect(titularesSinVinculo([PEREZ], propuestas)).toEqual([]);
+  });
+
+  it("un titular ya vinculado a mano no se auto-confirma sobre otro contacto", () => {
+    // La pasada 3 (MEDIA_CONFIRMADA) se apoya en que NADIE MÁS reclama el
+    // titular. Una decisión humana es el reclamo más fuerte que hay, así que
+    // "Martinez Roberto" —que sin decisiones se confirma solo— vuelve a MEDIA.
+    const MARTINEZ = titular("p-martinez", "Martinez", ["ESI-0500"]);
+    const contactosMartinez = [contacto("Martinez Roberto"), contacto("Distribuidora Martinez", 2)];
+    expect(proponerVinculos(contactosMartinez, [MARTINEZ])[0].confianza).toBe("MEDIA_CONFIRMADA");
+
+    const decisiones = [decision("Distribuidora Martinez", "VINCULADO", MARTINEZ)];
+    const propuestas = proponerVinculos(
+      contactosMartinez,
+      [MARTINEZ],
+      reservasDeDecisiones(contactosMartinez, decisiones),
+    );
+
+    expect(propuestas[0].confianza).toBe("MEDIA");
+    expect(propuestas[0].elegido).toBeNull();
+  });
+
+  it("una señal dura de otro contacto SÍ sigue valiendo: son dos fichas del mismo cliente", () => {
+    // El código de abonado es evidencia sobre ESE contacto. Que el humano haya
+    // vinculado al otro no la borra; el informe agrupa las dos por titular.
+    const decisiones = [decision("Familia Perez 0147", "VINCULADO", PEREZ)];
+    const propuestas = aplicarDecisiones(
+      proponerVinculos(contactos, [PEREZ], reservasDeDecisiones(contactos, decisiones)),
+      decisiones,
+    );
+
+    expect(propuestas.filter(esVinculoFirme).map((p) => p.contacto)).toEqual([
+      "Familia Perez 0147",
+      "Perez 0147",
+    ]);
+    expect(diferenciasPorTitular(propuestas)).toHaveLength(1);
+  });
+
+  it("una decisión cuyo contacto no está en este export no reserva nada", () => {
+    // El export es de DEUDA: el que pagó no figura. Reservarle el titular
+    // igual sacaría de la conciliación a un cliente que otro contacto reclama.
+    const reservas = reservasDeDecisiones(contactos, [decision("Un Cliente Que Pagó", "VINCULADO", PEREZ)]);
+
+    expect([...reservas.titulares]).toEqual([]);
+    expect([...reservas.contactos]).toEqual([]);
+  });
+
+  it("las PENDIENTE no reservan: son propuestas guardadas, no decisiones", () => {
+    const reservas = reservasDeDecisiones(contactos, [decision("Perez 0147", "PENDIENTE", PEREZ)]);
+
+    expect([...reservas.titulares]).toEqual([]);
+    expect([...reservas.contactos]).toEqual([]);
+  });
+});
+
+describe("dos contactos de Treinta sobre el mismo titular", () => {
+  // Dos fichas del mismo cliente en Treinta es un caso real. Con una decisión
+  // VINCULADO las dos quedan firmes, y ahí la aritmética del informe tiene que
+  // seguir cerrando.
+  const ZARAGOZA = titular("p-zar", "Zaragoza Hnos", ["ESI-0001", "ESI-0002", "ESI-0003"]);
+  const OTRO = titular("p-otro", "Fernandez Ruben", ["ESI-0004"]);
+  const PADRON_ZAR = [ZARAGOZA, OTRO];
+  const contactos = [contacto("Zaragoza Hnos", 2), contacto("Panadería Zaragoza", 1)];
+  const decisiones = [decision("Panadería Zaragoza", "VINCULADO", ZARAGOZA)];
+  const propuestas = aplicarDecisiones(
+    proponerVinculos(contactos, PADRON_ZAR, reservasDeDecisiones(contactos, decisiones)),
+    decisiones,
+  );
+
+  it("la identidad de la brecha cierra igual", () => {
+    const brecha = reconciliarBrecha(PADRON_ZAR, propuestas);
+
+    expect(brecha.vinculosFirmes).toBe(2);
+    expect(brecha.titularesVinculados).toBe(1);
+    // Las 3 cuentas del titular entran UNA vez, no una por contacto.
+    expect(brecha.ajusteFirmes).toBe(0);
+    expect(brecha.ajusteFirmes + brecha.cuentasPortalSueltas - brecha.cuentasTreintaSueltas).toBe(brecha.diferencia);
+  });
+
+  it("la diferencia se calcula sobre el titular, no sobre cada ficha", () => {
+    const diferencias = diferenciasPorTitular(propuestas);
+
+    expect(diferencias).toHaveLength(1);
+    expect(diferencias[0].contactos).toEqual(["Zaragoza Hnos", "Panadería Zaragoza"]);
+    expect(diferencias[0].cuentas_en_excel).toBe(3);
+    expect(diferencias[0].cuentas_en_base).toBe(3);
+    // Sin agregar, el informe pedía explicar 1 y 2 cuentas fantasma.
+    expect(diferencias[0].discrepancia).toBe(0);
+  });
+});
+
+describe("decididosSinTitular", () => {
+  const contactos = [contacto("Panadería Zaragoza", 3), contacto("Aguirre Andrea"), contacto("Leiza Juan Alberto")];
+  const decisiones = [
+    decision("Aguirre Andrea", "DESCARTADO", null, "no es ninguno de los candidatos"),
+    decision("Panadería Zaragoza", "SIN_CLIENTE", null, "hay que darla de alta"),
+  ];
+  const propuestas = aplicarDecisiones(
+    proponerVinculos(contactos, PADRON, reservasDeDecisiones(contactos, decisiones)),
+    decisiones,
+  );
+
+  it("los rescata: no aparecen en ninguna otra sección del informe", () => {
+    // Ni firmes (sin elegido), ni ambiguos (no son MEDIA/BAJA), ni sin
+    // candidato (no son SIN_CANDIDATO), pero sus cuentas siguen en la brecha.
+    const invisibles = propuestas.filter(
+      (p) => p.confianza === "DECIDIDA" && p.elegido === null,
+    );
+    expect(invisibles).toHaveLength(2);
+
+    expect(decididosSinTitular(propuestas, decisiones)).toEqual([
+      {
+        contacto: "Panadería Zaragoza",
+        estado: "SIN_CLIENTE",
+        notas: "hay que darla de alta",
+        cuentas_en_excel: 3,
+        importe_en_excel: 60000,
+      },
+      {
+        contacto: "Aguirre Andrea",
+        estado: "DESCARTADO",
+        notas: "no es ninguno de los candidatos",
+        cuentas_en_excel: 1,
+        importe_en_excel: 20000,
+      },
+    ]);
+  });
+
+  it("la brecha los separa de lo que todavía pide decisión humana", () => {
+    const brecha = reconciliarBrecha(PADRON, propuestas);
+
+    expect(brecha.contactosDecididos).toBe(2);
+    expect(brecha.cuentasTreintaDecididas).toBe(4);
+    expect(brecha.contactosAResolver + brecha.contactosDecididos).toBe(brecha.contactosSueltos);
+    expect(brecha.cuentasTreintaAResolver + brecha.cuentasTreintaDecididas).toBe(brecha.cuentasTreintaSueltas);
+  });
+
+  it("sin decisiones no hay ninguno", () => {
+    expect(decididosSinTitular(proponerVinculos(contactos, PADRON), [])).toEqual([]);
   });
 });
 

@@ -78,6 +78,34 @@ export interface CandidatoTitular {
   evidencia_fragil: boolean;
 }
 
+/**
+ * Lo que una decisión humana YA se llevó, para que el matcher no lo reparta de
+ * nuevo en esta corrida.
+ *
+ * Existe porque el matcher corre ANTES que las decisiones y su asignación
+ * estable (un titular no se ofrece a dos contactos) se calculaba a ciegas: si un
+ * humano descartaba el contacto que había ganado un titular, el titular quedaba
+ * igual de bloqueado para el contacto que sí correspondía, corrida tras corrida.
+ * Con estas dos listas el matcher reparte sabiendo qué está tomado y qué se
+ * liberó, sin que el módulo de matcheo tenga que saber qué es una decisión.
+ */
+export interface ReservasPrevias {
+  /**
+   * `perfil_id` que una decisión VINCULADO ya reclamó. Frena la CONFIRMACIÓN
+   * AUTOMÁTICA de otro contacto sobre ese titular (MEDIA_CONFIRMADA), que se
+   * apoya justamente en que "nadie más lo reclama" — y una decisión humana es
+   * el reclamo más fuerte que hay. No frena las señales duras: un código de
+   * abonado o un nombre idéntico son evidencia sobre ESE contacto y no dejan de
+   * serlo porque otro contacto haya sido decidido.
+   */
+  titulares: ReadonlySet<string>;
+  /**
+   * `ContactoExterno.contacto` con decisión firme: no compite por ningún
+   * titular. Su vínculo lo pone la decisión, no el parecido de nombre.
+   */
+  contactos: ReadonlySet<string>;
+}
+
 /** La propuesta completa para un contacto de Treinta. */
 export interface PropuestaVinculo {
   contacto: string;

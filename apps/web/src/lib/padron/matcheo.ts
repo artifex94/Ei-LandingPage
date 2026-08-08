@@ -19,6 +19,7 @@ import type {
   ConfianzaMatch,
   ContactoExterno,
   PropuestaVinculo,
+  ReservasPrevias,
   SenalMatch,
   TitularBase,
 } from "./tipos";
@@ -458,6 +459,9 @@ function proponerParaContacto(contacto: ContactoExterno, titulares: TitularBase[
 
 // ── Entrada pública ──────────────────────────────────────────────────────────
 
+/** Sin decisiones guardadas el reparto es el de siempre: nada tomado, nada liberado. */
+const SIN_RESERVAS: ReservasPrevias = { titulares: new Set(), contactos: new Set() };
+
 /**
  * Propone un titular del portal para cada contacto de Treinta.
  *
@@ -477,10 +481,33 @@ function proponerParaContacto(contacto: ContactoExterno, titulares: TitularBase[
  * (con el motivo en `detalle`) para que lo resuelva un humano en la Fase 2.
  * Elegir al segundo mejor automáticamente sería adivinar.
  *
+ * `reservas` es lo que un humano YA decidió (lo arma `reservasDeDecisiones`).
+ * Sin ellas —el default— la salida es idéntica a la de la Fase 0. Con ellas el
+ * reparto deja de ser ciego, y eso es todo el punto de guardar decisiones:
+ *
+ *   · `reservas.contactos` NO compiten: su vínculo lo pone la decisión. Así el
+ *     titular que un contacto DESCARTADO tenía reservado QUEDA LIBRE para el
+ *     contacto que sí corresponde, que sube solo a ALTA en vez de volver a
+ *     pedir decisión humana todos los meses. Esa liberación es la mitad cara de
+ *     la memoria: sin ella el trabajo manual se guardaba pero no se capitalizaba.
+ *   · `reservas.titulares` sólo frena la pasada 3. Que un humano haya vinculado
+ *     "Panadería Zaragoza" a Zaragoza Hnos no borra el código de abonado ni el
+ *     nombre idéntico de otro contacto: dos fichas de Treinta del mismo cliente
+ *     existen, y el informe las agrupa por titular en vez de esconder una.
+ *
+ * Un titular puede entonces terminar reclamado en firme por dos contactos —uno
+ * por decisión y otro por señal dura—. `reconciliarBrecha` lo cuenta UNA vez y
+ * `diferenciasPorTitular` los muestra juntos; el informe lo señala aparte para
+ * que un humano confirme que son dos fichas del mismo cliente.
+ *
  * La salida respeta el orden de entrada; el orden interno de proceso sólo
  * afecta quién gana un titular disputado.
  */
-export function proponerVinculos(contactos: ContactoExterno[], titulares: TitularBase[]): PropuestaVinculo[] {
+export function proponerVinculos(
+  contactos: ContactoExterno[],
+  titulares: TitularBase[],
+  reservas: ReservasPrevias = SIN_RESERVAS,
+): PropuestaVinculo[] {
   const indice = indexar(titulares);
   const crudas = contactos.map((contacto) => proponerParaContacto(contacto, titulares, indice));
 
@@ -492,7 +519,11 @@ export function proponerVinculos(contactos: ContactoExterno[], titulares: Titula
     return porNorm !== 0 ? porNorm : a.contacto.contacto.localeCompare(b.contacto.contacto, "es");
   });
 
+  // Los contactos ya decididos no juegan ninguna pasada: su vínculo lo pone la
+  // decisión, y competir liberaría o bloquearía titulares por una señal que ya
+  // no manda.
   const reservados = new Set<string>();
+  const decidido = (cruda: PropuestaCruda) => reservas.contactos.has(cruda.contacto.contacto);
   const elegidos = new Map<ContactoExterno, CandidatoTitular>();
   const desplazados = new Set<ContactoExterno>();
 
@@ -509,6 +540,7 @@ export function proponerVinculos(contactos: ContactoExterno[], titulares: Titula
   // Pasada 1 y 2: las ALTA, primero por código y después por nombre exacto.
   for (const senal of ["codigo_abonado", "nombre_exacto"] as const) {
     for (const cruda of ordenEstable) {
+      if (decidido(cruda)) continue;
       if (cruda.confianza !== "ALTA" || !cruda.intencionado) continue;
       if (cruda.intencionado.senal !== senal) continue;
       reservar(cruda, cruda.intencionado);
@@ -542,13 +574,17 @@ export function proponerVinculos(contactos: ContactoExterno[], titulares: Titula
   // palabra tiene que ser idéntica.
   const aspirantes = new Map<string, PropuestaCruda[]>();
   for (const cruda of ordenEstable) {
+    if (decidido(cruda)) continue;
     if (cruda.confianza !== "MEDIA" || cruda.candidatos.length === 0) continue;
 
     const mejor = cruda.candidatos[0];
     if (cruda.candidatos.filter((c) => c.score === mejor.score).length !== 1) continue;
     if (mejor.cuentas_en_base !== cruda.contacto.cuentas) continue;
     if (mejor.evidencia_fragil) continue;
-    if (reservados.has(mejor.perfil_id)) continue;
+    // (c) se extiende a las decisiones: un titular que un humano ya vinculó a
+    // otro contacto está reclamado, y esta pasada existe justamente para no
+    // confirmar sola cuando hay otro reclamante.
+    if (reservados.has(mejor.perfil_id) || reservas.titulares.has(mejor.perfil_id)) continue;
 
     const previos = aspirantes.get(mejor.perfil_id);
     if (previos) previos.push(cruda);
