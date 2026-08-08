@@ -39,6 +39,11 @@ export interface PerfilDelPadron {
     estado: string;
     costo_mensual: unknown;
     descripcion: string;
+    /** Proyección SoftGuard: la señal 2 de la brecha (ver `brecha.ts`). */
+    sg_situacion: string | null;
+    sg_en_fallo_tst: boolean;
+    sg_fallo_tst_desde: Date | null;
+    sg_synced_at: Date | null;
   }[];
 }
 
@@ -67,6 +72,14 @@ export async function cargarPerfilesDelPadron(): Promise<PerfilDelPadron[]> {
           // La dirección no la usa el matcheo: la usa la sección de diferencias
           // para poder decir CUÁLES son las cuentas que el portal tiene de más.
           descripcion: true,
+          // Proyección SoftGuard. Viaja en ESTA consulta y no en una aparte
+          // porque es la segunda señal de la brecha (`brecha.ts`) y tiene que
+          // hablar de las mismas cuentas que el resto del informe: una lectura
+          // separada, con su propio `where`, podría traer un padrón distinto.
+          sg_situacion: true,
+          sg_en_fallo_tst: true,
+          sg_fallo_tst_desde: true,
+          sg_synced_at: true,
         },
         orderBy: { softguard_ref: "asc" },
       },
