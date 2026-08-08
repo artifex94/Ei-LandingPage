@@ -78,7 +78,16 @@ export function SaludCronsPanel({ crons, corridas }: SaludCronsPanelProps) {
     {
       id: "resumen",
       header: "Resumen",
-      cell: (r) => <span className="text-xs text-slate-500">{truncar(r.resumen)}</span>,
+      // El resumen es el JSON completo de la corrida y no entra en la celda:
+      // se corta a 60 caracteres, pero queda entero en el tooltip (los
+      // contadores del final —ausencias, motivos de aborto— caen fuera del
+      // corte). El estado del recorrido inverso además tiene su propia sección
+      // arriba, que no depende de este truncado.
+      cell: (r) => (
+        <span className="text-xs text-slate-500" title={r.resumen ?? undefined}>
+          {truncar(r.resumen)}
+        </span>
+      ),
     },
   ];
 

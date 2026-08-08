@@ -92,6 +92,24 @@ export async function obtenerUltimasCorridasCron(take = 10): Promise<CorridaCron
   }
 }
 
+/**
+ * Resumen (JSON serializado por `conRegistroCronRun`) de la última corrida de
+ * un cron. Best-effort igual que el resto del módulo: si la tabla no existe o
+ * la query falla, devuelve null y la pantalla que lo consuma no muestra nada.
+ */
+export async function obtenerUltimoResumenCron(nombre: string): Promise<string | null> {
+  try {
+    const row = await prisma.cronRun.findFirst({
+      where:   { cron: nombre },
+      orderBy: { started_at: "desc" },
+      select:  { resumen: true },
+    });
+    return row?.resumen ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /** Atajo liviano para el dashboard: ¿hay algún cron atrasado o en error? */
 export async function hayCronConProblema(ahora: Date = new Date()): Promise<boolean> {
   const salud = await obtenerSaludCrons(ahora);

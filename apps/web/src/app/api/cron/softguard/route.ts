@@ -3,7 +3,8 @@
  *
  * Ejecuta los tres jobs de sincronización SoftGuard → portal en secuencia,
  * todos por el ACL de la API web (:8080):
- *   1. syncCuentasWebApi  — dirección + proyección sg_* del panel en Cuenta
+ *   1. syncCuentasWebApi  — dirección + proyección sg_* del panel en Cuenta,
+ *      más el recorrido inverso (cuentas que la central dejó de listar)
  *   2. syncEventosWebApi  — importa eventos de alarma nuevos
  *   3. syncEstadoOTWebApi — cierra OTs que la central marcó como cerradas
  *
@@ -60,6 +61,8 @@ export async function POST(req: NextRequest) {
     `[cron/softguard] fuente=webapi ` +
     `cuentas.actualizadas=${cuentas.actualizadas} cuentas.sinMatch=${cuentas.sinMatch} ` +
     `cuentas.solicitudesAuto=${cuentas.solicitudesCreadas} ` +
+    `cuentas.ausentesNuevas=${cuentas.ausentesNuevas} cuentas.reaparecidas=${cuentas.reaparecidas} ` +
+    (cuentas.motivoAbortoAusencias ? `cuentas.ausenciasOmitidas="${cuentas.motivoAbortoAusencias}" ` : "") +
     `eventos.synced=${eventos.synced} eventos.nuevos=${eventos.nuevos} ` +
     `ots.revisadas=${ots.revisadas} ots.completadas=${ots.completadas} ` +
     `duracion=${duracion_ms}ms`

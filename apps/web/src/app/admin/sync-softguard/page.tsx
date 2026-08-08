@@ -4,7 +4,8 @@ import { softguardWebApiConfigured } from "@/lib/softguard/api";
 import { SoftGuardModulosPanel } from "@/components/admin/SoftGuardModulosPanel";
 import { SaludCronsPanel } from "@/components/admin/SaludCronsPanel";
 import { prisma } from "@/lib/prisma/client";
-import { obtenerSaludCrons, obtenerUltimasCorridasCron } from "@/lib/cron-salud";
+import { obtenerSaludCrons, obtenerUltimasCorridasCron, obtenerUltimoResumenCron } from "@/lib/cron-salud";
+import { motivoAbortoAusenciasDeResumen } from "@/lib/softguard/resumen-cron";
 import { TutorialContextual } from "@/components/admin/TutorialContextual";
 
 const TUTORIAL_SOFTGUARD = [
@@ -24,18 +25,43 @@ const TUTORIAL_SOFTGUARD = [
     titulo: "Salud de crons",
     descripcion: "Los 3 crons del portal (cierre mensual, sync SoftGuard, auto-turnos) quedan registrados acá. Naranja \"Atrasado\" significa que el cron dejó de correr — revisá el proveedor del cron (Vercel/cron-job.org).",
   },
+  {
+    titulo: "Cuentas que la central dejó de listar",
+    descripcion: "Si SoftGuard deja de listar una cuenta durante más de un día seguido, el portal lo anota con la fecha (un hueco de minutos no cuenta). Es una señal para revisar, NO una baja: el estado de la cuenta solo lo cambia una persona.",
+  },
 ];
+
+/** Días enteros transcurridos desde una fecha. */
+function diasDesde(fecha: Date, ahora: Date = new Date()): number {
+  return Math.floor((ahora.getTime() - fecha.getTime()) / 86_400_000);
+}
 
 export const metadata: Metadata = {
   title: "SoftGuard",
 };
 
 export default async function SyncSoftGuardPage() {
-  const [eventosNuevos, saludCrons, corridasCron] = await Promise.all([
+  const [eventosNuevos, saludCrons, corridasCron, resumenSync, ausentes, ausentesTotal] = await Promise.all([
     prisma.eventoAlarma.count({ where: { estado: "NUEVO" } }),
     obtenerSaludCrons(),
     obtenerUltimasCorridasCron(10),
+    // El motivo por el que la última corrida NO evaluó ausencias vive dentro
+    // del JSON de `CronRun.resumen`, más allá del truncado del panel de crons.
+    obtenerUltimoResumenCron("softguard-sync"),
+    // Recorrido inverso del sync: las cuentas que la central dejó de listar.
+    // Las más viejas primero — la antigüedad es justamente el dato que decide.
+    prisma.cuenta.findMany({
+      where:   { sg_ausente_desde: { not: null }, estado: { not: "BAJA_DEFINITIVA" } },
+      select:  { id: true, softguard_ref: true, descripcion: true, sg_ausente_desde: true },
+      orderBy: { sg_ausente_desde: "asc" },
+      take:    5,
+    }),
+    prisma.cuenta.count({
+      where: { sg_ausente_desde: { not: null }, estado: { not: "BAJA_DEFINITIVA" } },
+    }),
   ]);
+
+  const motivoAbortoAusencias = motivoAbortoAusenciasDeResumen(resumenSync);
 
   return (
     <div className="max-w-2xl space-y-6">
@@ -100,6 +126,76 @@ export default async function SyncSoftGuardPage() {
           <span className="text-emerald-400 text-sm font-medium">Al día</span>
         )}
       </Link>
+
+      {/* Cuentas que la central dejó de listar — señal de baja, no baja.
+          Se renderiza SIEMPRE: un recorrido inverso apagado (guarda abortada)
+          y uno funcionando sin ausencias tienen que verse distinto. */}
+      <section
+        aria-labelledby="sg-ausentes-heading"
+        className={`rounded-lg border p-5 space-y-3 ${
+          ausentesTotal > 0 || motivoAbortoAusencias
+            ? "border-amber-500/40 bg-amber-500/5"
+            : "border-slate-700 bg-slate-800/50"
+        }`}
+      >
+        <div>
+          <h2
+            id="sg-ausentes-heading"
+            className={`text-sm font-semibold ${ausentesTotal > 0 ? "text-amber-300" : "text-slate-200"}`}
+          >
+            {ausentesTotal > 0
+              ? `${ausentesTotal} cuenta${ausentesTotal !== 1 ? "s" : ""} que la central dejó de listar`
+              : "Cuentas que la central dejó de listar"}
+          </h2>
+          <p className="text-xs text-slate-400 mt-1">
+            {ausentesTotal > 0 ? (
+              <>
+                SoftGuard ya no las devuelve en la grilla del CRM. Es la señal más fuerte de que
+                están de baja, pero el portal <strong className="text-slate-300">no cambia el
+                estado solo</strong>: revisá con la central y decidí vos.
+              </>
+            ) : (
+              "Ninguna por ahora: la central sigue listando todas las cuentas del portal."
+            )}
+          </p>
+        </div>
+
+        {motivoAbortoAusencias && (
+          <p
+            role="status"
+            className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-300"
+          >
+            <strong className="font-semibold">La última corrida no evaluó ausencias.</strong>{" "}
+            {motivoAbortoAusencias}. Mientras esto siga así, el portal{" "}
+            <strong className="font-semibold">no detecta</strong> cuentas que la central deje de
+            listar: la lista de abajo puede estar incompleta.
+          </p>
+        )}
+
+        {ausentes.length > 0 && (
+          <ul className="space-y-1.5">
+            {ausentes.map((c) => (
+              <li key={c.id} className="flex items-baseline justify-between gap-3 text-sm">
+                <Link
+                  href={`/admin/cuentas/${c.id}`}
+                  className="text-slate-300 hover:text-white truncate"
+                >
+                  <span className="font-mono text-xs text-slate-500">{c.softguard_ref}</span>{" "}
+                  {c.descripcion}
+                </Link>
+                <span className="shrink-0 text-xs text-amber-400 tabular-nums">
+                  hace {diasDesde(c.sg_ausente_desde!)} d
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {ausentesTotal > ausentes.length && ausentes.length > 0 && (
+          <p className="text-xs text-slate-500">
+            y {ausentesTotal - ausentes.length} más.
+          </p>
+        )}
+      </section>
 
       <SaludCronsPanel crons={saludCrons} corridas={corridasCron} />
 

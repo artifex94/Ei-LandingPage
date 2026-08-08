@@ -39,6 +39,7 @@ export {
   fetchContactosCuenta,
   type WebCuenta,
   type WebContactoCuenta,
+  type RespuestaCuentasDealer,
 } from "./crm";
 export {
   fetchOrdenesServicio,
