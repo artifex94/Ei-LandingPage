@@ -1,6 +1,9 @@
 /**
  * Cobranza progresiva — ejecutar diariamente a las 09:00 ART.
  *
+ * Solo mira DEUDA REALMENTE VENCIDA (criterio compartido en
+ * `src/lib/deuda-vencida.ts`): la cuota del período en curso no es mora.
+ *
  * Escalada por días de mora:
  *   +5  → WhatsApp recordatorio cordial
  *   +10 → WhatsApp + notas en AuditLog
@@ -15,6 +18,8 @@
 
 import { PrismaClient } from "../src/generated/prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
+import { filtroPagoVencido, periodoDe } from "../src/lib/deuda-vencida";
+import { calcDPD } from "../src/lib/billing-state";
 
 const adapter = new PrismaPg({ connectionString: process.env.DATABASE_URL! });
 const prisma = new PrismaClient({ adapter });
@@ -38,22 +43,24 @@ async function enviarWhatsApp(to10: string, body: string): Promise<boolean> {
   return res.ok;
 }
 
-function diasDeMora(mes: number, anio: number): number {
-  const vencimiento = new Date(anio, mes - 1, 1); // vence el 1 del mes siguiente
-  const hoy = new Date();
-  hoy.setHours(0, 0, 0, 0);
-  const diffMs = hoy.getTime() - vencimiento.getTime();
-  return Math.floor(diffMs / (1000 * 60 * 60 * 24));
-}
-
 async function main() {
   const ahora = new Date();
   console.log(`\n💳 Cobranza progresiva — ${ahora.toLocaleDateString("es-AR")}`);
   console.log("─".repeat(50));
 
+  // Criterio de deuda: el compartido de `deuda-vencida.ts` (VENCIDO, o
+  // PENDIENTE de un período YA CERRADO), el mismo del cierre mensual y de las
+  // pantallas de tesorería/morosidad.
+  //
+  // Antes acá se traían todos los PENDIENTE/VENCIDO sin filtrar el período y la
+  // mora se medía desde el PRIMER día del mes del pago: la cuota que el cierre
+  // emite el día 1 ya daba +5 días de mora el día 6 y este script le mandaba un
+  // "tenés un saldo pendiente" a clientes que estaban al día. La mora ahora sale
+  // de `calcDPD`, que vence el ÚLTIMO día del mes del período — la MISMA regla
+  // que el estado financiero del portal, el aging y la cola de suspensión.
   const pagosVencidos = await prisma.pago.findMany({
     where: {
-      estado: { in: ["PENDIENTE", "VENCIDO"] },
+      ...filtroPagoVencido(periodoDe(ahora)),
       cuenta: { estado: { not: "BAJA_DEFINITIVA" } },
     },
     include: {
@@ -83,7 +90,7 @@ async function main() {
 
   for (const [, pagos] of porPerfil) {
     const perfil = pagos[0].cuenta.perfil;
-    const maxMora = Math.max(...pagos.map((p) => diasDeMora(p.mes, p.anio)));
+    const maxMora = calcDPD(pagos);
     const telefono = perfil.telefono;
     const nombre = perfil.nombre.split(" ")[0];
 
@@ -154,7 +161,7 @@ async function main() {
 
   console.log(`\n${"─".repeat(50)}`);
   console.log(`📊 Resumen:`);
-  console.log(`   Clientes procesados: ${porPerfil.size}`);
+  console.log(`   Con deuda vencida:   ${porPerfil.size}`);
   console.log(`   Notificados:         ${notificados}`);
   console.log(`   Alertas a admin:     ${alertadosAdmin}`);
   console.log(`   Cuentas suspendidas: ${suspendidos}`);
