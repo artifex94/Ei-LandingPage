@@ -9,6 +9,7 @@ import { TutorialContextual } from "@/components/admin/TutorialContextual";
 import { motivosDeCobranza, agruparPagosPorCuenta, UMBRAL_MORA } from "@/lib/mensajeria-motivos";
 import { etiquetaCuenta } from "@/lib/whatsapp";
 import { getParam } from "@/lib/parametros";
+import { filtroPagoVencido, periodoDe } from "@/lib/deuda-vencida";
 import { configDe, type AudienciaTesoreria } from "./audiencia";
 
 /**
@@ -48,26 +49,10 @@ const MESES = ["", "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
 
 export async function MorosidadVista({ audiencia }: { audiencia: AudienciaTesoreria }) {
   const cfg = configDe(audiencia);
-  const ahora = new Date();
-  const mesActual = ahora.getMonth() + 1;
-  const anioActual = ahora.getFullYear();
-
-  // Un pago se considera vencido si:
-  //   a) su estado es "VENCIDO" (cron ya lo transitó), O
-  //   b) su estado es "PENDIENTE" y corresponde a un mes anterior al actual
-  //      (cron aún no corrió pero el período ya pasó).
-  const filtroPagoVencido = {
-    OR: [
-      { estado: "VENCIDO" as const },
-      {
-        estado: "PENDIENTE" as const,
-        OR: [
-          { anio: { lt: anioActual } },
-          { anio: anioActual, mes: { lt: mesActual } },
-        ],
-      },
-    ],
-  };
+  // Criterio de deuda vencida: el compartido de `deuda-vencida.ts` (VENCIDO, o
+  // PENDIENTE de un período ya cerrado). Es el mismo que usan la vista de
+  // tesorería, el hub de mensajería y el cron de cierre mensual.
+  const filtroVencido = filtroPagoVencido(periodoDe());
 
   // Las cuatro lecturas son independientes: un solo hop a la BD.
   const [sesion, umbralMora, candidatosAbiertos, cuentasVencidas] = await Promise.all([
@@ -94,7 +79,7 @@ export async function MorosidadVista({ audiencia }: { audiencia: AudienciaTesore
     prisma.cuenta.findMany({
       where: {
         estado: { not: "BAJA_DEFINITIVA" },
-        pagos: { some: filtroPagoVencido },
+        pagos: { some: filtroVencido },
       },
       select: {
         id: true,
@@ -103,7 +88,7 @@ export async function MorosidadVista({ audiencia }: { audiencia: AudienciaTesore
         softguard_ref: true,
         perfil: { select: { id: true, nombre: true, telefono: true, email: true } },
         pagos: {
-          where: filtroPagoVencido,
+          where: filtroVencido,
           orderBy: [{ anio: "asc" as const }, { mes: "asc" as const }],
           select: { id: true, mes: true, anio: true, importe: true, estado: true },
         },

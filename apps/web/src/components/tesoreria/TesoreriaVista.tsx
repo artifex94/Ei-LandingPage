@@ -18,6 +18,7 @@ import {
   type PerfilParaRanking,
 } from "@/lib/metricas-financieras";
 import { motivosDeCobranza, agruparPagosPorCuenta, UMBRAL_MORA } from "@/lib/mensajeria-motivos";
+import { filtroPagoVencido } from "@/lib/deuda-vencida";
 import { configDe, type AudienciaTesoreria } from "./audiencia";
 
 /**
@@ -94,20 +95,10 @@ export async function TesoreriaVista({ audiencia }: { audiencia: AudienciaTesore
   const anioActual = ahora.getFullYear();
 
   // Mismo criterio de "vencido" que la vista de morosidad: VENCIDO, o PENDIENTE
-  // de un período ya cerrado. Compartirlo es lo que garantiza que el contador
-  // "al día" de acá y el listado de morosidad no puedan contradecirse.
-  const filtroPagoVencido = {
-    OR: [
-      { estado: "VENCIDO" as const },
-      {
-        estado: "PENDIENTE" as const,
-        OR: [
-          { anio: { lt: anioActual } },
-          { anio: anioActual, mes: { lt: mesActual } },
-        ],
-      },
-    ],
-  };
+  // de un período ya cerrado. Compartirlo (`deuda-vencida.ts`) es lo que
+  // garantiza que el contador "al día" de acá, el listado de morosidad y los
+  // avisos del cron no puedan contradecirse.
+  const filtroVencido = filtroPagoVencido({ mes: mesActual, anio: anioActual });
 
   const [sesion, umbralMora, pagosAnio, impagosHistoricos, titulares, pedidosAnio] = await Promise.all([
     getSesionReal(),
@@ -122,7 +113,7 @@ export async function TesoreriaVista({ audiencia }: { audiencia: AudienciaTesore
     // totales de esta misma pantalla se contradirían.
     prisma.pago.findMany({
       where: {
-        ...filtroPagoVencido,
+        ...filtroVencido,
         cuenta: { estado: { not: "BAJA_DEFINITIVA" } },
       },
       select: { mes: true, anio: true, importe: true },
@@ -143,7 +134,7 @@ export async function TesoreriaVista({ audiencia }: { audiencia: AudienciaTesore
             calle: true,
             softguard_ref: true,
             pagos: {
-              where: filtroPagoVencido,
+              where: filtroVencido,
               orderBy: [{ anio: "asc" as const }, { mes: "asc" as const }],
               select: { mes: true, anio: true, importe: true, estado: true },
             },
