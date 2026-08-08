@@ -176,7 +176,19 @@ export function SaneamientoCostos({
                   onChange={() => alternar(d.cuenta_id)}
                   className="h-5 w-5 cursor-pointer accent-tactical-500"
                 />
-                Incluir en la corrección
+                {/*
+                  El `ref` va DENTRO del label: en el celular el lector de
+                  pantalla recorre los controles y sólo anuncia su nombre
+                  accesible. Sin esto las 184 casillas se llaman todas igual y no
+                  hay forma de saber cuál se está tildando.
+                */}
+                <span>
+                  Incluir en la corrección
+                  <span className="sr-only">
+                    {" "}
+                    de {d.ref}, de {d.titular}
+                  </span>
+                </span>
               </label>
             </Card>
           )}
